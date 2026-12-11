@@ -78,6 +78,7 @@ def create_default_registry() -> ToolRegistry:
     from langcode.tools.bash import bash_tool
     from langcode.tools.fs import edit_file_tool, read_file_tool, write_file_tool
     from langcode.tools.search import glob_tool, grep_tool
+    from langcode.tools.task import task_tool
     from langcode.tools.todo import todo_read_tool, todo_write_tool
     from langcode.tools.webfetch import webfetch_tool
 
@@ -93,6 +94,7 @@ def create_default_registry() -> ToolRegistry:
             webfetch_tool(),
             todo_write_tool(),
             todo_read_tool(),
+            task_tool(),
         ]
     )
     return registry

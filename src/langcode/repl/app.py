@@ -57,6 +57,12 @@ class REPLApp:
         self._session_ready = False
         self._fresh_session = True
         self._pending_async: Any | None = None  # slash 命令挂起的异步任务（如 /compact）
+        # 多 agent：发现 agent 类型并接入 task 工具派发
+        from langcode.subagent.profile import discover_agents
+
+        self.agent_profiles = discover_agents(self.working_dir)
+        self.ctx.extra["subagent_dispatcher"] = self._dispatch_subagent
+        self._agent_catalog = [(p.name, p.description) for p in self.agent_profiles.values()]
         # 权限：服务 + broker（可由测试/嵌入方注入覆盖）
         from langcode.permission.broker import (
             AllowAllBroker,
@@ -163,8 +169,34 @@ class REPLApp:
                 approval_broker=self.approval_broker,
                 checkpointer=self.checkpointer,
                 compaction_config=self.config.compaction,
+                agent_catalog=self._agent_catalog,
             )
         return self._runner
+
+    async def _dispatch_subagent(self, prompt: str, profile_name: str, parent_ctx: ToolContext) -> str:
+        """task 工具的派发入口：按 profile 构建子代理并跑到完成。"""
+        from langcode.subagent.runner import SubagentRunner
+
+        profile = self.agent_profiles.get(profile_name)
+        if profile is None:
+            return f"错误: 未知子代理类型 {profile_name}（可用: {', '.join(self.agent_profiles)}）"
+        runner = SubagentRunner(
+            config=self.config,
+            registry=self.registry,
+            approval_broker=self.approval_broker,
+            parent_mode=self.permission_service.mode,
+            checkpointer=self.checkpointer,
+            compaction_config=self.config.compaction,
+            event_forwarder=self._forward_subagent_event,
+        )
+        return await runner.run(profile, prompt, parent_ctx)
+
+    async def _forward_subagent_event(self, agent_name: str, kind: str, payload: dict[str, Any]) -> None:
+        """子代理工具事件镜像到父会话 UI（名称加前缀区分）。"""
+        if kind == "tool_call":
+            self.renderer.on_tool_call(f"{agent_name}·{payload['name']}", payload)
+        else:
+            self.renderer.on_tool_result(f"{agent_name}·{payload['name']}", payload)
 
     async def compact_now(self) -> bool:
         """手动 /compact：摘要替换旧消息（checkpointer 时经 aupdate_state 持久化）。"""

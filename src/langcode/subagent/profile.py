@@ -1,0 +1,83 @@
+"""agent 类型定义：markdown frontmatter 文件与内置类型（参照 ZCode AgentProfile）。"""
+
+from __future__ import annotations
+
+import dataclasses
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Literal
+
+import yaml
+
+PermissionModeLiteral = Literal["auto", "plan"]
+
+
+@dataclass
+class AgentProfile:
+    """一个子代理类型：系统提示词 + 工具约束 + 运行参数。"""
+
+    name: str
+    description: str
+    system_prompt: str
+    tools: set[str] | None = None  # 白名单；None = 全部
+    disallowed_tools: set[str] = field(default_factory=set)
+    model: str | None = None  # 覆盖模型名
+    max_turns: int = 30
+    permission_mode: PermissionModeLiteral = "auto"  # plan = 只读子代理
+    allow_subagents: bool = False  # 是否允许再派发 Task（默认禁止防递归）
+    source: str = "builtin"  # builtin | project | user
+
+    def merged(self) -> AgentProfile:
+        return dataclasses.replace(self)
+
+
+def parse_agent_md(path: Path, source: str) -> AgentProfile:
+    """解析 `.langcode/agents/<name>.md`：YAML frontmatter + 正文系统提示词。"""
+    text = path.read_text(encoding="utf-8")
+    meta: dict = {}
+    body = text
+    if text.startswith("---"):
+        parts = text.split("---", 2)
+        if len(parts) >= 3:
+            meta = yaml.safe_load(parts[1]) or {}
+            body = parts[2].strip()
+    if not isinstance(meta, dict):
+        meta = {}
+    name = str(meta.get("name") or path.stem)
+    return AgentProfile(
+        name=name,
+        description=str(meta.get("description") or ""),
+        system_prompt=body,
+        tools=set(meta["tools"]) if meta.get("tools") else None,
+        disallowed_tools=set(meta.get("disallowed_tools") or []),
+        model=meta.get("model"),
+        max_turns=int(meta.get("max_turns") or 30),
+        permission_mode=meta.get("permission_mode") if meta.get("permission_mode") in ("auto", "plan") else "auto",
+        allow_subagents=bool(meta.get("allow_subagents", False)),
+        source=source,
+    )
+
+
+def agent_search_paths(working_dir: Path) -> list[tuple[Path, str]]:
+    """发现目录：项目 .langcode/agents 与用户 ~/.langcode/agents。"""
+    paths: list[tuple[Path, str]] = [(working_dir / ".langcode" / "agents", "project")]
+    home = Path.home() / ".langcode" / "agents"
+    paths.append((home, "user"))
+    return paths
+
+
+def discover_agents(working_dir: Path) -> dict[str, AgentProfile]:
+    """内置类型 + 项目/用户目录发现；同名后者覆盖内置。"""
+    from langcode.subagent.builtins import builtin_profiles
+
+    profiles: dict[str, AgentProfile] = {p.name: p for p in builtin_profiles()}
+    for base, source in agent_search_paths(working_dir):
+        if not base.is_dir():
+            continue
+        for md in sorted(base.glob("*.md")):
+            try:
+                profile = parse_agent_md(md, source)
+            except Exception:  # noqa: BLE001 —— 单个坏文件不拖垮发现流程
+                continue
+            profiles[profile.name] = profile
+    return profiles

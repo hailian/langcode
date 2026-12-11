@@ -1,0 +1,93 @@
+"""子代理运行时：按 profile 构建独立子图并跑到完成（参照 ZCode runAgentToCompletion）。"""
+
+from __future__ import annotations
+
+import uuid
+from collections.abc import Awaitable, Callable
+from typing import Any
+
+from langchain_core.language_models.chat_models import BaseChatModel
+from langchain_core.messages import AIMessage, HumanMessage
+
+from langcode.agent.graph import build_agent_graph
+from langcode.config.models import langcodeConfig
+from langcode.llm.factory import build_model
+from langcode.permission.pipeline import PermissionGate
+from langcode.permission.service import PermissionService
+from langcode.subagent.profile import AgentProfile
+from langcode.tools.base import ToolContext
+from langcode.tools.registry import ToolRegistry
+
+ModelFactory = Callable[[AgentProfile], BaseChatModel]
+ToolEventForwarder = Callable[[str, str, dict[str, Any]], Awaitable[None]]
+
+
+class SubagentRunner:
+    """父会话持有的子代理工厂：按 profile 隔离运行。"""
+
+    def __init__(
+        self,
+        config: langcodeConfig,
+        registry: ToolRegistry,
+        approval_broker: Any,
+        parent_mode: str = "build",
+        checkpointer: Any | None = None,
+        model_factory: ModelFactory | None = None,
+        event_forwarder: ToolEventForwarder | None = None,
+        compaction_config: Any | None = None,
+    ) -> None:
+        self.config = config
+        self.registry = registry
+        self.approval_broker = approval_broker
+        self.parent_mode = parent_mode
+        self.checkpointer = checkpointer
+        self.model_factory = model_factory or self._default_model_factory
+        self.event_forwarder = event_forwarder
+        self.compaction_config = compaction_config
+
+    def _default_model_factory(self, profile: AgentProfile) -> BaseChatModel:
+        config = self.config.model_copy(deep=True)
+        if profile.model:
+            config.provider.model = profile.model
+        return build_model(config)
+
+    async def _forward_event(self, profile: AgentProfile, kind: str, payload: dict[str, Any]) -> None:
+        if self.event_forwarder is not None:
+            await self.event_forwarder(profile.name, kind, payload)
+
+    async def run(self, profile: AgentProfile, task: str, parent_ctx: ToolContext) -> str:
+        """为子代理构建独立子图（裁剪工具、独立 session/权限），跑到完成返回最终文本。"""
+        child_session_id = uuid.uuid4().hex
+        child_ctx = ToolContext(
+            working_dir=parent_ctx.working_dir,
+            session_id=child_session_id,
+            extra={"todo_store": [], "parent_session": parent_ctx.session_id},
+        )
+        disallowed = set(profile.disallowed_tools)
+        if not profile.allow_subagents:
+            disallowed.add("task")
+        child_registry = self.registry.filter_names(profile.tools, disallowed)
+
+        mode = "plan" if profile.permission_mode == "plan" else self.parent_mode
+        service = PermissionService(config=self.config.permission, mode=mode)
+        gate = PermissionGate(service, self.approval_broker).check
+        child_graph = build_agent_graph(
+            self.model_factory(profile),
+            child_registry,
+            child_ctx,
+            max_turns=profile.max_turns,
+            on_tool_event=lambda kind, payload: self._forward_event(profile, kind, payload),
+            gate=gate,
+            checkpointer=self.checkpointer,
+            compaction_config=self.compaction_config,
+            system_prefix=profile.system_prompt,
+        )
+        result = await child_graph.ainvoke(
+            {"messages": [HumanMessage(content=task)], "turns": 0},
+            config={"configurable": {"thread_id": child_session_id}},
+        )
+        for message in reversed(result.get("messages", [])):
+            if isinstance(message, AIMessage):
+                text = message.content if isinstance(message.content, str) else str(message.content)
+                return text or "（子代理无输出）"
+        return "（子代理无输出）"

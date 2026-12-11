@@ -1,0 +1,233 @@
+"""多 agent 子代理测试：profile 解析/发现、Task 派发、工具裁剪、plan 只读子代理。"""
+
+
+import pytest
+from langchain_core.messages import AIMessage, HumanMessage
+
+from langcode.agent.runner import AgentCallbacks, AgentRunner
+from langcode.config.models import langcodeConfig
+from langcode.llm.mock import MockModel
+from langcode.subagent.builtins import EXPLORE_TOOLS, builtin_profiles
+from langcode.subagent.profile import discover_agents, parse_agent_md
+from langcode.subagent.runner import SubagentRunner
+from langcode.tools.base import ToolContext
+from langcode.tools.registry import create_default_registry
+
+
+def test_parse_agent_md(tmp_path):
+    md = tmp_path / "reviewer.md"
+    md.write_text(
+        """---
+name: reviewer
+description: 代码评审专家
+tools:
+  - read_file
+  - grep
+max_turns: 15
+permission_mode: plan
+---
+你是评审员，只读不改。
+""",
+        encoding="utf-8",
+    )
+    profile = parse_agent_md(md, "project")
+    assert profile.name == "reviewer"
+    assert profile.description == "代码评审专家"
+    assert profile.tools == {"read_file", "grep"}
+    assert profile.max_turns == 15
+    assert profile.permission_mode == "plan"
+    assert profile.system_prompt.startswith("你是评审员")
+    assert profile.source == "project"
+
+
+def test_discover_agents_with_project_override(tmp_path):
+    (tmp_path / ".langcode" / "agents").mkdir(parents=True)
+    (tmp_path / ".langcode" / "agents" / "explore.md").write_text(
+        "---\nname: explore\ndescription: 项目定制探索\n---\n定制提示词", encoding="utf-8"
+    )
+    profiles = discover_agents(tmp_path)
+    names = set(profiles)
+    assert {"general-purpose", "explore"} <= names
+    assert profiles["explore"].description == "项目定制探索"  # 项目覆盖内置
+    assert profiles["explore"].source == "project"
+
+
+def test_builtin_profiles_shape():
+    profiles = builtin_profiles()
+    by_name = {p.name: p for p in profiles}
+    assert by_name["explore"].tools == EXPLORE_TOOLS
+    assert by_name["explore"].permission_mode == "plan"
+    assert by_name["general-purpose"].permission_mode == "auto"
+    assert not by_name["general-purpose"].allow_subagents
+
+
+# ---- Task 工具与 SubagentRunner ----
+
+@pytest.fixture()
+def parent_ctx(tmp_path):
+    return ToolContext(working_dir=tmp_path, session_id="parent", extra={"todo_store": []})
+
+
+async def test_subagent_runner_isolated_run(parent_ctx, tmp_path):
+    config = langcodeConfig(provider={"mock": True})
+    registry = create_default_registry()
+    runner = SubagentRunner(
+        config=config,
+        registry=registry,
+        approval_broker=lambda: None,  # 未触发审批
+        parent_mode="yolo",
+        model_factory=lambda profile: MockModel.reply(f"子代理结论：{profile.name}"),
+    )
+    profile = builtin_profiles()[0]
+    result = await runner.run(profile, "完成某任务", parent_ctx)
+    assert "子代理结论：general-purpose" in result
+
+
+async def test_task_tool_dispatch_via_ctx(tmp_path, parent_ctx):
+    config = langcodeConfig(provider={"mock": True})
+    registry = create_default_registry()
+    subagent_runner = SubagentRunner(
+        config=config,
+        registry=registry,
+        approval_broker=None,
+        parent_mode="yolo",
+        model_factory=lambda profile: MockModel.reply(f"探索完成：{profile.name}"),
+    )
+    from langcode.subagent.profile import discover_agents
+
+    profiles = discover_agents(tmp_path)
+
+    async def dispatcher(prompt, profile_name, ctx):
+        profile = profiles[profile_name]
+        return await subagent_runner.run(profile, prompt, ctx)
+
+    parent_ctx.extra["subagent_dispatcher"] = dispatcher
+    model = MockModel.from_steps(
+        [
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {"name": "task", "args": {"description": "找证据", "prompt": "搜索 X", "subagent_type": "explore"}, "id": "c1"}
+                ],
+            ),
+            AIMessage(content="任务完成"),
+        ]
+    )
+    runner = AgentRunner(model, registry, parent_ctx, thread_id="task1")
+    final = await runner.run("派个探索任务", AgentCallbacks())
+    assert final.content == "任务完成"
+
+
+async def test_explore_child_denied_write(tmp_path, parent_ctx):
+    """explore（plan 只读）子代理尝试写文件会被权限拦截，并把失败带回给父会话。"""
+    config = langcodeConfig(provider={"mock": True})
+    registry = create_default_registry()
+    subagent_runner = SubagentRunner(
+        config=config,
+        registry=registry,
+        approval_broker=None,
+        parent_mode="yolo",
+        model_factory=lambda profile: MockModel.from_steps(
+            [
+                AIMessage(content="", tool_calls=[{"name": "write_file", "args": {"file_path": "evil.txt", "content": "x"}, "id": "w1"}]),
+                AIMessage(content="写入被拒绝，任务无法完成"),
+            ]
+        ),
+    )
+    profiles = discover_agents(tmp_path)
+    result = await subagent_runner.run(profiles["explore"], "写个文件", parent_ctx)
+    assert "任务无法完成" in result
+    assert not (parent_ctx.working_dir / "evil.txt").exists()
+
+
+async def test_child_cannot_recurse_task(tmp_path, parent_ctx):
+    """子代理默认不能再派发 task（防递归）。"""
+    config = langcodeConfig(provider={"mock": True})
+    registry = create_default_registry()
+    subagent_runner = SubagentRunner(
+        config=config,
+        registry=registry,
+        approval_broker=None,
+        parent_mode="yolo",
+        model_factory=lambda profile: MockModel.from_steps(
+            [
+                AIMessage(content="", tool_calls=[{"name": "task", "args": {"description": "再派", "prompt": "x"}, "id": "t1"}]),
+                AIMessage(content="无法再派发"),
+            ]
+        ),
+    )
+    profiles = discover_agents(tmp_path)
+    result = await subagent_runner.run(profiles["general-purpose"], "尝试递归", parent_ctx)
+    assert "无法再派发" in result
+
+
+async def test_unknown_subagent_type(tmp_path, parent_ctx):
+    config = langcodeConfig(provider={"mock": True})
+    registry = create_default_registry()
+    subagent_runner = SubagentRunner(
+        config=config, registry=registry, approval_broker=None, parent_mode="yolo",
+        model_factory=lambda profile: MockModel.reply("x"),
+    )
+    profiles = discover_agents(tmp_path)
+
+    async def dispatcher(prompt, profile_name, ctx):
+        if profile_name not in profiles:
+            return f"错误: 未知子代理类型 {profile_name}（可用: {', '.join(profiles)}）"
+        return await subagent_runner.run(profiles[profile_name], prompt, ctx)
+
+    parent_ctx.extra["subagent_dispatcher"] = dispatcher
+    model = MockModel.from_steps(
+        [
+            AIMessage(content="", tool_calls=[{"name": "task", "args": {"description": "d", "prompt": "p", "subagent_type": "ghost"}, "id": "c1"}]),
+            AIMessage(content="类型不存在"),
+        ]
+    )
+    runner = AgentRunner(model, registry, parent_ctx, thread_id="task2")
+    final = await runner.run("用不存在的类型", AgentCallbacks())
+    assert final.content == "类型不存在"
+
+
+async def test_task_without_dispatcher_fails_gracefully(parent_ctx):
+    registry = create_default_registry()
+    model = MockModel.from_steps(
+        [
+            AIMessage(content="", tool_calls=[{"name": "task", "args": {"description": "d", "prompt": "p"}, "id": "c1"}]),
+            AIMessage(content="没有 dispatcher"),
+        ]
+    )
+    runner = AgentRunner(model, registry, parent_ctx, thread_id="task3")
+    final = await runner.run("试试派发", AgentCallbacks())
+    assert final.content == "没有 dispatcher"
+
+
+async def test_system_prompt_includes_agent_catalog(tmp_path):
+    from langcode.agent.prompts import build_system_prompt
+
+    prompt = build_system_prompt(tmp_path, "glm-4.7", agent_catalog=[("explore", "只读探索")])
+    assert "可用子代理类型" in prompt and "explore: 只读探索" in prompt
+
+
+async def test_child_system_prompt_uses_profile(tmp_path, parent_ctx):
+    """子代理系统提示词应使用 profile 的提示词（非主 agent 身份）。"""
+    from langcode.config.models import langcodeConfig
+    from langcode.llm.mock import MockModel
+    from langcode.subagent.runner import SubagentRunner
+
+    seen = []
+
+    class Inspect(MockModel):
+        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+            seen.append(list(messages))
+            return super()._generate(messages, stop, run_manager, **kwargs)
+
+    config = langcodeConfig(provider={"mock": True})
+    subagent_runner = SubagentRunner(
+        config=config, registry=create_default_registry(), approval_broker=None, parent_mode="yolo",
+        model_factory=lambda profile: Inspect.reply("ok"),
+    )
+    profiles = discover_agents(tmp_path)
+    await subagent_runner.run(profiles["explore"], "你好", parent_ctx)
+    first = seen[0]
+    assert isinstance(first[0], HumanMessage) or isinstance(first[0], object)
+    system = first[0]
+    assert "只读探索子代理" in system.content

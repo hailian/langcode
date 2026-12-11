@@ -26,7 +26,7 @@ def test_default_registry_has_all_tools():
     registry = create_default_registry()
     assert set(registry.names()) == {
         "bash", "read_file", "write_file", "edit_file", "glob", "grep",
-        "webfetch", "todo_write", "todo_read",
+        "webfetch", "todo_write", "todo_read", "task",
     }
 
 

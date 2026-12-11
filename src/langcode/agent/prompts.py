@@ -36,8 +36,13 @@ def _git_branch(cwd: Path) -> str | None:
     return branch or None
 
 
-def build_system_prompt(working_dir: Path, model_name: str) -> str:
-    """组装系统提示词：身份 / 环境 / 工具规则 / 输出风格。"""
+def build_system_prompt(
+    working_dir: Path,
+    model_name: str,
+    system_prefix: str = "",
+    agent_catalog: list[tuple[str, str]] | None = None,
+) -> str:
+    """组装系统提示词：身份（可被子代理 profile 前缀覆盖）/ 环境 / 工具规则 / agent 目录 / 输出风格。"""
     cwd = str(working_dir)
     today = datetime.date.today().isoformat()
     branch = _git_branch(working_dir)
@@ -45,12 +50,22 @@ def build_system_prompt(working_dir: Path, model_name: str) -> str:
     if branch:
         env_lines.append(f"- git 分支: {branch}")
     env_lines.append("- 平台: linux")
-    return "\n\n".join(
-        [
-            "你是 langcode，一个交互式编码 agent：可以读写文件、执行命令、搜索代码、"
-            "抓取网页，并维护任务清单。用工具解决实际任务，不虚构结果。",
-            "# 环境信息\n" + "\n".join(env_lines),
-            TOOL_GUIDANCE,
-            OUTPUT_STYLE,
-        ]
+    identity = (
+        system_prefix
+        if system_prefix
+        else "你是 langcode，一个交互式编码 agent：可以读写文件、执行命令、搜索代码、"
+        "抓取网页，并维护任务清单。用工具解决实际任务，不虚构结果。"
     )
+    sections = [
+        identity,
+        "# 环境信息\n" + "\n".join(env_lines),
+        TOOL_GUIDANCE,
+    ]
+    if agent_catalog:
+        catalog_lines = [f"- {name}: {description}" for name, description in agent_catalog]
+        sections.append(
+            "# 可用子代理类型\n"
+            "用 task 工具派发独立任务（prompt 必须自包含）:\n" + "\n".join(catalog_lines)
+        )
+    sections.append(OUTPUT_STYLE)
+    return "\n\n".join(sections)

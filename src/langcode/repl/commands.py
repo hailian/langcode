@@ -117,6 +117,13 @@ def _cmd_compact(app: REPLApp, _args: str) -> None:
     app._pending_async = app.compact_now()
 
 
+def _cmd_agents(app: REPLApp, _args: str) -> None:
+    app.console.print("[bold]子代理类型[/bold]（task 工具派发）")
+    for profile in app.agent_profiles.values():
+        mode = "plan/只读" if profile.permission_mode == "plan" else "auto"
+        app.console.print(f"  [bold]{profile.name}[/bold]（{profile.source}, {mode}）: {profile.description}")
+
+
 BUILTIN_COMMANDS: list[SlashCommand] = [
     SlashCommand("help", "显示本帮助", _cmd_help),
     SlashCommand("model", "查看当前模型配置", _cmd_model),
@@ -125,6 +132,7 @@ BUILTIN_COMMANDS: list[SlashCommand] = [
     SlashCommand("sessions", "列出会话", _cmd_sessions),
     SlashCommand("resume", "恢复会话 /resume <id 前缀>", _cmd_resume),
     SlashCommand("new", "开启新会话", _cmd_new),
+    SlashCommand("agents", "列出子代理类型", _cmd_agents),
     SlashCommand("compact", "手动压缩上下文（摘要替换旧消息）", _cmd_compact),
     SlashCommand("clear", "清空本轮会话上下文", _cmd_clear),
     SlashCommand("version", "显示版本", _cmd_version),

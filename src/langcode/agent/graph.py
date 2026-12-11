@@ -34,6 +34,8 @@ def build_agent_graph(
     checkpointer: Any | None = None,
     compaction_config: Any | None = None,
     compaction_model: BaseChatModel | None = None,
+    system_prefix: str = "",
+    agent_catalog: list[tuple[str, str]] | None = None,
 ) -> CompiledStateGraph:
     """构建 agent 图。
 
@@ -43,6 +45,7 @@ def build_agent_graph(
     checkpointer 传入 LangGraph saver 时，状态按 thread_id 持久化。
     compaction_config 提供 auto compact（摘要替换旧消息）与 microcompact；
     compaction_model 用于摘要生成，缺省复用主模型（生产可配更便宜的模型）。
+    system_prefix 前置身份提示词（子代理 profile），并进系统提示词组装。
     """
     from langcode.agent.compaction import apply_auto_compact, compacted_view
 
@@ -74,7 +77,14 @@ def build_agent_graph(
         # microcompact：视图级裁剪旧工具结果（不改持久状态）
         if compaction_config is not None:
             messages = compacted_view(messages, compaction_config)
-        system = SystemMessage(content=build_system_prompt(ctx.working_dir, getattr(model, "model_name", "unknown")))
+        system = SystemMessage(
+            content=build_system_prompt(
+                ctx.working_dir,
+                getattr(model, "model_name", "unknown"),
+                system_prefix=system_prefix,
+                agent_catalog=agent_catalog,
+            )
+        )
         if not messages or not isinstance(messages[0], SystemMessage):
             messages = [system, *messages]
         response = await model_with_tools.ainvoke(messages)
