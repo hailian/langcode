@@ -1,10 +1,11 @@
-"""CLI 入口：REPL、无交互模式与子命令。
+"""CLI 入口：REPL、无交互模式与子命令。"""
 
-当前为脚手架阶段的最小入口，后续功能提交逐步扩展。
-"""
+from __future__ import annotations
 
 import argparse
+import asyncio
 import sys
+from pathlib import Path
 
 from langcode import __version__
 
@@ -22,21 +23,47 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="PROMPT",
         help="无交互模式：执行单个 prompt 后退出",
     )
+    parser.add_argument(
+        "-C",
+        "--cwd",
+        dest="cwd",
+        metavar="DIR",
+        help="工作目录（默认当前目录）",
+    )
+    parser.add_argument(
+        "-v",
+        "--verbose",
+        action="store_true",
+        help="工具结果完整输出",
+    )
     return parser
+
+
+def _run(args: argparse.Namespace) -> int:
+    from langcode.config.loader import load_config
+    from langcode.repl.app import REPLApp
+
+    config = load_config(cwd=Path(args.cwd) if args.cwd else None)
+    working_dir = Path(args.cwd) if args.cwd else Path.cwd()
+    app = REPLApp(config, working_dir=working_dir, verbose=args.verbose)
+    if args.prompt:
+        return asyncio.run(app.run_once(args.prompt)) is None and 1 or 0
+    return asyncio.run(app.run_interactive())
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    if args.prompt:
-        # 无交互模式在后续功能提交中接入 agent。
-        print(f"langcode {__version__}：-p 模式尚未接入 agent（脚手架阶段）")
-        return 0
-    if not sys.stdin.isatty():
-        parser.print_help()
-        return 0
-    print(f"langcode {__version__}：REPL 将在后续功能提交中提供")
-    return 0
+    if args.cwd and not Path(args.cwd).is_dir():
+        parser.error(f"工作目录不存在: {args.cwd}")
+    try:
+        return _run(args)
+    except RuntimeError as exc:  # 配置类错误（缺 key 等）
+        print(f"错误: {exc}", file=sys.stderr)
+        return 2
+    except ValueError as exc:  # 配置文件损坏
+        print(f"配置错误: {exc}", file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":

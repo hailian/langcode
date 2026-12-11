@@ -52,6 +52,8 @@ class AgentRunner:
     ) -> None:
         self.thread_id = thread_id or uuid.uuid4().hex
         self._callbacks: AgentCallbacks | None = None
+        # 无 checkpointer 时的跨轮上下文：最近一次运行的完整状态（REPL 用）
+        self.last_values: dict[str, Any] = {}
         self.graph: CompiledStateGraph = build_agent_graph(
             model, registry, ctx, max_turns=max_turns, on_tool_event=self._bridge_tool_event
         )
@@ -69,11 +71,15 @@ class AgentRunner:
                 payload["name"], {"ok": payload["ok"], "output": payload["output"]}
             )
 
-    async def run(self, user_text: str, callbacks: AgentCallbacks | None = None) -> AIMessage:
+    async def run(
+        self, user_text: str, callbacks: AgentCallbacks | None = None, history: list | None = None
+    ) -> AIMessage:
+        """执行一轮对话。history 传入此前轮次的完整消息列表（无 checkpointer 时维持上下文）。"""
         callbacks = callbacks or AgentCallbacks()
         self._callbacks = callbacks
         try:
-            state_input: dict[str, Any] = {"messages": [HumanMessage(content=user_text)], "turns": 0}
+            messages = [*(history or []), HumanMessage(content=user_text)]
+            state_input: dict[str, Any] = {"messages": messages, "turns": 0}
             latest_values: dict[str, Any] = {}
             async for mode, payload in self.graph.astream(
                 state_input, config=self.config, stream_mode=["messages", "values"]
@@ -94,6 +100,7 @@ class AgentRunner:
         finally:
             self._callbacks = None
         final_ai = self._final_message(latest_values)
+        self.last_values = latest_values
         if callbacks.on_assistant_message:
             callbacks.on_assistant_message(final_ai)
         return final_ai
