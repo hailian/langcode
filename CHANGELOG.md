@@ -23,3 +23,7 @@
 - 分层配置系统：内置默认 < `~/.langcode/config.json` < 项目 `.langcode/config.json` < `langcode_*` 环境变量，pydantic 统一校验，损坏/非法配置报错带来源路径（`config/`）。
 - 模型接入：OpenAI 兼容工厂（默认智谱 GLM，可配 DeepSeek/Kimi 等任意兼容端点）与离线 `MockModel`（脚本化多步工具调用、流式分片），`langcode_MOCK=1` 零配置体验（`llm/`）。
 - 项目脚手架：`pyproject.toml`（entry point `langcode`）、`.gitignore`、`.env.example`、README 与 CHANGELOG 骨架，依赖统一使用国内清华源 pip 安装。
+
+### Fixed
+
+- 会话恢复：`-p` 一次性模式配合 `--resume ID` 时不再忽略恢复参数，先恢复会话再执行单轮 prompt，会话不存在则报错返回 2（`cli.py`）；同时修复 `REPLApp` 初始化时 runner 线程 id 与会话元数据 id 不一致的问题（runner 拿到空 thread_id 后另生成 uuid，导致检查点写在一个线程、恢复时查另一个线程），新会话统一使用同一 id，恢复后模型可正确看到历史（`repl/app.py`）。

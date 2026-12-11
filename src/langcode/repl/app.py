@@ -47,7 +47,7 @@ class REPLApp:
         self.request_quit = False
         self.history: list[AnyMessage] = []
         self.streamed_last_turn = False
-        self._thread_id = thread_id
+        self._thread_id = thread_id or self.ctx.session_id
         self._runner = None  # 惰性构建：模型缺 key 时把报错留给调用方处理
         self._model = None
         # 会话持久化：元数据与检查点共用同一 SQLite 文件（config 或默认路径）

@@ -94,6 +94,9 @@ def _run(args: argparse.Namespace) -> int:
 
     if args.prompt:
         app = REPLApp(config, working_dir=working_dir, verbose=args.verbose, headless=True)
+        if args.resume and not app.resume_session(args.resume):
+            print(f"未找到会话: {args.resume}", file=sys.stderr)
+            return 2
         return asyncio.run(app.run_once(args.prompt)) is None and 1 or 0
 
     app = REPLApp(config, working_dir=working_dir, verbose=args.verbose)

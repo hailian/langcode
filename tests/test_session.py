@@ -162,3 +162,85 @@ async def test_repl_new_and_resume(repl_config, tmp_path):
         assert not app.resume_session("zzzz")
     finally:
         await app.aclose()
+
+
+# ---- CLI 一次性模式恢复会话（回归）----
+
+def test_headless_mode_resumes_session(monkeypatch):
+    """-p 一次性模式传入 --resume 时，必须先恢复会话再执行。"""
+    from langcode import cli
+    from langcode.config.models import langcodeConfig
+
+    config = langcodeConfig(provider={"mock": True})
+    monkeypatch.setattr("langcode.config.loader.load_config", lambda **kwargs: config)
+    calls = {}
+
+    class FakeApp:
+        def __init__(self, config, working_dir, verbose, headless):
+            calls["headless"] = headless
+
+        def resume_session(self, sid):
+            calls["resume"] = sid
+            return True
+
+        async def run_once(self, prompt):
+            calls["prompt"] = prompt
+            return "ok"
+
+    monkeypatch.setattr("langcode.repl.app.REPLApp", FakeApp)
+    args = cli.build_parser().parse_args(["-p", "你好", "--resume", "abc12345"])
+    assert cli._run(args) == 0
+    assert calls == {"headless": True, "resume": "abc12345", "prompt": "你好"}
+
+
+def test_headless_mode_resume_not_found(monkeypatch, capsys):
+    """--resume 指向不存在的会话时报错返回 2，不执行 prompt。"""
+    from langcode import cli
+    from langcode.config.models import langcodeConfig
+
+    config = langcodeConfig(provider={"mock": True})
+    monkeypatch.setattr("langcode.config.loader.load_config", lambda **kwargs: config)
+
+    class FakeApp:
+        def __init__(self, config, working_dir, verbose, headless):
+            pass
+
+        def resume_session(self, sid):
+            return False
+
+        async def run_once(self, prompt):
+            raise AssertionError("resume 失败不应执行 prompt")
+
+    monkeypatch.setattr("langcode.repl.app.REPLApp", FakeApp)
+    args = cli.build_parser().parse_args(["-p", "你好", "--resume", "zzzzzzzz"])
+    assert cli._run(args) == 2
+    assert "未找到会话" in capsys.readouterr().err
+
+
+async def test_headless_resume_restores_history(repl_config, monkeypatch, tmp_path):
+    """-p 恢复会话后，模型输入应包含被恢复会话的历史消息。"""
+    from langchain_core.messages import AIMessage
+
+    from langcode.llm.mock import MockModel
+    from langcode.repl.app import REPLApp
+
+    seen = []
+
+    class Inspect(MockModel):
+        def _stream(self, messages, stop=None, run_manager=None, **kwargs):
+            seen.append(list(messages))
+            yield from super()._stream(messages, stop, run_manager, **kwargs)
+
+    model = Inspect.from_steps([AIMessage(content="第一答"), AIMessage(content="第二答")])
+    monkeypatch.setattr("langcode.repl.app.build_model", lambda config: model)
+
+    app1 = REPLApp(repl_config, working_dir=tmp_path, headless=True)
+    await app1.run_once("第一问")
+    sid = app1.ctx.session_id
+
+    app2 = REPLApp(repl_config, working_dir=tmp_path, headless=True)
+    assert app2.resume_session(sid)
+    await app2.run_once("第二问")
+
+    texts = [str(m.content) for m in seen[1]]
+    assert "第一问" in texts and "第一答" in texts, texts
