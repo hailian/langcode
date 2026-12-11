@@ -106,3 +106,53 @@ async def test_command_model_and_tools(app):
     out = app.console.export_text()
     assert "glm-4.7" in out and "mock" in out
     assert "bash" in out
+
+
+def test_command_mode_switch(app):
+    """/mode 切换权限模式时，service、config、broker 与 runner 闸门同步。"""
+    from langcode.agent.runner import AgentRunner
+    from langcode.permission.broker import AllowAllBroker, InteractiveApprovalBroker
+    from langcode.tools.base import ToolContext
+    from langcode.tools.registry import create_default_registry
+
+    ctx = ToolContext(working_dir=app.ctx.working_dir, session_id="t", extra={"todo_store": []})
+    app._runner = AgentRunner(
+        MockModel.reply("ok"),
+        create_default_registry(),
+        ctx,
+        permission_service=app.permission_service,
+        approval_broker=app.approval_broker,
+    )
+
+    app.handle_command("/mode")
+    assert "build" in app.console.export_text()
+
+    assert app.handle_command("/mode yolo")
+    assert app.permission_service.mode == "yolo"
+    assert app.config.permission.mode == "yolo"
+    assert isinstance(app.approval_broker, AllowAllBroker)
+    assert app._runner.gate.broker is app.approval_broker
+
+    # 切回 build 必须恢复交互式 broker，避免沿用全放行造成越权
+    assert app.handle_command("/mode build")
+    assert app.permission_service.mode == "build"
+    assert isinstance(app.approval_broker, InteractiveApprovalBroker)
+    assert app._runner.gate.broker is app.approval_broker
+
+    app.handle_command("/mode sudo")
+    assert app.permission_service.mode == "build"
+
+
+def test_command_mode_switch_headless(tmp_path):
+    """headless 下切回非 yolo 模式使用 DenyAllBroker。"""
+    from langcode.permission.broker import AllowAllBroker, DenyAllBroker
+    from langcode.repl.app import REPLApp
+
+    app = REPLApp(langcodeConfig(provider={"mock": True}), working_dir=tmp_path, headless=True)
+    try:
+        assert app.handle_command("/mode yolo")
+        assert isinstance(app.approval_broker, AllowAllBroker)
+        assert app.handle_command("/mode build")
+        assert isinstance(app.approval_broker, DenyAllBroker)
+    finally:
+        app.store.close()

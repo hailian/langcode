@@ -7,6 +7,7 @@
 
 ### Added
 
+- `/mode` 命令：查看或切换权限模式（`/mode <plan|build|edit|yolo>`），切换时同步配置、权限服务与审批 broker；已构建的 runner 闸门一并更新 broker，避免从 yolo 切回 build 时沿用全放行（`repl/commands.py`、`repl/app.py`、`agent/runner.py`）。
 - .env 自动加载：从 `.venv` 同级目录读取 `.env`（非 venv 回退当前目录），自动并入配置（KEY=VALUE、忽略注释、剥离成对引号），层级位于项目配置之后、真实环境变量之前；`resolve_api_key` 同步支持从 `.env` 读取自定义 `api_key_env`（`config/loader.py`）。
 - 文档与端到端验证：README 全功能文档（安装/配置参考/权限模式表/workflow 写法/REPL 命令/架构）、scripts/smoke.sh 离线端到端冒烟（版本 → -p agent loop → 会话落库 → workflow agent+command+落盘 → 非法配置报错）。
 - MCP 客户端集成：MultiServerMCPClient 逐 server 连接（stdio/http/sse，单 server 失败降级为状态提示不中断会话）；工具桥接为 mcp__<server>__<tool> 命名的 ToolSpec 注册进统一注册表（JSON schema → pydantic 模型转换）；/mcp 状态命令；依赖可选安装 `-e ".[mcp]"`；FastMCP stdio server 端到端测试（`mcp_client.py`）。

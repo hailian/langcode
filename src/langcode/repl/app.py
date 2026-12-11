@@ -43,6 +43,7 @@ class REPLApp:
         )
         self.renderer = Renderer(self.console, verbose=verbose)
         self.verbose = verbose
+        self.headless = headless
         self.commands: list[SlashCommand] = list(BUILTIN_COMMANDS)
         self.request_quit = False
         self.history: list[AnyMessage] = []
@@ -104,6 +105,25 @@ class REPLApp:
             self.approval_broker = DenyAllBroker()
         else:
             self.approval_broker = InteractiveApprovalBroker(self.console)
+
+    def set_permission_mode(self, mode: str) -> None:
+        """切换权限模式，并同步审批 broker 与已构建 runner 的闸门。"""
+        from langcode.permission.broker import (
+            AllowAllBroker,
+            DenyAllBroker,
+            InteractiveApprovalBroker,
+        )
+
+        self.config.permission.mode = mode
+        self.permission_service.mode = mode
+        if mode == "yolo":
+            self.approval_broker = AllowAllBroker()
+        elif self.headless:
+            self.approval_broker = DenyAllBroker()
+        else:
+            self.approval_broker = InteractiveApprovalBroker(self.console)
+        if self._runner is not None:
+            self._runner.set_broker(self.approval_broker)
 
     # ---- 会话生命周期 ----
 
@@ -496,7 +516,7 @@ class REPLApp:
             self.renderer.info(f"langcode 已就绪 · {model_label} · 会话 {self.ctx.session_id[:8]} · /help 查看命令 · /quit 退出")
             while not self.request_quit:
                 try:
-                    user_text = self.console.input("[bold green]you >[/bold green] ")
+                    user_text = self.console.input("[bold green]human >[/bold green] ")
                 except (KeyboardInterrupt, EOFError):
                     break
                 await self.process_input(user_text)

@@ -80,6 +80,23 @@ def _cmd_permissions(app: REPLApp, _args: str) -> None:
     app.console.print("[dim]模式说明: plan=只读探索 build=默认确认写操作 edit=文件编辑免确认 yolo=全放行[/dim]")
 
 
+_MODES = ("plan", "build", "edit", "yolo")
+
+
+def _cmd_mode(app: REPLApp, args: str) -> None:
+    target = args.strip().lower()
+    if not target:
+        app.console.print(f"[bold]权限模式[/bold]: {app.permission_service.mode}")
+        app.console.print(f"[dim]可选: {' / '.join(_MODES)}（/mode <mode> 切换）[/dim]")
+        return
+    if target not in _MODES:
+        app.renderer.info(f"未知模式 {target}（可选: {' / '.join(_MODES)}）")
+        return
+    old = app.permission_service.mode
+    app.set_permission_mode(target)
+    app.renderer.info(f"权限模式: {old} → {target}")
+
+
 def _render_session_list(app: REPLApp) -> None:
     sessions = app.store.list_sessions()
     if not sessions:
@@ -192,6 +209,7 @@ BUILTIN_COMMANDS: list[SlashCommand] = [
     SlashCommand("model", "查看当前模型配置", _cmd_model),
     SlashCommand("tools", "列出已注册工具", _cmd_tools),
     SlashCommand("permissions", "查看权限模式与规则", _cmd_permissions),
+    SlashCommand("mode", "查看/切换权限模式: /mode <plan|build|edit|yolo>", _cmd_mode),
     SlashCommand("sessions", "列出会话", _cmd_sessions),
     SlashCommand("resume", "恢复会话 /resume <id 前缀>", _cmd_resume),
     SlashCommand("new", "开启新会话", _cmd_new),

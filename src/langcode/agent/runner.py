@@ -70,19 +70,19 @@ class AgentRunner:
         self._callbacks: AgentCallbacks | None = None
         # 无 checkpointer 时的跨轮上下文：最近一次运行的完整状态（REPL 用）
         self.last_values: dict[str, Any] = {}
-        gate = None
+        self.gate: Any | None = None
         if permission_service is not None:
             from langcode.permission.pipeline import PermissionGate
 
             broker = approval_broker or AllowAllStub()
-            gate = PermissionGate(permission_service, broker).check
+            self.gate = PermissionGate(permission_service, broker)
         self.graph: CompiledStateGraph = build_agent_graph(
             model,
             registry,
             ctx,
             max_turns=max_turns,
             on_tool_event=self._bridge_tool_event,
-            gate=gate,
+            gate=self.gate.check if self.gate is not None else None,
             checkpointer=checkpointer,
             compaction_config=compaction_config,
             compaction_model=compaction_model,
@@ -97,6 +97,11 @@ class AgentRunner:
         """切换会话线程（/resume 用）。"""
         self.thread_id = thread_id
         self.config = {"configurable": {"thread_id": thread_id}}
+
+    def set_broker(self, broker: Any) -> None:
+        """切换审批 broker（/mode 切换权限模式时同步）。"""
+        if self.gate is not None:
+            self.gate.broker = broker
 
     async def _bridge_tool_event(self, kind: str, payload: dict[str, Any]) -> None:
         """图内工具事件 → 同步 UI 回调。"""
