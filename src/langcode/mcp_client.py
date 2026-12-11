@@ -1,0 +1,144 @@
+"""MCP 客户端：stdio/http(sse) server 连接与工具桥接（命名 mcp__<server>__<tool>）。
+
+依赖可选安装：pip install -e ".[mcp]"（langchain-mcp-adapters + mcp）。
+"""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from langcode.config.models import McpConfig, McpServerConfig
+
+_TYPE_MAP = {
+    "string": str,
+    "integer": int,
+    "number": float,
+    "boolean": bool,
+    "array": list,
+    "object": dict,
+}
+
+
+def json_schema_to_model(name: str, schema: dict) -> type:
+    """把 MCP 工具的 JSON schema 转为 pydantic 模型（供 ToolSpec 校验与 bind_tools）。"""
+    import pydantic
+
+    properties = schema.get("properties") or {}
+    required = set(schema.get("required") or [])
+    fields: dict[str, tuple] = {}
+    for prop, meta in properties.items():
+        meta = meta if isinstance(meta, dict) else {}
+        py_type = _TYPE_MAP.get(meta.get("type", "string"), str)
+        description = meta.get("description", "")
+        default = meta.get("default")
+        if prop in required and default is None:
+            fields[prop] = (py_type, pydantic.Field(..., description=description))
+        else:
+            fields[prop] = (py_type | None, pydantic.Field(default=default, description=description))
+    if not fields:
+        fields["payload"] = (dict | None, pydantic.Field(default=None, description="自由参数"))
+    return pydantic.create_model(f"{name}_Args", **fields)
+
+
+@dataclass
+class McpServerStatus:
+    name: str
+    type: str
+    connected: bool
+    tool_count: int = 0
+    error: str = ""
+
+
+class McpManager:
+    """按配置逐个连接 MCP server；单 server 失败不影响其他。"""
+
+    def __init__(self, config: McpConfig, working_dir: Path) -> None:
+        self.config = config
+        self.working_dir = working_dir
+        self._clients: dict[str, Any] = {}
+        self._tools: dict[str, list[Any]] = {}  # server -> tools
+        self._status: dict[str, McpServerStatus] = {}
+
+    @staticmethod
+    def available() -> bool:
+        try:
+            import langchain_mcp_adapters  # noqa: F401
+
+            return True
+        except ImportError:
+            return False
+
+    def _connection(self, server: McpServerConfig) -> dict[str, Any] | None:
+        """配置转连接定义；缺关键字段返回 None（状态里给原因）。"""
+        if server.type == "stdio":
+            if not server.command:
+                return None
+            return {
+                "transport": "stdio",
+                "command": server.command,
+                "args": server.args,
+                "env": {**os.environ, **server.env},
+                "cwd": str(server.cwd) if server.cwd else str(self.working_dir),
+            }
+        if server.type in ("http", "sse"):
+            if not server.url:
+                return None
+            transport = "streamable_http" if server.type == "http" else "sse"
+            return {"transport": transport, "url": server.url, "headers": server.headers}
+        return None
+
+    async def connect(self) -> list[McpServerStatus]:
+        """连接全部 enabled server 并拉取工具。"""
+        self._status = {}
+        self._tools = {}
+        self._clients = {}
+        if not self.config.enabled or not self.available():
+            reason = "MCP 未启用" if not self.config.enabled else "MCP 依赖未安装（pip install -e '.[mcp]'）"
+            for name, server in self.config.servers.items():
+                self._status[name] = McpServerStatus(name, server.type, False, error=reason)
+            return self.status_list()
+        from langchain_mcp_adapters.client import MultiServerMCPClient
+
+        for name, server in self.config.servers.items():
+            if not server.enabled:
+                self._status[name] = McpServerStatus(name, server.type, False, error="已禁用")
+                continue
+            connection = self._connection(server)
+            if connection is None:
+                self._status[name] = McpServerStatus(
+                    name, server.type, False, error="缺少 command/url 配置"
+                )
+                continue
+            try:
+                client = MultiServerMCPClient({name: connection})
+                tools = await client.get_tools()
+                self._clients[name] = client
+                self._tools[name] = tools
+                self._status[name] = McpServerStatus(name, server.type, True, tool_count=len(tools))
+            except Exception as exc:  # noqa: BLE001 —— 单 server 失败不影响整体
+                self._status[name] = McpServerStatus(
+                    name, server.type, False, error=f"{type(exc).__name__}: {exc}"
+                )
+        return self.status_list()
+
+    def all_tools(self) -> list[tuple[str, Any]]:
+        """全部已连接 server 的工具 [(server, tool)]。"""
+        pairs: list[tuple[str, Any]] = []
+        for server, tools in self._tools.items():
+            for tool in tools:
+                pairs.append((server, tool))
+        return pairs
+
+    def status_list(self) -> list[McpServerStatus]:
+        ordered = []
+        for name in self.config.servers:
+            if name in self._status:
+                ordered.append(self._status[name])
+        return ordered
+
+    async def aclose(self) -> None:
+        self._clients = {}
+        self._tools = {}

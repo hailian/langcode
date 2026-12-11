@@ -7,6 +7,7 @@
 
 ### Added
 
+- MCP 客户端集成：MultiServerMCPClient 逐 server 连接（stdio/http/sse，单 server 失败降级为状态提示不中断会话）；工具桥接为 mcp__<server>__<tool> 命名的 ToolSpec 注册进统一注册表（JSON schema → pydantic 模型转换）；/mcp 状态命令；依赖可选安装 `-e ".[mcp]"`；FastMCP stdio server 端到端测试（`mcp_client.py`）。
 - hooks 生命周期钩子：进程 hooks（stdin JSON → stdout JSON，exit 2 = 阻断，超时/非 JSON/非零退出记录失败不中断主流程）；事件 SessionStart（附加上下文注入首轮）、UserPromptSubmit（阻断或前置上下文）、PreToolUse（先于权限闸门，可阻断工具）、PostToolUse（反馈回灌工具消息）、Stop（continue+上下文触发一次补充轮）；matcher 正则过滤；/hooks 命令（`hooks/`）。
 - 技能系统：SKILL.md 发现（项目 .langcode/skills/<name>/ 与 ~/.langcode/skills/，坏文件跳过不拖垮发现）、描述目录注入系统提示词（匹配场景时先加载再执行）、skill 工具按需加载正文（未知技能走统一错误通道）、/skills 命令；examples/skills/release-commit 发布提交规范示例（`skills.py`、`tools/skill.py`）。
 - workflow 引擎：YAML 声明式（inputs/steps/output_file/output_step），pydantic schema + 图结构校验（id 唯一、依赖只向前、parallel_for/skip_if_empty/agent 引用合法）；步骤类型 agent（派发子代理，复用 SubagentRunner，默认禁止再派发 task）与 command（bash，输出剥离 exit code 行）；parallel_for 按前序输出逐行 fan-out（{item} 模板 + max_concurrency 信号量并行）；skip_if_empty 条件跳过；模板渲染 {inputs}/{前序步骤}/{item} 不识别占位符原样保留；报告写 output_file（默认最后 agent 步骤产出）；/workflow list|run 命令与 `langcode workflow` 子命令；examples/workflows/code-review.yaml 三步评审示例（`workflow/`）。

@@ -63,6 +63,10 @@ class REPLApp:
         self.agent_profiles = discover_agents(self.working_dir)
         self.ctx.extra["subagent_dispatcher"] = self._dispatch_subagent
         self._agent_catalog = [(p.name, p.description) for p in self.agent_profiles.values()]
+        # MCP：管理器（连接在 _ensure_session 阶段）
+        from langcode.mcp_client import McpManager
+
+        self.mcp = McpManager(config.mcp, self.working_dir)
         # hooks：进程级生命周期钩子
         from langcode.hooks.runner import HookRunner
 
@@ -132,7 +136,54 @@ class REPLApp:
             self._log_hook_failures(outcome)
             if outcome.additional_context:
                 self._pending_context = "\n\n".join(outcome.additional_context)
+        # MCP 连接与工具注册（失败 server 降级为状态提示，不中断会话）
+        if self.mcp.config.enabled and self.mcp.available():
+            statuses = await self.mcp.connect()
+            for status in statuses:
+                if status.error and status.error != "已禁用":
+                    self.renderer.info(f"MCP {status.name} 连接失败: {status.error}")
+            self._register_mcp_tools()
         self._session_ready = True
+
+    def _register_mcp_tools(self) -> None:
+        """把 MCP 工具桥接为 ToolSpec 注册（mcp__<server>__<tool> 命名）。"""
+        import pydantic
+
+        from langcode.mcp_client import json_schema_to_model
+        from langcode.tools.base import EmptyToolArgs, RiskLevel, SideEffectScope, ToolSpec
+
+        for server, tool in self.mcp.all_tools():
+            spec_name = f"mcp__{server}__{tool.name}"
+            if self.registry.get(spec_name) is not None:
+                continue
+            args_schema = getattr(tool, "args_schema", None)
+            if isinstance(args_schema, dict):
+                args_schema = json_schema_to_model(spec_name, args_schema)
+            elif args_schema is None or not (
+                isinstance(args_schema, type) and issubclass(args_schema, pydantic.BaseModel)
+            ):
+                args_schema = pydantic.create_model(f"{spec_name}_Args", __base__=EmptyToolArgs)
+
+            def _make_handler(t):
+                async def _handler(args: dict, ctx: ToolContext) -> str:
+                    result = await t.ainvoke(args)
+                    return str(result)
+
+                return _handler
+
+            self.registry.register(
+                ToolSpec(
+                    name=spec_name,
+                    description=f"[MCP:{server}] {getattr(tool, 'description', '') or tool.name}",
+                    handler=_make_handler(tool),
+                    args_model=args_schema,
+                    read_only=False,
+                    concurrent_safe=True,
+                    risk_level=RiskLevel.MEDIUM,
+                    side_effect_scope=SideEffectScope.NETWORK,
+                    timeout_ms=60_000,
+                )
+            )
 
     def _maybe_title_session(self, prompt: str) -> None:
         """首个用户输入作为会话标题（截断 40 字符）。"""
@@ -152,6 +203,7 @@ class REPLApp:
                 pass
             self.checkpointer = None
             self._db = None
+        await self.mcp.aclose()
         self.store.close()
 
     def new_session(self) -> str:

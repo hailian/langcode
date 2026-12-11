@@ -20,6 +20,11 @@ import pydantic
 DEFAULT_MAX_OUTPUT_BYTES = 64 * 1024
 
 
+class EmptyToolArgs(pydantic.BaseModel):
+    """无参工具的入参模型（pydantic 不允许直接实例化 BaseModel）。"""
+
+
+
 class RiskLevel(str, Enum):
     """风险级别：权限系统按此决定默认放行或请求确认。"""
 

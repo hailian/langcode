@@ -140,6 +140,23 @@ def _cmd_workflow(app: REPLApp, args: str) -> None:
     app.renderer.info(f"未知子命令 {parts[0]}（list | run）")
 
 
+def _cmd_mcp(app: REPLApp, _args: str) -> None:
+    if not app.mcp.config.enabled:
+        app.console.print("MCP 未启用（config.mcp.enabled = true 开启）")
+        return
+    if not app.mcp.available():
+        app.console.print('MCP 依赖未安装：pip install -e ".[mcp]"')
+        return
+    statuses = app.mcp.status_list()
+    if not statuses:
+        app.console.print("（未配置 MCP server；config.mcp.servers 添加）")
+        return
+    app.console.print("[bold]MCP server[/bold]")
+    for status in statuses:
+        state = f"[green]已连接（{status.tool_count} 个工具）[/green]" if status.connected else f"[red]未连接（{status.error}）[/red]"
+        app.console.print(f"  {status.name} [{status.type}]: {state}")
+
+
 def _cmd_hooks(app: REPLApp, _args: str) -> None:
     cfg = app.hooks.config
     if not cfg.enabled:
@@ -181,6 +198,7 @@ BUILTIN_COMMANDS: list[SlashCommand] = [
     SlashCommand("agents", "列出子代理类型", _cmd_agents),
     SlashCommand("skills", "列出可用技能", _cmd_skills),
     SlashCommand("hooks", "查看 hooks 配置", _cmd_hooks),
+    SlashCommand("mcp", "查看 MCP server 状态", _cmd_mcp),
     SlashCommand("workflow", "workflow 列表/运行: /workflow list | run <name> [k=v]", _cmd_workflow),
     SlashCommand("compact", "手动压缩上下文（摘要替换旧消息）", _cmd_compact),
     SlashCommand("clear", "清空本轮会话上下文", _cmd_clear),
