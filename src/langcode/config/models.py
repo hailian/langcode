@@ -1,0 +1,105 @@
+"""配置数据模型（pydantic）。
+
+参照 ZCode 的默认配置形态：provider / permission / compaction / session /
+workflow / hooks / mcp 七大块，全部带生产可用的默认值。
+"""
+
+from __future__ import annotations
+
+from typing import Literal
+
+from pydantic import BaseModel, Field
+
+PermissionMode = Literal["plan", "build", "edit", "yolo"]
+
+
+class ProviderConfig(BaseModel):
+    """OpenAI 兼容模型提供方配置，默认指向智谱 GLM。"""
+
+    base_url: str = "https://open.bigmodel.cn/api/paas/v4/"
+    model: str = "glm-4.7"
+    # 从哪个环境变量读 API key；显式 api_key 优先但写入配置文件不安全
+    api_key_env: str = "langcode_API_KEY"
+    api_key: str | None = None
+    temperature: float = 0.7
+    max_tokens: int = 8192
+    timeout_seconds: float = 300.0
+    # 离线 mock 模型（测试用，无需 API key），等价环境变量 langcode_MOCK=1
+    mock: bool = False
+
+
+class PermissionConfig(BaseModel):
+    """权限模式与规则（规则在权限功能提交中生效）。"""
+
+    mode: PermissionMode = "build"
+    allow: list[str] = Field(default_factory=list)
+    ask: list[str] = Field(default_factory=list)
+    deny: list[str] = Field(default_factory=list)
+
+
+class CompactionConfig(BaseModel):
+    """上下文压缩阈值（参照 ZCode compact/policy.ts 的预算思路）。"""
+
+    enabled: bool = True
+    context_window_tokens: int = 131072
+    buffer_tokens: int = 13000
+    reserve_output_tokens: int = 8192
+    keep_recent_messages: int = 6
+
+
+class SessionConfig(BaseModel):
+    """会话存储位置；None 时落到 ~/.langcode/state/。"""
+
+    store_path: str | None = None
+
+
+class WorkflowConfig(BaseModel):
+    step_timeout_ms: int = 600_000
+    # workflow 内子代理默认禁止再派发 Task（防递归爆炸），显式开启才允许
+    allow_nested_task: bool = False
+
+
+class HookDefinition(BaseModel):
+    type: Literal["process"] = "process"
+    command: str
+    args: list[str] = Field(default_factory=list)
+    timeout_ms: int | None = None
+
+
+class HookMatcherGroup(BaseModel):
+    matcher: str | None = None
+    hooks: list[HookDefinition] = Field(min_length=1)
+
+
+class HooksConfig(BaseModel):
+    enabled: bool = False
+    timeout_ms: int = 60_000
+    max_output_bytes: int = 32_768
+    events: dict[str, list[HookMatcherGroup]] = Field(default_factory=dict)
+
+
+class McpServerConfig(BaseModel):
+    type: Literal["stdio", "http", "sse"] = "stdio"
+    command: str | None = None
+    args: list[str] = Field(default_factory=list)
+    cwd: str | None = None
+    env: dict[str, str] = Field(default_factory=dict)
+    url: str | None = None
+    headers: dict[str, str] = Field(default_factory=dict)
+    enabled: bool = True
+    timeout_ms: int = 30_000
+
+
+class McpConfig(BaseModel):
+    enabled: bool = True
+    servers: dict[str, McpServerConfig] = Field(default_factory=dict)
+
+
+class langcodeConfig(BaseModel):
+    provider: ProviderConfig = Field(default_factory=ProviderConfig)
+    permission: PermissionConfig = Field(default_factory=PermissionConfig)
+    compaction: CompactionConfig = Field(default_factory=CompactionConfig)
+    session: SessionConfig = Field(default_factory=SessionConfig)
+    workflow: WorkflowConfig = Field(default_factory=WorkflowConfig)
+    hooks: HooksConfig = Field(default_factory=HooksConfig)
+    mcp: McpConfig = Field(default_factory=McpConfig)
