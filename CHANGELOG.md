@@ -7,6 +7,7 @@
 
 ### Added
 
+- .env 自动加载：从 `.venv` 同级目录读取 `.env`（非 venv 回退当前目录），自动并入配置（KEY=VALUE、忽略注释、剥离成对引号），层级位于项目配置之后、真实环境变量之前；`resolve_api_key` 同步支持从 `.env` 读取自定义 `api_key_env`（`config/loader.py`）。
 - 文档与端到端验证：README 全功能文档（安装/配置参考/权限模式表/workflow 写法/REPL 命令/架构）、scripts/smoke.sh 离线端到端冒烟（版本 → -p agent loop → 会话落库 → workflow agent+command+落盘 → 非法配置报错）。
 - MCP 客户端集成：MultiServerMCPClient 逐 server 连接（stdio/http/sse，单 server 失败降级为状态提示不中断会话）；工具桥接为 mcp__<server>__<tool> 命名的 ToolSpec 注册进统一注册表（JSON schema → pydantic 模型转换）；/mcp 状态命令；依赖可选安装 `-e ".[mcp]"`；FastMCP stdio server 端到端测试（`mcp_client.py`）。
 - hooks 生命周期钩子：进程 hooks（stdin JSON → stdout JSON，exit 2 = 阻断，超时/非 JSON/非零退出记录失败不中断主流程）；事件 SessionStart（附加上下文注入首轮）、UserPromptSubmit（阻断或前置上下文）、PreToolUse（先于权限闸门，可阻断工具）、PostToolUse（反馈回灌工具消息）、Stop（continue+上下文触发一次补充轮）；matcher 正则过滤；/hooks 命令（`hooks/`）。

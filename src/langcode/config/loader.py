@@ -1,10 +1,11 @@
-"""配置加载器：内置默认 < 用户配置 < 项目配置 < 环境变量，逐层深合并后统一校验。"""
+"""配置加载器：内置默认 < 用户配置 < 项目配置 < .venv 同级 .env < 环境变量，逐层深合并后统一校验。"""
 
 from __future__ import annotations
 
 import json
 import os
 import os.path
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -69,6 +70,42 @@ def _apply_env_overrides(data: dict[str, Any], env: dict[str, str] | None) -> No
         section[path[-1]] = parse(raw)
 
 
+def _venv_project_root() -> Path | None:
+    """当前虚拟环境所在的项目根（.venv 的同级目录）；非 venv 返回 None。"""
+    prefix = Path(sys.prefix)
+    return prefix.parent if (prefix / "pyvenv.cfg").is_file() else None
+
+
+def _load_dotenv(cwd: Path | None) -> dict[str, str]:
+    """从 .venv 同级目录读取 .env，非 venv 回退到 cwd；忽略空行与 # 注释，去掉成对引号。"""
+    path = (_venv_project_root() or (cwd or Path.cwd())) / ".env"
+    if not path.is_file():
+        return {}
+    values: dict[str, str] = {}
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        key = key.strip()
+        if not key:
+            continue
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+            value = value[1:-1]
+        values[key] = value
+    return values
+
+
+def _effective_env(env: dict[str, str] | None, cwd: Path | None) -> dict[str, str]:
+    """显式 env 保持隔离；否则以 .env 为底，真实环境变量优先覆盖。"""
+    if env is not None:
+        return dict(env)
+    merged = _load_dotenv(cwd)
+    merged.update(os.environ)
+    return merged
+
+
 def load_config(
     cwd: Path | None = None,
     home_config: Path | None = None,
@@ -77,7 +114,7 @@ def load_config(
     """按层级加载并校验配置。
 
     Args:
-        cwd: 项目目录（默认当前目录），读取其 .langcode/config.json
+        cwd: 项目目录（默认当前目录），读取其 .langcode/config.json 与 .env
         home_config: 覆盖用户级配置路径（测试用）
         env: 覆盖环境变量来源（测试用）
     Raises:
@@ -92,7 +129,7 @@ def load_config(
     merged: dict[str, Any] = {}
     for _, data in layers:
         merged = _deep_merge(merged, data)
-    _apply_env_overrides(merged, env)
+    _apply_env_overrides(merged, _effective_env(env, cwd))
 
     try:
         return langcodeConfig.model_validate(merged)
@@ -102,8 +139,7 @@ def load_config(
 
 
 def resolve_api_key(config: langcodeConfig, env: dict[str, str] | None = None) -> str | None:
-    """解析 API key：显式配置优先，其次读取 api_key_env 指定的环境变量。"""
-    env = dict(os.environ) if env is None else env
+    """解析 API key：显式配置优先，其次从 .env / 环境变量读取 api_key_env 指定项。"""
     if config.provider.api_key:
         return config.provider.api_key
-    return env.get(config.provider.api_key_env) or None
+    return _effective_env(env, Path.cwd()).get(config.provider.api_key_env) or None

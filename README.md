@@ -46,7 +46,7 @@ bash scripts/smoke.sh   # 离线端到端冒烟
 
 ## 配置
 
-分层合并：内置默认 < `~/.langcode/config.json` < 项目 `.langcode/config.json` < `langcode_*` 环境变量。
+分层合并：内置默认 < `~/.langcode/config.json` < 项目 `.langcode/config.json` < `.venv` 同级目录的 `.env` < `langcode_*` 环境变量。`.env` 从虚拟环境同级目录自动加载（非 venv 时回退当前目录），真实环境变量优先。
 
 ```json
 {

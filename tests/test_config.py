@@ -4,6 +4,7 @@ import json
 
 import pytest
 
+import langcode.config.loader as loader
 from langcode.config.loader import load_config, resolve_api_key
 from langcode.config.models import langcodeConfig
 
@@ -75,7 +76,67 @@ def test_resolve_api_key_prefers_explicit_then_env(tmp_path):
 
 
 def test_real_os_env_is_not_used_in_tests(monkeypatch):
-    """load_config 不传 env 时读真实环境变量；测试中显式传空 dict 隔离。"""
+    """load_config 不传 env 时读 .env 与真实环境变量；测试中显式传空 dict 隔离。"""
     monkeypatch.setenv("langcode_MODEL", "should-not-leak")
     config = load_config(env={})
     assert config.provider.model == "glm-4.7"
+
+
+def test_dotenv_loaded_and_real_env_wins(tmp_path, monkeypatch):
+    """.venv 同级 .env 自动加载，真实环境变量优先覆盖同名项。"""
+    project_dir = tmp_path / "proj"
+    (project_dir / ".langcode").mkdir(parents=True)
+    (project_dir / ".env").write_text(
+        "# 这是注释\nlangcode_MODEL=glm-from-dotenv\nlangcode_PERMISSION_MODE=plan\n"
+        'langcode_BASE_URL="https://example.com/v1"\n\nlangcode_MOCK=1\n',
+        encoding="utf-8",
+    )
+    env_keys = (
+        "langcode_BASE_URL",
+        "langcode_MODEL",
+        "langcode_API_KEY",
+        "langcode_PERMISSION_MODE",
+        "langcode_MOCK",
+    )
+    for key in env_keys:
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("langcode_MODEL", "glm-from-real-env")
+    monkeypatch.setattr(loader, "_venv_project_root", lambda: project_dir)
+    config = load_config(cwd=project_dir)
+    assert config.provider.model == "glm-from-real-env"
+    assert config.provider.base_url == "https://example.com/v1"
+    assert config.permission.mode == "plan"
+    assert config.provider.mock is True
+
+
+def test_resolve_api_key_reads_dotenv(tmp_path, monkeypatch):
+    monkeypatch.setattr(loader, "_venv_project_root", lambda: tmp_path)
+    monkeypatch.delenv("MY_DOTENV_KEY", raising=False)
+    (tmp_path / ".env").write_text("MY_KEY=ignored\nMY_DOTENV_KEY=from-dotenv\n", encoding="utf-8")
+    config = langcodeConfig(provider={"api_key_env": "MY_DOTENV_KEY"})
+    assert resolve_api_key(config) == "from-dotenv"
+
+
+def test_venv_project_root(tmp_path, monkeypatch):
+    """有 pyvenv.cfg 时定位到 .venv 同级目录，否则返回 None。"""
+    fake_venv = tmp_path / ".venv"
+    fake_venv.mkdir()
+    (fake_venv / "pyvenv.cfg").write_text("", encoding="utf-8")
+    monkeypatch.setattr(loader.sys, "prefix", str(fake_venv))
+    assert loader._venv_project_root() == tmp_path
+    (fake_venv / "pyvenv.cfg").unlink()
+    assert loader._venv_project_root() is None
+
+
+def test_dotenv_uses_venv_root_not_cwd(tmp_path, monkeypatch):
+    """.env 取 .venv 同级目录，忽略 cwd 下的 .env。"""
+    venv_root = tmp_path / "project"
+    venv_root.mkdir()
+    (venv_root / ".env").write_text("langcode_MODEL=from-venv-root\n", encoding="utf-8")
+    cwd_dir = tmp_path / "other"
+    cwd_dir.mkdir()
+    (cwd_dir / ".env").write_text("langcode_MODEL=from-cwd\n", encoding="utf-8")
+    monkeypatch.setattr(loader, "_venv_project_root", lambda: venv_root)
+    monkeypatch.delenv("langcode_MODEL", raising=False)
+    config = load_config(cwd=cwd_dir)
+    assert config.provider.model == "from-venv-root"
