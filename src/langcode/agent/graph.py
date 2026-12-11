@@ -32,6 +32,8 @@ def build_agent_graph(
     on_tool_event: Callable[[str, dict[str, Any]], Awaitable[None]] | None = None,
     gate: Callable[[Any, dict[str, Any]], Awaitable[Any]] | None = None,
     checkpointer: Any | None = None,
+    compaction_config: Any | None = None,
+    compaction_model: BaseChatModel | None = None,
 ) -> CompiledStateGraph:
     """构建 agent 图。
 
@@ -39,7 +41,13 @@ def build_agent_graph(
     gate(spec, args) 为权限闸门：返回 None 放行；返回 ToolOutcome 则以该
     结果作为工具消息（拒绝/拦截），不执行工具。
     checkpointer 传入 LangGraph saver 时，状态按 thread_id 持久化。
+    compaction_config 提供 auto compact（摘要替换旧消息）与 microcompact；
+    compaction_model 用于摘要生成，缺省复用主模型（生产可配更便宜的模型）。
     """
+    from langcode.agent.compaction import apply_auto_compact, compacted_view
+
+    compaction_model = compaction_model or model
+
     specs = {spec.name: spec for spec in registry.all()}
     lc_tools = registry.to_langchain_tools(ctx)
     model_with_tools = model.bind_tools(lc_tools)
@@ -52,11 +60,28 @@ def build_agent_graph(
                 "turns": state.get("turns", 0),
             }
         messages = list(state["messages"])
+        # auto compact：上下文逼近窗口时用摘要替换旧消息（RemoveMessage 持久化删除）
+        compact_delta: dict[str, Any] | None = None
+        if compaction_config is not None:
+            compact_delta = await apply_auto_compact(compaction_model, messages, compaction_config)
+            if compact_delta is not None:
+                # 摘要消息在增量里；本轮发模型用压缩后的视图
+                from langcode.agent.compaction import split_for_compaction
+
+                summary = next(m for m in compact_delta["messages"] if isinstance(m, AIMessage))
+                _, recent = split_for_compaction(messages, compaction_config.keep_recent_messages)
+                messages = [summary, *recent]
+        # microcompact：视图级裁剪旧工具结果（不改持久状态）
+        if compaction_config is not None:
+            messages = compacted_view(messages, compaction_config)
         system = SystemMessage(content=build_system_prompt(ctx.working_dir, getattr(model, "model_name", "unknown")))
         if not messages or not isinstance(messages[0], SystemMessage):
             messages = [system, *messages]
         response = await model_with_tools.ainvoke(messages)
-        return {"messages": [response], "turns": state.get("turns", 0) + 1}
+        result: dict[str, Any] = {"messages": [response], "turns": state.get("turns", 0) + 1}
+        if compact_delta is not None:
+            result["messages"] = [*compact_delta["messages"], response]
+        return result
 
     async def run_tools(state: AgentState) -> dict[str, Any]:
         last = state["messages"][-1]

@@ -1,0 +1,175 @@
+"""上下文压缩测试：token 估算、microcompact、auto compact、/compact 命令。"""
+
+from langchain_core.messages import AIMessage, HumanMessage, RemoveMessage, ToolMessage
+
+from langcode.agent.compaction import (
+    apply_auto_compact,
+    count_message_tokens,
+    estimate_tokens,
+    microcompact_view,
+    should_auto_compact,
+    split_for_compaction,
+    summarize_messages,
+)
+from langcode.config.models import CompactionConfig
+from langcode.llm.mock import MockModel
+
+
+def test_estimate_tokens_fallback():
+    tokens = estimate_tokens("hello world, this is a test")
+    assert tokens > 0
+    assert estimate_tokens("") >= 1
+
+
+def test_count_message_tokens():
+    messages = [HumanMessage(content="a" * 200), AIMessage(content="b" * 100)]
+    total = count_message_tokens(messages)
+    assert total > sum(estimate_tokens(m.content) for m in messages if isinstance(m.content, str))
+
+
+PAD_TEXT = "这是一段较长的中文工具输出内容，用来撑爆上下文窗口进行压缩测试。"  # ~30 字 ≈ 30 token
+
+
+def _long_tool_msgs(n: int, size: int = 2000) -> list:
+    msgs = []
+    for i in range(n):
+        msgs.append(AIMessage(content="", tool_calls=[{"name": "bash", "args": {"command": f"cmd{i}"}, "id": f"c{i}"}]))
+        msgs.append(ToolMessage(content=PAD_TEXT * 80, tool_call_id=f"c{i}", name="bash"))
+    return msgs
+
+
+def test_should_auto_compact_threshold():
+    config = CompactionConfig(context_window_tokens=1000, buffer_tokens=100, reserve_output_tokens=100)
+    small = [HumanMessage(content="hi")]
+    assert not should_auto_compact(small, config)
+    big = _long_tool_msgs(20)
+    assert should_auto_compact(big, config)
+    config.enabled = False
+    assert not should_auto_compact(big, config)
+
+
+def test_microcompact_view_trims_old_keeps_recent():
+    messages = [HumanMessage(content="任务"), *_long_tool_msgs(4)]
+    view = microcompact_view(messages, keep_recent=2)
+    # 最近 2 条保留原文
+    assert PAD_TEXT in str(view[-1].content)
+    # 旧的工具结果被压缩占位
+    assert "已被压缩" in str(view[2].content)
+    # 原状态不变
+    assert PAD_TEXT * 80 == messages[2].content
+
+
+def test_split_for_compaction_keeps_tool_chain():
+    messages = [HumanMessage(content="任务"), *_long_tool_msgs(3), AIMessage(content="总结")]
+    old, recent = split_for_compaction(messages, keep_recent=2)
+    # recent 不应以 ToolMessage 开头（工具链不拆散）
+    assert not isinstance(recent[0], ToolMessage)
+    assert old and recent
+    assert recent[-1].content == "总结"
+
+
+async def test_summarize_messages_uses_model():
+    model = MockModel.reply("用户要求做 X；已执行 Y。")
+    summary = await summarize_messages(model, [HumanMessage(content="做 X"), AIMessage(content="完成 Y")])
+    assert "上下文摘要" in summary.content
+    assert "用户要求做 X" in summary.content
+
+
+async def test_apply_auto_compact_removes_old_messages():
+    config = CompactionConfig(
+        context_window_tokens=4000, buffer_tokens=100, reserve_output_tokens=100, keep_recent_messages=2
+    )
+    messages = [HumanMessage(content="任务"), *_long_tool_msgs(5)]
+    model = MockModel.reply("摘要内容")
+    delta = await apply_auto_compact(model, messages, config)
+    assert delta is not None
+    removals = [m for m in delta["messages"] if isinstance(m, RemoveMessage)]
+    summary = next(m for m in delta["messages"] if isinstance(m, AIMessage))
+    assert removals and summary
+    # 全部旧消息 id 都有对应 RemoveMessage
+    old, _ = split_for_compaction(messages, config.keep_recent_messages)
+    assert {r.id for r in removals} == {m.id for m in old if m.id}
+
+
+async def test_apply_auto_compact_below_threshold_returns_none():
+    config = CompactionConfig(context_window_tokens=10**9)
+    delta = await apply_auto_compact(MockModel.reply("s"), [HumanMessage(content="hi")], config)
+    assert delta is None
+
+
+async def test_graph_auto_compact_integration():
+    """工具结果撑爆小窗口时，第二次 call_model 收到摘要视图。"""
+    from pathlib import Path
+
+    from langcode.agent.runner import AgentRunner
+    from langcode.tools.base import ToolContext
+    from langcode.tools.registry import create_default_registry
+
+    seen = []
+
+    class Inspect(MockModel):
+        def _stream(self, messages, stop=None, run_manager=None, **kwargs):
+            seen.append(list(messages))
+            yield from super()._stream(messages, stop, run_manager, **kwargs)
+
+    config = CompactionConfig(
+        context_window_tokens=1500, buffer_tokens=50, reserve_output_tokens=50, keep_recent_messages=2
+    )
+    import tempfile
+
+    tmp = tempfile.mkdtemp()
+    big_file = Path(tmp) / "big.txt"
+    big_file.write_text(PAD_TEXT * 200, encoding="utf-8")
+    # read_file 大输出（约 200 段中文 ≈ 6000 token）超过 1400 token 预算
+    model2 = Inspect.from_steps(
+        [
+            AIMessage(content="", tool_calls=[{"name": "read_file", "args": {"file_path": str(big_file)}, "id": "c1"}]),
+            AIMessage(content="读完了"),
+        ]
+    )
+    ctx2 = ToolContext(working_dir=Path(tmp), session_id="t2", extra={"todo_store": []})
+    runner2 = AgentRunner(
+        model2,
+        create_default_registry(),
+        ctx2,
+        thread_id="comp2",
+        compaction_config=config,
+        compaction_model=MockModel.reply("已读取大文件的全部内容。"),
+    )
+    final = await runner2.run("读大文件")
+    assert final.content == "读完了"
+    # 第二次 call_model 的输入里应包含摘要消息
+    second = seen[1]
+    assert any(isinstance(m, AIMessage) and "上下文摘要" in str(m.content) for m in second)
+
+
+async def test_repl_compact_command(tmp_path):
+    from rich.console import Console
+
+    from langcode.config.models import langcodeConfig
+    from langcode.repl.app import REPLApp
+
+    config = langcodeConfig(provider={"mock": True}, compaction={"keep_recent_messages": 1})
+    app = REPLApp(config, working_dir=tmp_path, console=Console(record=True, width=100))
+    try:
+        from langcode.agent.runner import AgentRunner
+        from langcode.llm.mock import MockModel
+        from langcode.tools.base import ToolContext
+        from langcode.tools.registry import create_default_registry
+
+        model = MockModel.from_steps(
+            [
+                AIMessage(content="第一轮回答"),
+                AIMessage(content="第二轮回答"),
+                AIMessage(content="摘要完成"),
+            ]
+        )
+        ctx = ToolContext(working_dir=tmp_path, session_id="t", extra={"todo_store": []})
+        app._runner = AgentRunner(model, create_default_registry(), ctx)
+        await app.process_input("一")
+        await app.process_input("二")
+        assert len(app.history) >= 4  # 两轮 H/A
+        await app.process_input("/compact")
+        assert app.history and "上下文摘要" in str(app.history[0].content)
+    finally:
+        await app.aclose()

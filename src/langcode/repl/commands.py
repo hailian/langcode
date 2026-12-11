@@ -112,6 +112,11 @@ def _cmd_new(app: REPLApp, _args: str) -> None:
     app.renderer.info(f"已开启新会话 {session_id[:8]}")
 
 
+def _cmd_compact(app: REPLApp, _args: str) -> None:
+    # 命令处理器是同步入口；把异步压缩挂到 app 的 pending 协程槽，由 process_input 等待
+    app._pending_async = app.compact_now()
+
+
 BUILTIN_COMMANDS: list[SlashCommand] = [
     SlashCommand("help", "显示本帮助", _cmd_help),
     SlashCommand("model", "查看当前模型配置", _cmd_model),
@@ -120,6 +125,7 @@ BUILTIN_COMMANDS: list[SlashCommand] = [
     SlashCommand("sessions", "列出会话", _cmd_sessions),
     SlashCommand("resume", "恢复会话 /resume <id 前缀>", _cmd_resume),
     SlashCommand("new", "开启新会话", _cmd_new),
+    SlashCommand("compact", "手动压缩上下文（摘要替换旧消息）", _cmd_compact),
     SlashCommand("clear", "清空本轮会话上下文", _cmd_clear),
     SlashCommand("version", "显示版本", _cmd_version),
     SlashCommand("quit", "退出（/exit 同义）", _cmd_quit),

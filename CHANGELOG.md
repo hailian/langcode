@@ -7,6 +7,7 @@
 
 ### Added
 
+- 上下文压缩：token 估算（tiktoken 优先、字符启发式降级）、视图级 microcompact（裁剪旧的大段工具结果、不改持久状态）、auto compact（上下文逼近窗口上限时模型生成结构化摘要，RemoveMessage 持久化删除旧消息、工具链不拆散）、`/compact` 手动压缩命令（checkpointer 下经 aupdate_state 持久化）、独立压缩摘要模型参数（生产可配更便宜模型）（`agent/compaction.py`）。
 - 会话持久化与恢复：LangGraph AsyncSqliteSaver 检查点（消息状态按 thread_id 落 SQLite）+ 会话元数据表（标题/工作目录/模型/时间戳）；首个用户输入自动生成标题；`/sessions /resume /new` 命令、`langcode sessions` 子命令与 `--resume` 启动参数；退出时释放 aiosqlite 连接（`session/`）。
 - 权限系统：plan/build/edit/yolo 四种模式；判定顺序 deny 规则 > critical 风险 always-ask（压过 yolo）> yolo 直通 > plan 只读 > ask 规则 > allow 规则 > 会话级放行 > 模式默认策略；规则支持 `tool`、`tool:content` 精确与前缀（尾随 `*`）匹配；审批 broker（REPL 交互确认 + "总是允许"会话规则 / headless 自动拒绝）；权限闸门接入工具执行管线，拒绝转 ToolMessage 回灌模型（`permission/`）。
 - 终端 REPL 与无交互模式：rich 流式渲染（token 逐字、工具调用/结果卡片、错误高亮）、slash 命令（/help /model /tools /permissions /clear /version /quit），`--permission-mode` 覆盖模式、`-p` 单轮 headless 模式、`-C` 工作目录、`-v` 完整工具输出；REPL 跨轮维护对话历史（`repl/`、`cli.py`）。

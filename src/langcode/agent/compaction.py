@@ -1,0 +1,127 @@
+"""上下文压缩实现。
+
+参照 ZCode compact/policy.ts 的预算思路：
+- token 估算：优先 tiktoken（可选依赖），缺省用字符数启发式
+- microcompact：发给模型的视图里裁剪旧的大段工具结果（不改持久状态）
+- auto compact：上下文逼近窗口上限时，用模型生成结构化摘要替换旧消息
+  （经 RemoveMessage 真正从状态中移除，checkpointer 一致）
+"""
+
+from __future__ import annotations
+
+from langchain_core.language_models.chat_models import BaseChatModel
+from langchain_core.messages import AIMessage, BaseMessage, RemoveMessage, ToolMessage
+
+from langcode.config.models import CompactionConfig
+
+# 旧工具结果超过该长度才参与 microcompact
+MICROCOMPACT_MIN_CHARS = 500
+SUMMARY_PROMPT = """\
+你是上下文压缩器。请把以下对话历史压缩为结构化摘要，供后续对话使用，必须包含：
+1) 用户的目标与约束
+2) 已执行的操作、工具调用与结果要点
+3) 涉及的关键文件路径与已做出的决策
+4) 未完成事项与下一步建议
+直接输出摘要正文，不要客套。"""
+
+
+def estimate_tokens(text: str) -> int:
+    """单段文本 token 估算；tiktoken 缺省时用字符启发式（中文约 1 token/字，英文约 0.25/字）。"""
+    try:
+        import tiktoken
+
+        return max(1, len(tiktoken.get_encoding("cl100k_base").encode(text)))
+    except Exception:  # noqa: BLE001 —— 可选依赖缺失或编码表不可用时降级
+        return max(1, len(text) // 2)
+
+
+def _message_tokens(message: BaseMessage) -> int:
+    content = message.content if isinstance(message.content, str) else str(message.content)
+    total = estimate_tokens(content)
+    for call in getattr(message, "tool_calls", None) or []:
+        total += estimate_tokens(str(call.get("args", "")))
+    return total
+
+
+def count_message_tokens(messages: list[BaseMessage]) -> int:
+    """整段消息列表的 token 估算（含 tool_calls 参数与分片缓冲）。"""
+    return sum(_message_tokens(m) for m in messages) + 64
+
+
+def should_auto_compact(messages: list[BaseMessage], config: CompactionConfig) -> bool:
+    """上下文超出 (窗口 - 缓冲 - 输出预留) 时触发压缩。"""
+    if not config.enabled:
+        return False
+    budget = config.context_window_tokens - config.buffer_tokens - config.reserve_output_tokens
+    return count_message_tokens(messages) > budget
+
+
+def microcompact_view(messages: list[BaseMessage], keep_recent: int) -> list[BaseMessage]:
+    """视图级 microcompact：把最近 keep_recent 条之外的长大工具结果替换为占位说明。
+
+    不修改原消息对象（浅拷贝替换），只影响本次发给模型的内容；状态保持完整。
+    """
+    if len(messages) <= keep_recent:
+        return messages
+    cut = len(messages) - keep_recent
+    trimmed: list[BaseMessage] = []
+    for message in messages[:cut]:
+        if isinstance(message, ToolMessage) and isinstance(message.content, str) and len(message.content) > MICROCOMPACT_MIN_CHARS:
+            placeholder = f"[工具结果已被压缩：原 {len(message.content)} 字符，摘要略。需要时重新调用工具]"
+            message = message.model_copy(update={"content": placeholder})
+        trimmed.append(message)
+    return trimmed + messages[cut:]
+
+
+def split_for_compaction(messages: list[BaseMessage], keep_recent: int) -> tuple[list[BaseMessage], list[BaseMessage]]:
+    """按轮边界切分：保留最近 keep_recent 条完整消息，其余进入摘要。
+
+    工具消息链不拆散：切割点向前回退，保证 ToolMessage 不与其 AIMessage 分离。
+    """
+    if len(messages) <= keep_recent:
+        return [], list(messages)
+    cut = len(messages) - keep_recent
+    # 回退：若切点处是 ToolMessage，继续前移直到落到 AIMessage/HumanMessage 边界
+    while cut > 0 and isinstance(messages[cut], ToolMessage):
+        cut -= 1
+    if cut <= 0:
+        return [], list(messages)
+    return list(messages[:cut]), list(messages[cut:])
+
+
+async def summarize_messages(model: BaseChatModel, old_messages: list[BaseMessage]) -> AIMessage:
+    """让模型生成旧段的结构化摘要。"""
+    transcript = []
+    for message in old_messages:
+        role = type(message).__name__.replace("Message", "").lower()
+        content = message.content if isinstance(message.content, str) else str(message.content)
+        calls = getattr(message, "tool_calls", None)
+        if calls:
+            content += " " + str([(c.get("name"), c.get("args")) for c in calls])
+        transcript.append(f"[{role}] {content}")
+    response = await model.ainvoke([{"role": "user", "content": SUMMARY_PROMPT + "\n\n" + "\n".join(transcript)}])
+    text = response.content if isinstance(response.content, str) else str(response.content)
+    return AIMessage(content=f"[上下文摘要，此前 {len(old_messages)} 条消息已压缩]\n{text}")
+
+
+async def apply_auto_compact(
+    model: BaseChatModel,
+    messages: list[BaseMessage],
+    config: CompactionConfig,
+) -> dict | None:
+    """执行 auto compact，返回要合并进状态的消息增量（RemoveMessage + 摘要）。
+
+    返回 None 表示无需压缩或无旧段可压缩。
+    """
+    if not should_auto_compact(messages, config):
+        return None
+    old, recent = split_for_compaction(messages, config.keep_recent_messages)
+    if not old:
+        return None
+    summary = await summarize_messages(model, old)
+    return {"messages": [*[RemoveMessage(id=m.id) for m in old if m.id], summary]}
+
+
+def compacted_view(messages: list[BaseMessage], config: CompactionConfig) -> list[BaseMessage]:
+    """本轮发给模型的视图：microcompact 裁剪旧工具结果。"""
+    return microcompact_view(messages, keep_recent=config.keep_recent_messages)

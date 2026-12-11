@@ -59,6 +59,8 @@ class AgentRunner:
         permission_service: Any | None = None,
         approval_broker: Any | None = None,
         checkpointer: Any | None = None,
+        compaction_config: Any | None = None,
+        compaction_model: BaseChatModel | None = None,
     ) -> None:
         self.thread_id = thread_id or uuid.uuid4().hex
         self._callbacks: AgentCallbacks | None = None
@@ -78,6 +80,8 @@ class AgentRunner:
             on_tool_event=self._bridge_tool_event,
             gate=gate,
             checkpointer=checkpointer,
+            compaction_config=compaction_config,
+            compaction_model=compaction_model,
         )
         self.config = {"configurable": {"thread_id": self.thread_id}}
 

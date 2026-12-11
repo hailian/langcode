@@ -56,6 +56,7 @@ class REPLApp:
         self.checkpointer: Any | None = None
         self._session_ready = False
         self._fresh_session = True
+        self._pending_async: Any | None = None  # slash 命令挂起的异步任务（如 /compact）
         # 权限：服务 + broker（可由测试/嵌入方注入覆盖）
         from langcode.permission.broker import (
             AllowAllBroker,
@@ -161,8 +162,45 @@ class REPLApp:
                 permission_service=self.permission_service,
                 approval_broker=self.approval_broker,
                 checkpointer=self.checkpointer,
+                compaction_config=self.config.compaction,
             )
         return self._runner
+
+    async def compact_now(self) -> bool:
+        """手动 /compact：摘要替换旧消息（checkpointer 时经 aupdate_state 持久化）。"""
+        from langchain_core.messages import RemoveMessage
+
+        from langcode.agent.compaction import split_for_compaction
+
+        config = self.config.compaction
+        # 手动压缩不设阈值：直接对当前状态全量执行
+        messages = list(self.runner.last_values.get("messages", self.history))
+        if self.checkpointer is not None:
+            snapshot = await self.runner.graph.aget_state(self.runner.config)
+            messages = list(snapshot.values.get("messages", []))
+        if len(messages) <= config.keep_recent_messages:
+            self.renderer.info("上下文不足，无需压缩")
+            return False
+        model = self._model or build_model(self.config)
+        # 手动压缩跳过阈值判断：直接摘要替换
+        from langcode.agent.compaction import summarize_messages
+
+        old, recent = split_for_compaction(messages, config.keep_recent_messages)
+        if not old:
+            self.renderer.info("上下文不足，无需压缩")
+            return False
+        self.renderer.info(f"压缩中：{len(old)} 条旧消息生成摘要…")
+        summary = await summarize_messages(model, old)
+
+        delta_messages = [*[RemoveMessage(id=m.id) for m in old if m.id], summary]
+        if self.checkpointer is not None:
+            await self.runner.graph.aupdate_state(self.runner.config, {"messages": delta_messages})
+            self.history = []
+        else:
+            self.history = [summary, *recent]
+            self.runner.last_values = {"messages": self.history}
+        self.renderer.info(f"已压缩：保留最近 {len(recent)} 条消息")
+        return True
 
     # ---- 输入处理 ----
 
@@ -212,6 +250,9 @@ class REPLApp:
             return None
         if stripped.startswith("/"):
             if self.handle_command(stripped):
+                if self._pending_async is not None:
+                    await self._pending_async
+                    self._pending_async = None
                 return None
         self._maybe_title_session(stripped)
         history = None if self.checkpointer is not None else self.history
