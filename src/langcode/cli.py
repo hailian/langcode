@@ -7,6 +7,13 @@ import asyncio
 import sys
 from pathlib import Path
 
+# 导入 readline 以启用行编辑：未加载时 input() 退回终端驱动，
+# 退格按字节删除，中文等多字节字符会删出乱码（每字 3 字节只删 1 字节）。
+try:
+    import readline  # noqa: F401
+except ImportError:  # pragma: no cover - 平台无 readline（如 Windows）
+    pass
+
 from langcode import __version__
 
 
