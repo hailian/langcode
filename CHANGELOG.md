@@ -7,6 +7,7 @@
 
 ### Added
 
+- 内置工具集：bash / read_file / write_file / edit_file / glob / grep / webfetch / todo_write / todo_read。ToolSpec 元数据（只读、破坏性、风险级别、副作用范围、超时、并发安全）+ 统一执行管线（pydantic 入参校验、超时控制、64KB 输出截断），错误转结果回灌模型自纠错；文件编辑强制"先读后改"（`tools/`）。
 - 分层配置系统：内置默认 < `~/.langcode/config.json` < 项目 `.langcode/config.json` < `langcode_*` 环境变量，pydantic 统一校验，损坏/非法配置报错带来源路径（`config/`）。
 - 模型接入：OpenAI 兼容工厂（默认智谱 GLM，可配 DeepSeek/Kimi 等任意兼容端点）与离线 `MockModel`（脚本化多步工具调用、流式分片），`langcode_MOCK=1` 零配置体验（`llm/`）。
 - 项目脚手架：`pyproject.toml`（entry point `langcode`）、`.gitignore`、`.env.example`、README 与 CHANGELOG 骨架，依赖统一使用国内清华源 pip 安装。

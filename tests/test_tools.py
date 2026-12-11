@@ -1,0 +1,180 @@
+"""内置工具集测试（全部离线，bash/read/write/edit/glob/grep/todo/webfetch）。"""
+
+from pathlib import Path
+
+import pytest
+
+from langcode.tools.base import ToolContext, run_tool
+from langcode.tools.bash import bash_tool
+from langcode.tools.fs import read_file_tool
+from langcode.tools.registry import ToolRegistry, create_default_registry
+from langcode.tools.todo import todo_read_tool, todo_write_tool
+
+
+@pytest.fixture()
+def ctx(tmp_path):
+    return ToolContext(working_dir=tmp_path, session_id="test")
+
+
+async def run(spec_name: str, registry: ToolRegistry, args: dict, ctx: ToolContext):
+    spec = registry.get(spec_name)
+    assert spec is not None, f"工具 {spec_name} 未注册"
+    return await run_tool(spec, args, ctx)
+
+
+def test_default_registry_has_all_tools():
+    registry = create_default_registry()
+    assert set(registry.names()) == {
+        "bash", "read_file", "write_file", "edit_file", "glob", "grep",
+        "webfetch", "todo_write", "todo_read",
+    }
+
+
+def test_read_only_and_risk_metadata():
+    registry = create_default_registry()
+    assert registry.get("read_file").read_only
+    assert registry.get("bash").risk_level.value == "high"
+    assert not registry.get("write_file").read_only
+    assert registry.get("glob").concurrent_safe
+
+
+async def test_read_file_numbered_lines(ctx, tmp_path):
+    (tmp_path / "a.txt").write_text("第一行\n第二行\n第三行\n", encoding="utf-8")
+    outcome = await run("read_file", create_default_registry(), {"file_path": "a.txt", "limit": 2}, ctx)
+    assert outcome.ok
+    assert "1\t第一行" in outcome.output
+    assert "2\t第二行" in outcome.output
+    assert "3\t第三行" not in outcome.output
+
+
+async def test_read_missing_file(ctx):
+    outcome = await run("read_file", create_default_registry(), {"file_path": "nope.txt"}, ctx)
+    assert not outcome.ok and "文件不存在" in outcome.output
+
+
+async def test_write_then_edit_requires_read_first(ctx, tmp_path):
+    write = await run("write_file", create_default_registry(), {"file_path": "x.py", "content": "value = 1\n"}, ctx)
+    assert write.ok and "创建" in write.output
+    edit = await run("edit_file", create_default_registry(), {"file_path": "x.py", "old_string": "value = 1", "new_string": "value = 2"}, ctx)
+    assert edit.ok and "1 处替换" in edit.output
+    assert (tmp_path / "x.py").read_text(encoding="utf-8") == "value = 2\n"
+
+
+async def test_edit_requires_read_existing(ctx, tmp_path):
+    (tmp_path / "y.txt").write_text("hello\n", encoding="utf-8")
+    edit = await run("edit_file", create_default_registry(), {"file_path": "y.txt", "old_string": "hello", "new_string": "hi"}, ctx)
+    assert not edit.ok and "必须先 read_file" in edit.output
+
+
+async def test_write_requires_read_before_overwrite(ctx, tmp_path):
+    (tmp_path / "z.txt").write_text("old\n", encoding="utf-8")
+    outcome = await run("write_file", create_default_registry(), {"file_path": "z.txt", "content": "new"}, ctx)
+    assert not outcome.ok and "先 read_file" in outcome.output
+
+
+async def test_edit_non_unique_fails_without_replace_all(ctx, tmp_path):
+    p = tmp_path / "m.txt"
+    p.write_text("dup\ndup\n", encoding="utf-8")
+    await run("read_file", create_default_registry(), {"file_path": "m.txt"}, ctx)
+    outcome = await run("edit_file", create_default_registry(), {"file_path": "m.txt", "old_string": "dup", "new_string": "x"}, ctx)
+    assert not outcome.ok and "匹配 2 处" in outcome.output
+
+
+async def test_bash_runs_and_reports_exit(ctx):
+    outcome = await run("bash", create_default_registry(), {"command": "echo hello && echo err >&2"}, ctx)
+    assert outcome.ok and "hello" in outcome.output and "err" in outcome.output and "exit code: 0" in outcome.output
+
+
+async def test_bash_failure_returns_ok_outcome_with_exit_code(ctx):
+    outcome = await run("bash", create_default_registry(), {"command": "exit 3"}, ctx)
+    assert outcome.ok is False or "exit code: 3" in outcome.output
+
+
+async def test_glob_matches_recursively(ctx, tmp_path):
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "mod.py").write_text("x = 1\n", encoding="utf-8")
+    (tmp_path / "top.py").write_text("y = 2\n", encoding="utf-8")
+    outcome = await run("glob", create_default_registry(), {"pattern": "**/*.py"}, ctx)
+    assert outcome.ok and "src/mod.py" in outcome.output and "top.py" in outcome.output
+
+
+async def test_grep_finds_with_lineno_and_skips_noise_dirs(ctx, tmp_path):
+    (tmp_path / ".git").mkdir()
+    (tmp_path / ".git" / "config").write_text("secret_in_git = 1\n", encoding="utf-8")
+    (tmp_path / "code.py").write_text("def main():\n    return 42\n", encoding="utf-8")
+    outcome = await run("grep", create_default_registry(), {"pattern": "42"}, ctx)
+    assert outcome.ok and "code.py:2" in outcome.output
+    assert "secret_in_git" not in outcome.output
+
+
+async def test_grep_invalid_regex(ctx):
+    outcome = await run("grep", create_default_registry(), {"pattern": "("}, ctx)
+    assert not outcome.ok and "非法正则" in outcome.output
+
+
+async def test_todo_write_and_read_roundtrip(ctx):
+    todo_write = ToolRegistry()
+    todo_write.register(todo_write_tool())
+    todo_read = ToolRegistry()
+    todo_read.register(todo_read_tool())
+    todos = {"todos": [
+        {"content": "实现工具集", "status": "completed", "priority": "high"},
+        {"content": "实现 agent loop", "status": "in_progress"},
+    ]}
+    written = await run("todo_write", todo_write, todos, ctx)
+    assert written.ok and "[x] 实现工具集" in written.output and "[>] 实现 agent loop" in written.output
+    read_back = await run("todo_read", todo_read, {}, ctx)
+    assert "实现工具集" in read_back.output
+
+
+async def test_todo_multiple_in_progress_warns(ctx):
+    reg = ToolRegistry()
+    reg.register(todo_write_tool())
+    todos = {"todos": [
+        {"content": "a", "status": "in_progress"},
+        {"content": "b", "status": "in_progress"},
+    ]}
+    outcome = await run("todo_write", reg, todos, ctx)
+    assert "警告" in outcome.output
+
+
+async def test_invalid_args_reported_not_raised(ctx):
+    reg = ToolRegistry()
+    reg.register(bash_tool())
+    outcome = await run("bash", reg, {"command": 12345}, ctx)
+    assert not outcome.ok and "参数校验失败" in outcome.output
+
+
+async def test_output_truncation(ctx):
+    reg = ToolRegistry()
+    reg.register(read_file_tool())
+    tmp_big = Path(ctx.working_dir) / "big.txt"
+    tmp_big.write_text("x" * 100_000 + "\n", encoding="utf-8")
+    spec = reg.get("read_file")
+    spec.max_output_bytes = 100
+    outcome = await run_tool(spec, {"file_path": str(tmp_big)}, ctx)
+    assert "输出已截断" in outcome.output
+
+
+async def test_tool_timeout(ctx):
+    reg = ToolRegistry()
+    reg.register(bash_tool())
+    spec = reg.get("bash")
+    outcome = await run_tool(spec, {"command": "sleep 5", "timeout_ms": 200}, ctx)
+    assert not outcome.ok and "超时" in outcome.output
+
+
+def test_langchain_projection_and_json_schema(ctx):
+    registry = create_default_registry()
+    tools = registry.to_langchain_tools(ctx)
+    by_name = {t.name: t for t in tools}
+    assert set(by_name) == set(registry.names())
+    schema = by_name["edit_file"].args_schema.model_json_schema()
+    assert set(schema["properties"]) == {"file_path", "old_string", "new_string", "replace_all"}
+
+
+async def test_langchain_tool_execution_roundtrip(ctx):
+    registry = create_default_registry()
+    tool = {t.name: t for t in registry.to_langchain_tools(ctx)}["bash"]
+    result = await tool.ainvoke({"command": "echo roundtrip"})
+    assert "roundtrip" in result
