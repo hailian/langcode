@@ -1,5 +1,6 @@
 """workflow 引擎测试：schema 校验、模板渲染、顺序/依赖/fan-out、REPL/CLI 集成。"""
 
+import asyncio
 
 import pytest
 
@@ -261,3 +262,71 @@ steps:
             await app.run_workflow("ghost", {})
     finally:
         await app.aclose()
+
+
+# ---- 并发异常 ----
+
+def _flaky_model_factory(completed: list[str], fail_marker: str = "坏项"):
+    """命中 fail_marker 的子代理抛异常，其余把收到的任务记入 completed。"""
+    class FlakyModel(MockModel):
+        def _check(self, messages):
+            content = str(messages[-1].content)
+            if fail_marker in content:
+                raise RuntimeError("模拟子代理失败")
+            completed.append(content)
+
+        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+            self._check(messages)
+            return super()._generate(messages, stop, run_manager, **kwargs)
+
+        def _stream(self, messages, stop=None, run_manager=None, **kwargs):
+            self._check(messages)
+            yield from super()._stream(messages, stop, run_manager, **kwargs)
+
+    return lambda profile: FlakyModel.reply("ok")
+
+
+def _parallel_with_failure(concurrency: int) -> WorkflowDef:
+    return WorkflowDef.model_validate(
+        _wf_dict([
+            {"id": "seed", "type": "command", "command": "printf '好1\\n坏项\\n好2\\n好3\\n'"},
+            {
+                "id": "fan", "type": "agent", "agent": "explore", "prompt": "处理 {item}",
+                "parallel_for": "seed", "max_concurrency": concurrency,
+            },
+        ])
+    )
+
+
+async def test_engine_parallel_failure_propagates_and_others_finish(engine_env):
+    """并发中一项失败：异常向外传播，已派发的其他任务不被取消。"""
+    config, registry, profiles, tmp_path, ctx = engine_env
+    completed: list[str] = []
+    engine = WorkflowEngine(config, registry, profiles, tmp_path,
+                            model_factory=_flaky_model_factory(completed))
+    with pytest.raises(RuntimeError, match="模拟子代理失败"):
+        await engine.run(_parallel_with_failure(4), {}, ctx)
+    await asyncio.sleep(0.1)  # gather 传播异常后，其余任务仍会跑完
+    assert len(completed) == 3
+
+
+async def test_engine_parallel_failure_releases_semaphore(engine_env):
+    """持有信号量的任务失败后，等待队列中的任务仍能获得槽位（不死锁）。"""
+    config, registry, profiles, tmp_path, ctx = engine_env
+    completed: list[str] = []
+    engine = WorkflowEngine(config, registry, profiles, tmp_path,
+                            model_factory=_flaky_model_factory(completed))
+    # max_concurrency=1：首项成功后第二项失败，其余两项在等待队列
+    with pytest.raises(RuntimeError, match="模拟子代理失败"):
+        await engine.run(_parallel_with_failure(1), {}, ctx)
+    await asyncio.sleep(0.1)
+    assert len(completed) == 3
+
+
+async def test_engine_parallel_all_fail_raises_without_hang(engine_env):
+    """全部子代理失败：异常正常传播且不挂起。"""
+    config, registry, profiles, tmp_path, ctx = engine_env
+    engine = WorkflowEngine(config, registry, profiles, tmp_path,
+                            model_factory=_flaky_model_factory([], fail_marker="处理"))
+    with pytest.raises(RuntimeError, match="模拟子代理失败"):
+        await asyncio.wait_for(engine.run(_parallel_with_failure(4), {}, ctx), timeout=5)
