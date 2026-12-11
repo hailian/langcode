@@ -236,7 +236,7 @@ class REPLApp:
     @property
     def runner(self):
         if self._runner is None:
-            self._model = build_model(self.config)
+            self._model = build_model(self.config, cwd=self.working_dir)
             from langcode.agent.runner import AgentRunner
 
             self._runner = AgentRunner(
@@ -364,7 +364,7 @@ class REPLApp:
         if len(messages) <= config.keep_recent_messages:
             self.renderer.info("上下文不足，无需压缩")
             return False
-        model = self._model or build_model(self.config)
+        model = self._model or build_model(self.config, cwd=self.working_dir)
         # 手动压缩跳过阈值判断：直接摘要替换
         from langcode.agent.compaction import summarize_messages
 

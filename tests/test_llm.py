@@ -19,6 +19,23 @@ def test_missing_api_key_raises_with_hint():
         build_model(config)
 
 
+def test_build_model_passes_cwd_to_key_resolution(monkeypatch, tmp_path):
+    """build_model 把 cwd 透传给 resolve_api_key，避免两处 .env 定位不一致。"""
+    import langcode.llm.factory as factory
+
+    seen = {}
+
+    def fake_resolve(config, env=None, cwd=None):
+        seen["cwd"] = cwd
+        return "k"
+
+    monkeypatch.setattr(factory, "resolve_api_key", fake_resolve)
+    monkeypatch.setattr(factory, "ChatOpenAI", lambda **kwargs: kwargs)
+    config = langcodeConfig(provider={"api_key": None})
+    factory.build_model(config, cwd=tmp_path)
+    assert seen["cwd"] == tmp_path
+
+
 def test_mock_model_steps_and_exhaustion():
     model = MockModel.from_steps(
         [AIMessage(content="", tool_calls=[{"name": "bash", "args": {"command": "ls"}, "id": "c1"}]),

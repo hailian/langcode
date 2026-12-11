@@ -117,6 +117,21 @@ def test_resolve_api_key_reads_dotenv(tmp_path, monkeypatch):
     assert resolve_api_key(config) == "from-dotenv"
 
 
+def test_resolve_api_key_uses_cwd(tmp_path, monkeypatch):
+    """resolve_api_key 的 cwd 决定 .env 来源，与 load_config 的 cwd 语义一致。"""
+    monkeypatch.setattr(loader, "_venv_project_root", lambda: None)
+    monkeypatch.delenv("MY_CWD_KEY", raising=False)
+    a = tmp_path / "a"
+    b = tmp_path / "b"
+    a.mkdir()
+    b.mkdir()
+    (a / ".env").write_text("MY_CWD_KEY=from-a\n", encoding="utf-8")
+    (b / ".env").write_text("MY_CWD_KEY=from-b\n", encoding="utf-8")
+    config = langcodeConfig(provider={"api_key_env": "MY_CWD_KEY"})
+    assert resolve_api_key(config, cwd=a) == "from-a"
+    assert resolve_api_key(config, cwd=b) == "from-b"
+
+
 def test_venv_project_root(tmp_path, monkeypatch):
     """有 pyvenv.cfg 时定位到 .venv 同级目录，否则返回 None。"""
     fake_venv = tmp_path / ".venv"

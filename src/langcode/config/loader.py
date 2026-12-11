@@ -138,8 +138,15 @@ def load_config(
         raise ValueError(f"配置校验失败（来源: {sources or '默认值'}）:\n{exc}") from exc
 
 
-def resolve_api_key(config: langcodeConfig, env: dict[str, str] | None = None) -> str | None:
-    """解析 API key：显式配置优先，其次从 .env / 环境变量读取 api_key_env 指定项。"""
+def resolve_api_key(
+    config: langcodeConfig,
+    env: dict[str, str] | None = None,
+    cwd: Path | None = None,
+) -> str | None:
+    """解析 API key：显式配置优先，其次从 .env / 环境变量读取 api_key_env 指定项。
+
+    cwd 用于定位 .env，应与 load_config 的 cwd 一致；缺省回退当前目录。
+    """
     if config.provider.api_key:
         return config.provider.api_key
-    return _effective_env(env, Path.cwd()).get(config.provider.api_key_env) or None
+    return _effective_env(env, cwd).get(config.provider.api_key_env) or None

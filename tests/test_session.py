@@ -232,7 +232,7 @@ async def test_headless_resume_restores_history(repl_config, monkeypatch, tmp_pa
             yield from super()._stream(messages, stop, run_manager, **kwargs)
 
     model = Inspect.from_steps([AIMessage(content="第一答"), AIMessage(content="第二答")])
-    monkeypatch.setattr("langcode.repl.app.build_model", lambda config: model)
+    monkeypatch.setattr("langcode.repl.app.build_model", lambda config, cwd=None: model)
 
     app1 = REPLApp(repl_config, working_dir=tmp_path, headless=True)
     await app1.run_once("第一问")
@@ -244,3 +244,28 @@ async def test_headless_resume_restores_history(repl_config, monkeypatch, tmp_pa
 
     texts = [str(m.content) for m in seen[1]]
     assert "第一问" in texts and "第一答" in texts, texts
+
+
+def test_repl_runner_uses_working_dir_as_cwd(monkeypatch, tmp_path):
+    """REPLApp 构建 runner 时把 working_dir 作为 cwd 传给 build_model。"""
+    import langcode.repl.app as repl_app
+    from langcode.llm.mock import MockModel
+    from langcode.repl.app import REPLApp
+
+    seen = {}
+
+    def fake_build(config, cwd=None):
+        seen["cwd"] = cwd
+        return MockModel.reply("ok")
+
+    monkeypatch.setattr(repl_app, "build_model", fake_build)
+    config = langcodeConfig(
+        provider={"mock": True},
+        session={"store_path": str(tmp_path / "s.sqlite3")},
+    )
+    app = REPLApp(config, working_dir=tmp_path, headless=True)
+    try:
+        _ = app.runner
+        assert seen["cwd"] == tmp_path
+    finally:
+        app.store.close()
