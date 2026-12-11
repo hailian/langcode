@@ -1,8 +1,7 @@
 """工具元数据与执行管线。
 
-参照 ZCode 的 ToolEntry/ToolMetadata 设计：每个工具声明
-只读/破坏性/风险级别/副作用范围/超时/并发安全，执行时统一做
-入参校验（pydantic）、超时控制与输出截断。
+每个工具声明只读/破坏性/风险级别/副作用范围/超时/并发安全，
+执行时统一做入参校验（pydantic）、超时控制与输出截断。
 """
 
 from __future__ import annotations

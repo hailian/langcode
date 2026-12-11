@@ -26,5 +26,5 @@ venv/
 *.swp
 .DS_Store
 
-# ZCode harness 会话数据
+# harness 会话数据
 .zcode/

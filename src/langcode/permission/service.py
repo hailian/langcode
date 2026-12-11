@@ -1,6 +1,6 @@
 """权限判定服务与审批 broker。
 
-判定顺序（参照 ZCode PermissionService，适配本项目工具元数据）：
+判定顺序：
 1. 配置 deny 规则 → deny（最高优先，任何模式都无法放行）
 2. critical 风险工具 → ask（always-ask 门，压过 yolo）
 3. yolo 模式 → allow

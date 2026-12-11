@@ -1,6 +1,6 @@
 """配置数据模型（pydantic）。
 
-参照 ZCode 的默认配置形态：provider / permission / compaction / session /
+配置分为 provider / permission / compaction / session /
 workflow / hooks / mcp 七大块，全部带生产可用的默认值。
 """
 
@@ -38,7 +38,7 @@ class PermissionConfig(BaseModel):
 
 
 class CompactionConfig(BaseModel):
-    """上下文压缩阈值（参照 ZCode compact/policy.ts 的预算思路）。"""
+    """上下文压缩阈值。"""
 
     enabled: bool = True
     context_window_tokens: int = 131072

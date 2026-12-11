@@ -1,4 +1,4 @@
-"""内置子代理类型（参照 ZCode 的 general-purpose 与 Explore）。"""
+"""内置子代理类型。"""
 
 from __future__ import annotations
 

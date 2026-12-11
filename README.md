@@ -1,46 +1,52 @@
 # langcode
 
-LangGraph 版生产级 Agent CLI。参照 [ZCode](../ZCode) 的架构，用 Python + LangGraph 实现：
+LangGraph 版生产级 Agent CLI，用 Python + LangGraph 实现：
 
-- **核心 agent loop**：LangGraph StateGraph 驱动的 模型 ↔ 工具 循环，流式输出
-- **多 agent**：子代理派发（Task 工具）、markdown frontmatter 定义 agent 类型、并行执行
-- **Workflow**：YAML 声明式工作流（并行 fan-out / 条件 / 循环 / DAG 依赖），编译为 LangGraph 图执行
-- **权限系统**：plan / build / edit / yolo 四种模式，规则匹配与人工审批
-- **会话持久化**：SQLite checkpointer，会话列表与恢复
-- **上下文压缩**：工具结果 microcompact + 上下文阈值 auto compact
-- **Skills / Hooks / MCP**：SKILL.md 技能注入、进程 hooks、MCP 工具桥接
+| 能力 | 说明 |
+| --- | --- |
+| 核心 agent loop | LangGraph StateGraph `call_model ↔ run_tools` 循环，token 流式输出，turn 上限兜底 |
+| 内置工具 | bash / read_file / write_file / edit_file / glob / grep / webfetch / todo（风险分级 + 超时 + 输出截断） |
+| 多 agent | task 工具派发子代理，markdown frontmatter 定义类型，独立上下文/工具集/权限，默认防递归 |
+| workflow | YAML 声明式：顺序 DAG、parallel_for fan-out、条件跳过、agent/command 步骤、报告落盘 |
+| 权限系统 | plan / build / edit / yolo 四模式，规则匹配（精确/前缀），交互审批 + "总是允许"会话规则 |
+| 会话持久化 | LangGraph AsyncSqliteSaver 检查点 + 会话元数据，`/resume` 恢复 |
+| 上下文压缩 | microcompact（工具结果裁剪）+ auto compact（结构化摘要替换旧消息）+ `/compact` |
+| skills | SKILL.md 技能目录注入 + skill 工具按需加载 |
+| hooks | SessionStart / UserPromptSubmit / PreToolUse / PostToolUse / Stop 进程钩子 |
+| MCP | stdio / http / sse server，工具桥接为 `mcp__<server>__<tool>` |
 
-> 开发中，功能随提交逐步落地，见 [CHANGELOG.md](CHANGELOG.md)。
+每个功能一次提交，见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 安装
 
-依赖统一使用国内清华源 pip。
+依赖统一使用国内清华源 pip：
 
 ```bash
 # 一次性配置（推荐）
 pip config set global.index-url https://pypi.tuna.tsinghua.edu.cn/simple
 
 python3 -m venv .venv
-.venv/bin/pip install -e ".[dev,mcp]"
+.venv/bin/pip install -i https://pypi.tuna.tsinghua.edu.cn/simple -e ".[dev,mcp]"
 ```
 
 ## 快速开始
 
 ```bash
-cp .env.example .env    # 填入 API key（智谱 GLM / DeepSeek / 任意 OpenAI 兼容端点）
+cp .env.example .env    # 填入 API key
 .venv/bin/langcode              # 进入 REPL
-.venv/bin/langcode -p "总结这个仓库的结构"   # 无交互模式
+.venv/bin/langcode -p "总结这个仓库的结构"   # 无交互单轮模式
 ```
 
 离线体验（无需 API key）：
 
 ```bash
 langcode_MOCK=1 .venv/bin/langcode -p "列出当前目录文件"
+bash scripts/smoke.sh   # 离线端到端冒烟
 ```
 
 ## 配置
 
-分层合并：内置默认 < `~/.langcode/config.json` < 项目 `.langcode/config.json` < 环境变量。
+分层合并：内置默认 < `~/.langcode/config.json` < 项目 `.langcode/config.json` < `langcode_*` 环境变量。
 
 ```json
 {
@@ -49,22 +55,105 @@ langcode_MOCK=1 .venv/bin/langcode -p "列出当前目录文件"
     "model": "glm-4.7",
     "api_key_env": "langcode_API_KEY"
   },
-  "permission": { "mode": "build" }
+  "permission": {
+    "mode": "build",
+    "allow": ["bash:pytest *"],
+    "deny": ["bash:rm -rf *"]
+  },
+  "compaction": { "context_window_tokens": 131072 },
+  "hooks": { "enabled": false },
+  "mcp": { "enabled": true, "servers": {} }
 }
 ```
+
+环境变量覆盖：`langcode_BASE_URL` / `langcode_MODEL` / `langcode_API_KEY` / `langcode_PERMISSION_MODE` / `langcode_MOCK`。
+
+切换到 DeepSeek：`langcode_BASE_URL=https://api.deepseek.com langcode_MODEL=deepseek-chat langcode`。
+
+## 权限模式
+
+| 模式 | 行为 |
+| --- | --- |
+| `plan` | 只读探索：只放行 read_file/glob/grep/webfetch 等，写操作拒绝 |
+| `build`（默认） | 只读放行；bash/写文件等需确认 |
+| `edit` | 文件编辑（write/edit）免确认；bash/网络需确认 |
+| `yolo` | 全放行（critical 风险与 deny 规则除外） |
+
+判定顺序：deny 规则 > critical always-ask > yolo > plan 只读 > ask 规则 > allow 规则 > 会话内放行 > 模式默认。REPL 审批时选"总是允许"会在本会话内对同前缀操作免确认。
 
 ## 目录约定
 
 ```
 .langcode/
-├── agents/*.md      # 子代理类型定义（frontmatter：name/description/tools/model/maxTurns）
-├── skills/*/SKILL.md
-└── workflows/*.yaml # workflow 定义
+├── config.json       # 项目配置（可选）
+├── agents/*.md       # 子代理类型（frontmatter：name/description/tools/model/max_turns/permission_mode）
+├── skills/<name>/SKILL.md
+└── workflows/*.yaml
 ```
+
+示例见 [examples/](examples/)：`agents/reviewer.md`、`workflows/code-review.yaml`、`skills/release-commit/SKILL.md`。
+
+## Workflow
+
+```yaml
+name: code-review
+steps:
+  - id: scan
+    type: agent          # agent 派发子代理；command 执行 bash
+    agent: explore
+    prompt: "扫描 {target} 中的问题，每行一条"
+  - id: review
+    type: agent
+    parallel_for: scan   # 按 scan 输出逐行并行复核（{item} 为行内容）
+    max_concurrency: 4
+    prompt: "复核这一发现：{item}"
+  - id: report
+    type: agent
+    prompt: "汇总 {review} 输出报告"
+output_file: report.md
+```
+
+```bash
+.venv/bin/langcode workflow code-review target=src/
+```
+
+REPL 内 `/workflow list`、`/workflow run code-review target=src/`。
+
+## REPL 命令
+
+`/help` `/model` `/tools` `/permissions` `/agents` `/skills` `/hooks` `/mcp` `/sessions` `/resume <id>` `/new` `/compact` `/clear` `/version` `/quit`
+
+CLI：
+
+```bash
+langcode [-p PROMPT] [-C DIR] [-v] [--permission-mode MODE] [--resume ID]
+langcode sessions            # 列出历史会话
+langcode workflow <name|path> [k=v ...]
+```
+
+## 架构
+
+```
+src/langcode/
+├── agent/      # 核心：StateGraph 图（call_model↔run_tools）、调度器、提示词、压缩、运行器
+├── tools/      # ToolSpec 元数据 + 统一执行管线 + 内置工具 + task/skill
+├── subagent/   # AgentProfile 发现 + SubagentRunner（独立子图）
+├── workflow/   # YAML schema → 校验 → 引擎编排
+├── permission/ # 服务判定 + 规则匹配 + 审批 broker + 管线闸门
+├── session/    # SQLite 会话元数据（消息在 LangGraph checkpointer）
+├── repl/       # rich 渲染 + slash 命令 + 应用装配
+├── hooks/      # 进程钩子执行器
+├── mcp_client.py
+├── config/ llm/ skills.py cli.py
+```
+
+工具元数据声明只读/破坏性/风险级别/副作用范围/超时；权限服务按固定优先级判定；
+子代理运行在独立会话与裁剪后的工具集上；workflow 由 YAML 声明式编译为图执行。
 
 ## 开发
 
 ```bash
-.venv/bin/pytest        # 全量测试（MockModel 离线）
+.venv/bin/pytest        # 全量测试（MockModel 离线，含 FastMCP 端到端）
 .venv/bin/ruff check .  # lint
+bash scripts/smoke.sh   # 离线端到端冒烟
 ```

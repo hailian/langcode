@@ -1,4 +1,4 @@
-"""task 工具：派发子代理执行独立任务（参照 ZCode Agent/Task 工具）。
+"""task 工具：派发子代理执行独立任务。
 
 可用性由 ctx.extra["subagent_dispatcher"] 决定（REPL/CLI 注入；
 workflow 子代理与未接线环境返回错误，防递归）。

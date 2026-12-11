@@ -1,4 +1,4 @@
-"""系统提示词组装（参照 ZCode context/builder.ts 的 section 化结构）。"""
+"""系统提示词组装（section 化结构）。"""
 
 from __future__ import annotations
 

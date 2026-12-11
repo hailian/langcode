@@ -13,7 +13,7 @@ from langcode import __version__
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="langcode",
-        description="LangGraph 版生产级 Agent CLI（参照 ZCode 架构）",
+        description="LangGraph 版生产级 Agent CLI",
     )
     parser.add_argument("-V", "--version", action="version", version=f"langcode {__version__}")
     parser.add_argument(

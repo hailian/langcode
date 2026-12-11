@@ -1,7 +1,7 @@
 """工具调用调度：按并发安全分组，批内 gather 并行、批间串行。
 
-参照 ZCode ToolScheduler：concurrentSafe=false 的工具（bash/写文件）
-独占一批；连续的并发安全工具（读文件/搜索）合并一批并行执行。
+concurrentSafe=false 的工具（bash/写文件）独占一批；连续的并发安全
+工具（读文件/搜索）合并一批并行执行。
 """
 
 from __future__ import annotations

@@ -8,7 +8,7 @@ import pydantic
 
 from langcode.tools.base import RiskLevel, SideEffectScope, ToolContext, ToolSpec
 
-# 会话内"已读"记录：Edit/Write 校验先读后改（参照 ZCode ReadFileStateMap）
+# 会话内"已读"记录：Edit/Write 校验先读后改
 _read_state: dict[str, int] = {}  # 绝对路径 -> 已读时的行数快照
 
 

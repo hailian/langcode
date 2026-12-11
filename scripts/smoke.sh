@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# langcode 离线端到端冒烟：不依赖 API key，用 MockModel 走完整链路。
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+VENV="$ROOT/.venv/bin"
+export langcode_MOCK=1
+SMOKE_DIR="$(mktemp -d)"
+trap 'rm -rf "$SMOKE_DIR"' EXIT
+cd "$SMOKE_DIR"
+
+fail() { echo "✗ $1"; exit 1; }
+pass() { echo "✓ $1"; }
+
+# 1. 版本与帮助
+"$VENV/langcode" --version | grep -q langcode || fail "version"
+pass "langcode --version"
+
+# 2. 无交互单轮（mock 模型接通 agent loop）
+OUT="$("$VENV/langcode" -p "冒烟测试" 2>&1)" || fail "-p 模式退出码非零"
+echo "$OUT" | grep -q "assistant" || fail "-p 模式无输出: $OUT"
+pass "langcode -p（agent loop + 流式渲染）"
+
+# 3. 会话持久化与列表
+"$VENV/langcode" -p "记录一条" >/dev/null 2>&1 || fail "会话写入"
+OUT="$("$VENV/langcode" sessions)" || fail "sessions 子命令"
+echo "$OUT" | grep -qE "^[0-9a-f]{8}" || fail "sessions 无记录: $OUT"
+pass "langcode sessions（会话元数据落库）"
+
+# 4. workflow 子命令：错误路径（未知名称给出可用列表）
+OUT="$("$VENV/langcode" workflow ghost 2>&1)" && fail "未知 workflow 应报错"
+echo "$OUT" | grep -q "未找到 workflow" || fail "workflow 错误提示: $OUT"
+pass "langcode workflow 错误路径"
+
+# 5. workflow 端到端（示例工作流 + agent/command 步骤 + 报告落盘）
+mkdir -p .langcode/workflows
+cat > .langcode/workflows/smoke.yaml <<'YAML'
+name: smoke
+steps:
+  - id: probe
+    type: agent
+    agent: explore
+    prompt: "探测环境"
+  - id: save
+    type: command
+    command: "echo step-done > marker.txt"
+output_file: report.md
+YAML
+"$VENV/langcode" workflow smoke >/dev/null 2>&1 || fail "workflow smoke 执行"
+[ -f marker.txt ] || fail "command 步骤未执行"
+[ -f report.md ] || fail "output_file 未落盘"
+pass "langcode workflow smoke（agent + command + 落盘）"
+
+# 6. 配置错误路径
+mkdir -p bad/.langcode && echo '{"permission": {"mode": "sudo"}}' > bad/.langcode/config.json
+BAD_OUT="$(cd bad && "$VENV/langcode" -p x 2>&1)" || true
+echo "$BAD_OUT" | grep -q "配置校验失败" || fail "非法配置报错"
+pass "非法配置报错带上下文"
+
+echo
+echo "全部冒烟通过 ✓"

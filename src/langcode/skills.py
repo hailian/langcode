@@ -1,4 +1,4 @@
-"""技能系统：SKILL.md 发现、目录注入系统提示词、按需加载全文（参照 ZCode skills）。"""
+"""技能系统：SKILL.md 发现、目录注入系统提示词、按需加载全文。"""
 
 from __future__ import annotations
 

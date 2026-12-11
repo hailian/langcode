@@ -6,7 +6,7 @@ from typing import Any
 
 
 def subject_of(tool_name: str, args: dict[str, Any]) -> str:
-    """从工具入参提取规则匹配主体（参照 ZCode rule-matching）。"""
+    """从工具入参提取规则匹配主体。"""
     for key in ("command", "url", "file_path", "path", "pattern"):
         value = args.get(key)
         if isinstance(value, str):

@@ -1,6 +1,6 @@
 """上下文压缩实现。
 
-参照 ZCode compact/policy.ts 的预算思路：
+预算思路：
 - token 估算：优先 tiktoken（可选依赖），缺省用字符数启发式
 - microcompact：发给模型的视图里裁剪旧的大段工具结果（不改持久状态）
 - auto compact：上下文逼近窗口上限时，用模型生成结构化摘要替换旧消息

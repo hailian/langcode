@@ -1,4 +1,4 @@
-"""agent 类型定义：markdown frontmatter 文件与内置类型（参照 ZCode AgentProfile）。"""
+"""agent 类型定义：markdown frontmatter 文件与内置类型。"""
 
 from __future__ import annotations
 

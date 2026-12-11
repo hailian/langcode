@@ -1,4 +1,4 @@
-"""子代理运行时：按 profile 构建独立子图并跑到完成（参照 ZCode runAgentToCompletion）。"""
+"""子代理运行时：按 profile 构建独立子图并跑到完成。"""
 
 from __future__ import annotations
 

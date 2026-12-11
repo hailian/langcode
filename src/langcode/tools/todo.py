@@ -1,4 +1,4 @@
-"""todo 工具：会话内任务清单（参照 ZCode TodoRead/TodoWrite）。
+"""todo 工具：会话内任务清单。
 
 状态保存在 ToolContext.extra["todo_store"]（会话生命周期内共享），
 REPL 层负责渲染；跨会话持久化由 session 存储承担。
@@ -38,7 +38,7 @@ def _render(store: list[dict[str, Any]]) -> str:
 
 
 class TodoWriteArgs(pydantic.BaseModel):
-    todos: list[TodoItem] = pydantic.Field(description="完整清单（整体替换写法，与 ZCode 一致）")
+    todos: list[TodoItem] = pydantic.Field(description="完整清单（整体替换写法）")
 
 
 async def _run_todo_write(args: dict, ctx: ToolContext) -> str:
