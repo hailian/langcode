@@ -37,6 +37,8 @@ def build_agent_graph(
     system_prefix: str = "",
     agent_catalog: list[tuple[str, str]] | None = None,
     skill_catalog: list[tuple[str, str]] | None = None,
+    pre_tool_hook: Callable[[str, dict[str, Any]], Awaitable[Any]] | None = None,
+    post_tool_hook: Callable[[str, dict[str, Any], str], Awaitable[str | None]] | None = None,
 ) -> CompiledStateGraph:
     """构建 agent 图。
 
@@ -101,7 +103,7 @@ def build_agent_graph(
         if on_tool_event:
             for call in last.tool_calls:
                 await on_tool_event("tool_call", {"name": call["name"], "args": call.get("args") or {}})
-        # 先过权限闸门（ask 可能在此时挂起等用户），通过者才进入调度执行
+        # 先过 PreToolUse hook（可阻断）与权限闸门（ask 可在此时挂起等用户），通过者才进入调度执行
         plan: list[tuple[dict[str, Any], Any]] = []  # (call, 预置结果或 None)
         pending: list[dict[str, Any]] = []
         for call in last.tool_calls:
@@ -109,7 +111,9 @@ def build_agent_graph(
             pre: Any = None
             if spec is None:
                 pre = ToolOutcome(ok=False, output=f"未知工具: {call['name']}（检查工具名拼写）")
-            elif gate is not None:
+            elif pre_tool_hook is not None:
+                pre = await pre_tool_hook(call["name"], call.get("args") or {})
+            if pre is None and spec is not None and gate is not None:
                 pre = await gate(spec, call.get("args") or {})
             if pre is None:
                 pending.append(call)
@@ -119,14 +123,19 @@ def build_agent_graph(
         tool_messages: list[ToolMessage] = []
         for call, pre in plan:
             outcome = pre if pre is not None else next(executed_iter)["outcome"]
+            content = outcome.output
+            if post_tool_hook is not None and outcome.ok:
+                feedback = await post_tool_hook(call["name"], call.get("args") or {}, content)
+                if feedback:
+                    content = f"{content}\n\n[hooks 反馈]\n{feedback}"
             if on_tool_event:
                 await on_tool_event(
                     "tool_result",
-                    {"name": call["name"], "args": call.get("args") or {}, "ok": outcome.ok, "output": outcome.output},
+                    {"name": call["name"], "args": call.get("args") or {}, "ok": outcome.ok, "output": content},
                 )
             tool_messages.append(
                 ToolMessage(
-                    content=outcome.output,
+                    content=content,
                     tool_call_id=call["id"] or "",
                     name=call["name"],
                 )

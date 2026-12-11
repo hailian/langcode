@@ -140,6 +140,20 @@ def _cmd_workflow(app: REPLApp, args: str) -> None:
     app.renderer.info(f"未知子命令 {parts[0]}（list | run）")
 
 
+def _cmd_hooks(app: REPLApp, _args: str) -> None:
+    cfg = app.hooks.config
+    if not cfg.enabled:
+        app.console.print("hooks 未启用（config.hooks.enabled = true 开启）")
+        return
+    app.console.print(f"[bold]hooks[/bold] timeout={cfg.timeout_ms}ms max_output={cfg.max_output_bytes}B")
+    for event, groups in cfg.events.items():
+        app.console.print(f"  [bold]{event}[/bold]: {len(groups)} 组")
+        for group in groups:
+            matcher = group.matcher or "（全部）"
+            commands = ", ".join(h.command for h in group.hooks)
+            app.console.print(f"    matcher={matcher} → {commands}")
+
+
 def _cmd_skills(app: REPLApp, _args: str) -> None:
     if not app.skills:
         app.console.print("（无可用技能；放在 .langcode/skills/<name>/SKILL.md 或 ~/.langcode/skills/）")
@@ -166,6 +180,7 @@ BUILTIN_COMMANDS: list[SlashCommand] = [
     SlashCommand("new", "开启新会话", _cmd_new),
     SlashCommand("agents", "列出子代理类型", _cmd_agents),
     SlashCommand("skills", "列出可用技能", _cmd_skills),
+    SlashCommand("hooks", "查看 hooks 配置", _cmd_hooks),
     SlashCommand("workflow", "workflow 列表/运行: /workflow list | run <name> [k=v]", _cmd_workflow),
     SlashCommand("compact", "手动压缩上下文（摘要替换旧消息）", _cmd_compact),
     SlashCommand("clear", "清空本轮会话上下文", _cmd_clear),

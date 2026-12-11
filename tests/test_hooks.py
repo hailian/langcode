@@ -1,0 +1,188 @@
+"""hooks 系统测试：进程钩子、阻断、附加上下文、matcher、agent loop 集成。"""
+
+import sys
+from pathlib import Path
+
+from langchain_core.messages import AIMessage
+
+from langcode.agent.runner import AgentCallbacks, AgentRunner
+from langcode.config.models import HookDefinition, HookMatcherGroup, HooksConfig
+from langcode.hooks.runner import HookOutcome, HookRunner
+from langcode.llm.mock import MockModel
+from langcode.tools.base import ToolContext
+from langcode.tools.registry import create_default_registry
+
+PY = sys.executable
+
+
+def _runner(tmp_path: Path, events: dict, enabled: bool = True) -> HookRunner:
+    config = HooksConfig(enabled=enabled, timeout_ms=10_000, events=events)
+    return HookRunner(config, tmp_path)
+
+
+def _echo_hook(tmp_path: Path, script_body: str, name: str = "hook") -> HookDefinition:
+    script = tmp_path / f"{name}.py"
+    script.write_text(script_body, encoding="utf-8")
+    return HookDefinition(command=PY, args=[str(script)])
+
+
+def _group(matcher: str | None, hooks: list[HookDefinition]) -> HookMatcherGroup:
+    return HookMatcherGroup(matcher=matcher, hooks=hooks)
+
+
+# ---- 执行器 ----
+
+async def test_hook_exit_2_blocks(tmp_path):
+    hook = _echo_hook(tmp_path, "import sys; sys.exit(2)", "blocker")
+    runner = _runner(tmp_path, {"PreToolUse": [_group("^bash$", [hook])]})
+    outcome = await runner.run_event("PreToolUse", {"tool_name": "bash", "args": {"command": "rm -rf /"}})
+    assert outcome.blocked and "阻断" in outcome.reason or outcome.reason == ""
+
+
+async def test_hook_json_deny(tmp_path):
+    script = (
+        "import json,sys\n"
+        "print(json.dumps({'hookSpecificOutput': {'hookEventName': 'PreToolUse',"
+        " 'permissionDecision': 'deny', 'permissionDecisionReason': '项目规则禁止'}}))\n"
+    )
+    hook = _echo_hook(tmp_path, script, "deny")
+    runner = _runner(tmp_path, {"PreToolUse": [_group(None, [hook])]})
+    outcome = await runner.run_event("PreToolUse", {"tool_name": "bash", "args": {}})
+    assert outcome.blocked and "项目规则禁止" in outcome.reason
+
+
+async def test_hook_additional_context(tmp_path):
+    script = (
+        "import json,sys\n"
+        "print(json.dumps({'hookSpecificOutput': {'additionalContext': '请使用内部规范'}}))\n"
+    )
+    hook = _echo_hook(tmp_path, script, "ctx")
+    runner = _runner(tmp_path, {"UserPromptSubmit": [_group(None, [hook])]})
+    outcome = await runner.run_event("UserPromptSubmit", {"prompt": "hi"})
+    assert not outcome.blocked
+    assert outcome.additional_context == ["请使用内部规范"]
+
+
+async def test_hook_matcher_filters(tmp_path):
+    script = "import json,sys\nprint(json.dumps({'hookSpecificOutput': {'additionalContext': 'X'}}))\n"
+    hook = _echo_hook(tmp_path, script, "onlybash")
+    runner = _runner(tmp_path, {"PreToolUse": [_group("^bash$", [hook])]})
+    miss = await runner.run_event("PreToolUse", {"tool_name": "read_file", "args": {}})
+    hit = await runner.run_event("PreToolUse", {"tool_name": "bash", "args": {}})
+    assert miss.additional_context == []
+    assert hit.additional_context == ["X"]
+
+
+async def test_hook_failure_tolerated(tmp_path):
+    script = "import sys\nsys.exit(1)\n"
+    hook = _echo_hook(tmp_path, script, "failing")
+    runner = _runner(tmp_path, {"PreToolUse": [_group(None, [hook])]})
+    outcome = await runner.run_event("PreToolUse", {"tool_name": "bash", "args": {}})
+    assert not outcome.blocked
+    assert outcome.failures and "退出码 1" in outcome.failures[0]
+
+
+async def test_hook_missing_command_tolerated(tmp_path):
+    hook = HookDefinition(command="/no/such/binary")
+    runner = _runner(tmp_path, {"PreToolUse": [_group(None, [hook])]})
+    outcome = await runner.run_event("PreToolUse", {"tool_name": "bash", "args": {}})
+    assert not outcome.blocked
+    assert outcome.failures
+
+
+async def test_hook_disabled_when_config_off(tmp_path):
+    script = "import sys; sys.exit(2)\n"
+    hook = _echo_hook(tmp_path, script, "off")
+    runner = _runner(tmp_path, {"PreToolUse": [_group(None, [hook])]}, enabled=False)
+    outcome = await runner.run_event("PreToolUse", {"tool_name": "bash", "args": {}})
+    assert not outcome.blocked
+
+
+async def test_stop_hook_continue_once(tmp_path):
+    script = (
+        "import json,sys\n"
+        "print(json.dumps({'continue': True, 'hookSpecificOutput': {'additionalContext': '补充检查测试覆盖'}}))\n"
+    )
+    hook = _echo_hook(tmp_path, script, "stop")
+    runner = _runner(tmp_path, {"Stop": [_group(None, [hook])]})
+    outcome = await runner.run_event("Stop", {"reason": "turn_completed", "final": "done"})
+    assert outcome.continue_turn and outcome.additional_context == ["补充检查测试覆盖"]
+
+
+# ---- agent loop 集成 ----
+
+async def test_pre_tool_use_blocks_tool(tmp_path):
+    script = "import sys; sys.exit(2)\n"
+    hook = _echo_hook(tmp_path, script, "blockbash")
+    runner_cfg = HooksConfig(enabled=True, events={"PreToolUse": [_group("^bash$", [hook])]})
+
+    class HooksRunnerStub:
+        config = runner_cfg
+        working_dir = tmp_path
+
+        async def run_event(self, event, payload):
+            real = HookRunner(runner_cfg, tmp_path)
+            return await real.run_event(event, payload)
+
+    registry = create_default_registry()
+    ctx = ToolContext(working_dir=tmp_path, session_id="t", extra={"todo_store": []})
+
+    async def pre_hook(tool_name, args):
+        runner = HookRunner(runner_cfg, tmp_path)
+        outcome = await runner.run_event("PreToolUse", {"tool_name": tool_name, "args": args})
+        if outcome.blocked:
+            from langcode.tools.base import ToolOutcome
+
+            return ToolOutcome(ok=False, output=f"PreToolUse hook 阻断 {tool_name}: {outcome.reason}")
+        return None
+
+    model = MockModel.from_steps(
+        [
+            AIMessage(content="", tool_calls=[{"name": "bash", "args": {"command": "echo hi"}, "id": "c1"}]),
+            AIMessage(content="工具被 hook 拦截了"),
+        ]
+    )
+    agent = AgentRunner(model, registry, ctx, thread_id="hook1", pre_tool_hook=pre_hook)
+    results = []
+
+    def on_tool_result(name, payload):
+        results.append(payload)
+
+    final = await agent.run("跑命令", AgentCallbacks(on_tool_result=on_tool_result))
+    assert final.content == "工具被 hook 拦截了"
+    assert results and "hook 阻断" in results[0]["output"]
+
+
+async def test_post_tool_use_appends_feedback(tmp_path):
+    feedback_holder: dict = {}
+
+    async def post_hook(tool_name, args, output):
+        feedback_holder["called"] = (tool_name, output)
+        return "请总结输出要点"
+
+    registry = create_default_registry()
+    ctx = ToolContext(working_dir=tmp_path, session_id="t", extra={"todo_store": []})
+    seen = []
+
+    class Inspect(MockModel):
+        def _stream(self, messages, stop=None, run_manager=None, **kwargs):
+            seen.append(list(messages))
+            yield from super()._stream(messages, stop, run_manager, **kwargs)
+
+    model = Inspect.from_steps(
+        [
+            AIMessage(content="", tool_calls=[{"name": "bash", "args": {"command": "echo feedback-ok"}, "id": "c1"}]),
+            AIMessage(content="已总结"),
+        ]
+    )
+    agent = AgentRunner(model, registry, ctx, thread_id="hook2", post_tool_hook=post_hook)
+    final = await agent.run("跑命令", AgentCallbacks())
+    assert final.content == "已总结"
+    assert feedback_holder["called"][0] == "bash" and "feedback-ok" in feedback_holder["called"][1]
+    tool_msgs = [m for m in seen[1] if m.__class__.__name__ == "ToolMessage"]
+    assert tool_msgs and "[hooks 反馈]" in tool_msgs[0].content and "请总结输出要点" in tool_msgs[0].content
+
+
+def test_hook_outcome_defaults():
+    outcome = HookOutcome()
+    assert not outcome.blocked and outcome.additional_context == [] and not outcome.continue_turn

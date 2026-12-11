@@ -63,6 +63,11 @@ class REPLApp:
         self.agent_profiles = discover_agents(self.working_dir)
         self.ctx.extra["subagent_dispatcher"] = self._dispatch_subagent
         self._agent_catalog = [(p.name, p.description) for p in self.agent_profiles.values()]
+        # hooks：进程级生命周期钩子
+        from langcode.hooks.runner import HookRunner
+
+        self.hooks = HookRunner(config.hooks, self.working_dir)
+        self._pending_context: str | None = None  # SessionStart 附加上下文
         # 技能：发现 + skill 工具加载器
         from langcode.skills import discover_skills, load_skill_body
 
@@ -119,6 +124,14 @@ class REPLApp:
                 self.config.provider.model,
             )
             self._fresh_session = True
+        source = "resume" if not self._fresh_session else "startup"
+        if self.hooks.is_enabled():
+            outcome = await self.hooks.run_event(
+                "SessionStart", {"source": source, "session_id": self.ctx.session_id}
+            )
+            self._log_hook_failures(outcome)
+            if outcome.additional_context:
+                self._pending_context = "\n\n".join(outcome.additional_context)
         self._session_ready = True
 
     def _maybe_title_session(self, prompt: str) -> None:
@@ -185,8 +198,36 @@ class REPLApp:
                 compaction_config=self.config.compaction,
                 agent_catalog=self._agent_catalog,
                 skill_catalog=self._skill_catalog,
+                pre_tool_hook=self._pre_tool_hook,
+                post_tool_hook=self._post_tool_hook,
             )
         return self._runner
+
+    def _log_hook_failures(self, outcome) -> None:
+        for failure in getattr(outcome, "failures", []):
+            self.renderer.info(f"hook 失败: {failure}")
+
+    async def _pre_tool_hook(self, tool_name: str, args: dict[str, Any]):
+        """PreToolUse hook：阻断返回 ToolOutcome，放行返回 None。"""
+        if not self.hooks.is_enabled():
+            return None
+        from langcode.tools.base import ToolOutcome
+
+        outcome = await self.hooks.run_event("PreToolUse", {"tool_name": tool_name, "args": args})
+        self._log_hook_failures(outcome)
+        if outcome.blocked:
+            return ToolOutcome(ok=False, output=f"PreToolUse hook 阻断 {tool_name}: {outcome.reason}")
+        return None
+
+    async def _post_tool_hook(self, tool_name: str, args: dict[str, Any], output: str) -> str | None:
+        """PostToolUse hook：返回附加上下文（回灌模型），无则 None。"""
+        if not self.hooks.is_enabled():
+            return None
+        outcome = await self.hooks.run_event(
+            "PostToolUse", {"tool_name": tool_name, "args": args, "output": output[:2000]}
+        )
+        self._log_hook_failures(outcome)
+        return "\n".join(outcome.additional_context) or None
 
     async def _dispatch_subagent(self, prompt: str, profile_name: str, parent_ctx: ToolContext) -> str:
         """task 工具的派发入口：按 profile 构建子代理并跑到完成。"""
@@ -338,6 +379,17 @@ class REPLApp:
         stripped = user_text.strip()
         if not stripped:
             return None
+        if self.hooks.is_enabled():
+            outcome = await self.hooks.run_event("UserPromptSubmit", {"prompt": stripped})
+            self._log_hook_failures(outcome)
+            if outcome.blocked:
+                self.renderer.info(f"prompt 被 hook 阻断: {outcome.reason}")
+                return None
+            if outcome.additional_context:
+                stripped = "\n\n".join(outcome.additional_context) + "\n\n" + stripped
+        if self._pending_context:
+            stripped = self._pending_context + "\n\n" + stripped
+            self._pending_context = None
         if stripped.startswith("/"):
             if self.handle_command(stripped):
                 if self._pending_async is not None:
@@ -353,6 +405,18 @@ class REPLApp:
             return None
         self.history = list(self.runner.last_values.get("messages", self.history))
         self.streamed_last_turn = self.renderer.end_stream()
+        # Stop hook：可要求带附加上下文再跑一轮（限一次，防循环）
+        if self.hooks.is_enabled() and final is not None:
+            stop = await self.hooks.run_event(
+                "Stop", {"reason": "turn_completed", "final": str(final.content)[:400]}
+            )
+            self._log_hook_failures(stop)
+            if stop.continue_turn and stop.additional_context:
+                extra = "\n\n".join(stop.additional_context)
+                self.renderer.info("Stop hook 请求补充一轮")
+                final = await self.runner.run(extra, self.build_callbacks(), history=self.history)
+                self.history = list(self.runner.last_values.get("messages", self.history))
+                self.streamed_last_turn = self.renderer.end_stream()
         return final
 
     async def run_once(self, prompt: str) -> str | None:
