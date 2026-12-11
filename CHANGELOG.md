@@ -7,6 +7,7 @@
 
 ### Added
 
+- 会话持久化与恢复：LangGraph AsyncSqliteSaver 检查点（消息状态按 thread_id 落 SQLite）+ 会话元数据表（标题/工作目录/模型/时间戳）；首个用户输入自动生成标题；`/sessions /resume /new` 命令、`langcode sessions` 子命令与 `--resume` 启动参数；退出时释放 aiosqlite 连接（`session/`）。
 - 权限系统：plan/build/edit/yolo 四种模式；判定顺序 deny 规则 > critical 风险 always-ask（压过 yolo）> yolo 直通 > plan 只读 > ask 规则 > allow 规则 > 会话级放行 > 模式默认策略；规则支持 `tool`、`tool:content` 精确与前缀（尾随 `*`）匹配；审批 broker（REPL 交互确认 + "总是允许"会话规则 / headless 自动拒绝）；权限闸门接入工具执行管线，拒绝转 ToolMessage 回灌模型（`permission/`）。
 - 终端 REPL 与无交互模式：rich 流式渲染（token 逐字、工具调用/结果卡片、错误高亮）、slash 命令（/help /model /tools /permissions /clear /version /quit），`--permission-mode` 覆盖模式、`-p` 单轮 headless 模式、`-C` 工作目录、`-v` 完整工具输出；REPL 跨轮维护对话历史（`repl/`、`cli.py`）。
 - LangGraph 核心 agent loop：`call_model ↔ run_tools` StateGraph 循环、系统提示词 section 化组装（身份/环境/工具规则/输出风格）、并发安全分批调度器、事件流运行器（token / 工具调用 / 工具结果 / 最终消息回调），turn 上限兜底（`agent/`）。

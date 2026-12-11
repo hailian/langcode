@@ -42,21 +42,49 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["plan", "build", "edit", "yolo"],
         help="覆盖权限模式（同 langcode_PERMISSION_MODE）",
     )
+    parser.add_argument(
+        "--resume",
+        dest="resume",
+        metavar="ID",
+        help="恢复指定会话（id 或 id 前缀），进入 REPL",
+    )
+    parser.add_argument(
+        "command",
+        nargs="?",
+        choices=["sessions"],
+        help="子命令：sessions 列出历史会话",
+    )
     return parser
 
 
 def _run(args: argparse.Namespace) -> int:
     from langcode.config.loader import load_config
     from langcode.repl.app import REPLApp
+    from langcode.session.store import SessionStore
 
     config = load_config(cwd=Path(args.cwd) if args.cwd else None)
     if args.permission_mode:
         config.permission.mode = args.permission_mode  # pydantic v2 默认可变，直接覆盖 CLI 优先级
     working_dir = Path(args.cwd) if args.cwd else Path.cwd()
+
+    if args.command == "sessions":
+        store = SessionStore()
+        sessions = store.list_sessions()
+        if not sessions:
+            print("（暂无会话）")
+        for record in sessions:
+            print(f"{record.id[:8]}  {record.updated_at}  {record.title}")
+        return 0
+
     if args.prompt:
         app = REPLApp(config, working_dir=working_dir, verbose=args.verbose, headless=True)
         return asyncio.run(app.run_once(args.prompt)) is None and 1 or 0
+
     app = REPLApp(config, working_dir=working_dir, verbose=args.verbose)
+    if args.resume:
+        if not app.resume_session(args.resume):
+            print(f"未找到会话: {args.resume}", file=sys.stderr)
+            return 2
     return asyncio.run(app.run_interactive())
 
 

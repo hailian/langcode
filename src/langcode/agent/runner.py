@@ -58,6 +58,7 @@ class AgentRunner:
         max_turns: int = DEFAULT_MAX_TURNS,
         permission_service: Any | None = None,
         approval_broker: Any | None = None,
+        checkpointer: Any | None = None,
     ) -> None:
         self.thread_id = thread_id or uuid.uuid4().hex
         self._callbacks: AgentCallbacks | None = None
@@ -70,9 +71,20 @@ class AgentRunner:
             broker = approval_broker or AllowAllStub()
             gate = PermissionGate(permission_service, broker).check
         self.graph: CompiledStateGraph = build_agent_graph(
-            model, registry, ctx, max_turns=max_turns, on_tool_event=self._bridge_tool_event, gate=gate
+            model,
+            registry,
+            ctx,
+            max_turns=max_turns,
+            on_tool_event=self._bridge_tool_event,
+            gate=gate,
+            checkpointer=checkpointer,
         )
         self.config = {"configurable": {"thread_id": self.thread_id}}
+
+    def switch_thread(self, thread_id: str) -> None:
+        """切换会话线程（/resume 用）。"""
+        self.thread_id = thread_id
+        self.config = {"configurable": {"thread_id": thread_id}}
 
     async def _bridge_tool_event(self, kind: str, payload: dict[str, Any]) -> None:
         """图内工具事件 → 同步 UI 回调。"""

@@ -13,6 +13,7 @@ from langcode.config.models import langcodeConfig
 from langcode.llm.factory import build_model
 from langcode.repl.commands import BUILTIN_COMMANDS, SlashCommand, parse_command
 from langcode.repl.renderer import Renderer
+from langcode.session.store import SessionStore, default_store_path
 from langcode.tools.base import ToolContext
 from langcode.tools.registry import ToolRegistry, create_default_registry
 
@@ -29,13 +30,15 @@ class REPLApp:
         verbose: bool = False,
         thread_id: str | None = None,
         headless: bool = False,
+        session_store: SessionStore | None = None,
     ) -> None:
         self.config = config
         self.console = console or Console()
         self.registry = registry or create_default_registry()
+        self.working_dir = working_dir or Path.cwd()
         self.ctx = ToolContext(
-            working_dir=working_dir or Path.cwd(),
-            session_id=uuid.uuid4().hex,
+            working_dir=self.working_dir,
+            session_id=thread_id or uuid.uuid4().hex,
             extra={"todo_store": []},
         )
         self.renderer = Renderer(self.console, verbose=verbose)
@@ -47,6 +50,12 @@ class REPLApp:
         self._thread_id = thread_id
         self._runner = None  # 惰性构建：模型缺 key 时把报错留给调用方处理
         self._model = None
+        # 会话持久化：元数据与检查点共用同一 SQLite 文件（config 或默认路径）
+        meta_path = Path(config.session.store_path) if config.session.store_path else default_store_path()
+        self.store = session_store or SessionStore(meta_path)
+        self.checkpointer: Any | None = None
+        self._session_ready = False
+        self._fresh_session = True
         # 权限：服务 + broker（可由测试/嵌入方注入覆盖）
         from langcode.permission.broker import (
             AllowAllBroker,
@@ -66,6 +75,78 @@ class REPLApp:
         else:
             self.approval_broker = InteractiveApprovalBroker(self.console)
 
+    # ---- 会话生命周期 ----
+
+    async def _ensure_session(self) -> None:
+        """打开 checkpointer 连接并登记会话元数据（幂等）。"""
+        if self._session_ready:
+            return
+        import aiosqlite
+        from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
+
+        db_path = Path(self.config.session.store_path) if self.config.session.store_path else default_store_path()
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._db = await aiosqlite.connect(db_path)
+        self.checkpointer = AsyncSqliteSaver(self._db)
+        await self.checkpointer.setup()
+        self._db = getattr(self.checkpointer, "conn", self._db)
+        if self.store.get(self.ctx.session_id) is None:
+            self.store.create_session(
+                self.ctx.session_id,
+                "新会话",
+                str(self.working_dir),
+                self.config.provider.model,
+            )
+            self._fresh_session = True
+        self._session_ready = True
+
+    def _maybe_title_session(self, prompt: str) -> None:
+        """首个用户输入作为会话标题（截断 40 字符）。"""
+        if self._fresh_session and self.store.get(self.ctx.session_id) is not None:
+            title = prompt[:40]
+            self.store.touch(self.ctx.session_id, title=title)
+            self._fresh_session = False
+
+    async def aclose(self) -> None:
+        """释放 checkpointer 连接（aiosqlite 有后台线程，必须显式关闭）。"""
+        if self.checkpointer is not None:
+            db = getattr(self.checkpointer, "conn", None) or self._db
+            try:
+                if db is not None:
+                    await db.close()
+            except Exception:  # noqa: BLE001 —— 退出清理尽力而为
+                pass
+            self.checkpointer = None
+            self._db = None
+        self.store.close()
+
+    def new_session(self) -> str:
+        """开新会话：换 thread、清上下文、登记元数据。"""
+        session_id = uuid.uuid4().hex
+        self._thread_id = session_id
+        self.ctx.session_id = session_id
+        self.history = []
+        self._fresh_session = True
+        if self._runner is not None:
+            self._runner.switch_thread(session_id)
+            self._runner.last_values = {}
+        self.store.create_session(session_id, "新会话", str(self.working_dir), self.config.provider.model)
+        return session_id
+
+    def resume_session(self, session_id: str) -> bool:
+        """切换到既有会话（checkpointer 按 thread 恢复消息）。"""
+        record = self.store.get(session_id) or self.store.find(session_id)
+        if record is None:
+            return False
+        self._thread_id = record.id
+        self.ctx.session_id = record.id
+        self.history = []  # 历史由 checkpointer 提供
+        self._fresh_session = False
+        if self._runner is not None:
+            self._runner.switch_thread(record.id)
+            self._runner.last_values = {}
+        return True
+
     @property
     def runner(self):
         if self._runner is None:
@@ -79,6 +160,7 @@ class REPLApp:
                 thread_id=self._thread_id,
                 permission_service=self.permission_service,
                 approval_broker=self.approval_broker,
+                checkpointer=self.checkpointer,
             )
         return self._runner
 
@@ -131,8 +213,10 @@ class REPLApp:
         if stripped.startswith("/"):
             if self.handle_command(stripped):
                 return None
+        self._maybe_title_session(stripped)
+        history = None if self.checkpointer is not None else self.history
         try:
-            final = await self.runner.run(stripped, self.build_callbacks(), history=self.history)
+            final = await self.runner.run(stripped, self.build_callbacks(), history=history)
         except Exception as exc:  # noqa: BLE001
             self.renderer.error(f"{type(exc).__name__}: {exc}")
             return None
@@ -142,28 +226,36 @@ class REPLApp:
 
     async def run_once(self, prompt: str) -> str | None:
         """-p 无交互模式：单轮执行，返回最终文本。"""
-        final = await self.process_input(prompt)
-        if final is None:
-            return None
-        if final.content and not self.streamed_last_turn:
-            # 没有走 token 流（如非流式模型）时整段输出
-            self.renderer.assistant_markdown(final.content)
-        else:
-            self.renderer.end_stream()
-        return final.content
+        try:
+            await self._ensure_session()
+            final = await self.process_input(prompt)
+            if final is None:
+                return None
+            if final.content and not self.streamed_last_turn:
+                # 没有走 token 流（如非流式模型）时整段输出
+                self.renderer.assistant_markdown(final.content)
+            else:
+                self.renderer.end_stream()
+            return final.content
+        finally:
+            await self.aclose()
 
     async def run_interactive(self) -> int:
         """REPL 主循环。"""
-        provider = self.config.provider
-        model_label = f"{provider.model}（mock）" if provider.mock else provider.model
-        self.renderer.info(f"langcode 已就绪 · {model_label} · /help 查看命令 · /quit 退出")
-        while not self.request_quit:
-            try:
-                user_text = self.console.input("[bold green]you >[/bold green] ")
-            except (KeyboardInterrupt, EOFError):
-                break
-            await self.process_input(user_text)
-            if self.request_quit:
-                break
-        self.renderer.info("再见")
-        return 0
+        try:
+            await self._ensure_session()
+            provider = self.config.provider
+            model_label = f"{provider.model}（mock）" if provider.mock else provider.model
+            self.renderer.info(f"langcode 已就绪 · {model_label} · 会话 {self.ctx.session_id[:8]} · /help 查看命令 · /quit 退出")
+            while not self.request_quit:
+                try:
+                    user_text = self.console.input("[bold green]you >[/bold green] ")
+                except (KeyboardInterrupt, EOFError):
+                    break
+                await self.process_input(user_text)
+                if self.request_quit:
+                    break
+            self.renderer.info("再见")
+            return 0
+        finally:
+            await self.aclose()

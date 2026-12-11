@@ -80,11 +80,46 @@ def _cmd_permissions(app: REPLApp, _args: str) -> None:
     app.console.print("[dim]模式说明: plan=只读探索 build=默认确认写操作 edit=文件编辑免确认 yolo=全放行[/dim]")
 
 
+def _render_session_list(app: REPLApp) -> None:
+    sessions = app.store.list_sessions()
+    if not sessions:
+        app.console.print("（暂无会话）")
+        return
+    app.console.print("[bold]会话[/bold]（/resume <id 前缀> 恢复）")
+    for record in sessions:
+        current = " ←" if record.id == app.ctx.session_id else ""
+        app.console.print(f"  {record.id[:8]}  {record.updated_at}  {record.title}{current}")
+
+
+def _cmd_sessions(app: REPLApp, _args: str) -> None:
+    _render_session_list(app)
+
+
+def _cmd_resume(app: REPLApp, args: str) -> None:
+    target = args.strip()
+    if not target:
+        _render_session_list(app)
+        return
+    if app.resume_session(target):
+        record = app.store.get(app.ctx.session_id)
+        app.renderer.info(f"已切换到会话 {record.id[:8]}: {record.title}")
+    else:
+        app.renderer.info(f"未找到会话（前缀不唯一或不存在）: {target}")
+
+
+def _cmd_new(app: REPLApp, _args: str) -> None:
+    session_id = app.new_session()
+    app.renderer.info(f"已开启新会话 {session_id[:8]}")
+
+
 BUILTIN_COMMANDS: list[SlashCommand] = [
     SlashCommand("help", "显示本帮助", _cmd_help),
     SlashCommand("model", "查看当前模型配置", _cmd_model),
     SlashCommand("tools", "列出已注册工具", _cmd_tools),
     SlashCommand("permissions", "查看权限模式与规则", _cmd_permissions),
+    SlashCommand("sessions", "列出会话", _cmd_sessions),
+    SlashCommand("resume", "恢复会话 /resume <id 前缀>", _cmd_resume),
+    SlashCommand("new", "开启新会话", _cmd_new),
     SlashCommand("clear", "清空本轮会话上下文", _cmd_clear),
     SlashCommand("version", "显示版本", _cmd_version),
     SlashCommand("quit", "退出（/exit 同义）", _cmd_quit),

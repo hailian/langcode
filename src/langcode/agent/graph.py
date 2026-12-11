@@ -31,12 +31,14 @@ def build_agent_graph(
     max_turns: int = DEFAULT_MAX_TURNS,
     on_tool_event: Callable[[str, dict[str, Any]], Awaitable[None]] | None = None,
     gate: Callable[[Any, dict[str, Any]], Awaitable[Any]] | None = None,
+    checkpointer: Any | None = None,
 ) -> CompiledStateGraph:
     """构建 agent 图。
 
     on_tool_event(kind, payload) 用于 UI：kind ∈ tool_call / tool_result。
     gate(spec, args) 为权限闸门：返回 None 放行；返回 ToolOutcome 则以该
     结果作为工具消息（拒绝/拦截），不执行工具。
+    checkpointer 传入 LangGraph saver 时，状态按 thread_id 持久化。
     """
     specs = {spec.name: spec for spec in registry.all()}
     lc_tools = registry.to_langchain_tools(ctx)
@@ -106,4 +108,4 @@ def build_agent_graph(
     graph.add_edge(START, "call_model")
     graph.add_conditional_edges("call_model", should_continue, {"run_tools": "run_tools", END: END})
     graph.add_edge("run_tools", "call_model")
-    return graph.compile()
+    return graph.compile(checkpointer=checkpointer)
