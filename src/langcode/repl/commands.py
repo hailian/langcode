@@ -117,6 +117,29 @@ def _cmd_compact(app: REPLApp, _args: str) -> None:
     app._pending_async = app.compact_now()
 
 
+def _cmd_workflow(app: REPLApp, args: str) -> None:
+    parts = args.split()
+    if not parts or parts[0] in ("list", ""):
+        from langcode.workflow.loader import discover_workflows
+
+        found = discover_workflows(app.working_dir)
+        if not found:
+            app.console.print("（无可用 workflow；放在 .langcode/workflows/ 或 ~/.langcode/workflows/）")
+            return
+        app.console.print("[bold]可用 workflow[/bold]（/workflow run <name> [k=v ...]）")
+        for name, path in found.items():
+            app.console.print(f"  {name}: {path}")
+        return
+    if parts[0] == "run":
+        if len(parts) < 2:
+            app.renderer.info("用法: /workflow run <name|path> [key=value ...]")
+            return
+        inputs = dict(part.split("=", 1) for part in parts[2:] if "=" in part)
+        app._pending_async = app.run_workflow(parts[1], inputs)
+        return
+    app.renderer.info(f"未知子命令 {parts[0]}（list | run）")
+
+
 def _cmd_agents(app: REPLApp, _args: str) -> None:
     app.console.print("[bold]子代理类型[/bold]（task 工具派发）")
     for profile in app.agent_profiles.values():
@@ -133,6 +156,7 @@ BUILTIN_COMMANDS: list[SlashCommand] = [
     SlashCommand("resume", "恢复会话 /resume <id 前缀>", _cmd_resume),
     SlashCommand("new", "开启新会话", _cmd_new),
     SlashCommand("agents", "列出子代理类型", _cmd_agents),
+    SlashCommand("workflow", "workflow 列表/运行: /workflow list | run <name> [k=v]", _cmd_workflow),
     SlashCommand("compact", "手动压缩上下文（摘要替换旧消息）", _cmd_compact),
     SlashCommand("clear", "清空本轮会话上下文", _cmd_clear),
     SlashCommand("version", "显示版本", _cmd_version),

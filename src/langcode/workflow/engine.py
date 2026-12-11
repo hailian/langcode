@@ -1,0 +1,186 @@
+"""workflow 引擎：模板渲染、依赖顺序、fan-out 并行、子代理/命令步骤执行。"""
+
+from __future__ import annotations
+
+import asyncio
+import re
+import uuid
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
+from typing import Any
+
+from langcode.config.models import langcodeConfig
+from langcode.subagent.profile import AgentProfile
+from langcode.subagent.runner import SubagentRunner
+from langcode.tools.base import ToolContext
+from langcode.tools.registry import ToolRegistry
+from langcode.workflow.schema import WorkflowDef, WorkflowStep
+
+# fan-out 步骤的 {item} 与行拆分
+TemplateRenderer = Callable[[str, dict[str, str]], str]
+StepEventCallback = Callable[[str, dict[str, Any]], Awaitable[None]]  # (kind, payload)
+
+
+@dataclass
+class WorkflowResult:
+    workflow: str
+    outputs: dict[str, str] = field(default_factory=dict)  # step_id -> 输出
+    skipped: list[str] = field(default_factory=list)
+    final_report: str = ""
+
+    def get(self, step_id: str) -> str:
+        return self.outputs.get(step_id, "")
+
+
+def render_template(template: str, values: dict[str, str]) -> str:
+    """渲染 {key} 模板；不识别的占位符保留原样（避免 format 对花括号炸掉）。"""
+
+    def _replace(match: re.Match) -> str:
+        key = match.group(1)
+        return values.get(key, match.group(0))
+
+    return re.sub(r"\{([a-zA-Z0-9_]+)\}", _replace, template)
+
+
+def split_fanout_items(output: str) -> list[str]:
+    """把前序步骤输出按非空行拆分为 fan-out 项。"""
+    return [line.strip() for line in output.splitlines() if line.strip()]
+
+
+_EXIT_CODE_RE = re.compile(r"^\[exit code: -?\d+\]\s*$")
+
+
+def strip_exit_code(output: str) -> str:
+    """去掉 command 输出尾部的 [exit code: N] 行（skip/fanout 判断与产出文件用）。"""
+    lines = output.splitlines()
+    while lines and _EXIT_CODE_RE.match(lines[-1].strip()):
+        lines.pop()
+    return "\n".join(lines).strip()
+
+
+class WorkflowEngine:
+    """按声明顺序执行步骤（depends_on 仅允许向前，线性 DAG）。"""
+
+    def __init__(
+        self,
+        config: langcodeConfig,
+        registry: ToolRegistry,
+        profiles: dict[str, AgentProfile],
+        working_dir: Any,
+        approval_broker: Any = None,
+        parent_mode: str = "build",
+        model_factory: Any = None,
+        on_step_event: StepEventCallback | None = None,
+    ) -> None:
+        self.config = config
+        self.registry = registry
+        self.profiles = profiles
+        self.working_dir = working_dir
+        self.approval_broker = approval_broker
+        self.parent_mode = parent_mode
+        self.model_factory = model_factory
+        self.on_step_event = on_step_event
+
+    async def _emit(self, kind: str, payload: dict[str, Any]) -> None:
+        if self.on_step_event:
+            await self.on_step_event(kind, payload)
+
+    async def _run_agent_step(self, step: WorkflowStep, task: str, parent_ctx: ToolContext) -> str:
+        profile = self.profiles.get(step.agent)
+        if profile is None:
+            return f"错误: workflow 步骤 {step.id} 引用未知 agent 类型 {step.agent}"
+        runner = SubagentRunner(
+            config=self.config,
+            registry=self.registry,
+            approval_broker=self.approval_broker,
+            parent_mode=self.parent_mode,
+            model_factory=self.model_factory,
+        )
+        ctx = ToolContext(
+            working_dir=parent_ctx.working_dir,
+            session_id=uuid.uuid4().hex,
+            extra={"todo_store": [], "parent_session": parent_ctx.session_id},
+        )
+        return await runner.run(profile, task, ctx)
+
+    async def _run_command_step(self, step: WorkflowStep, command: str, parent_ctx: ToolContext) -> str:
+        spec = self.registry.get("bash")
+        if spec is None:
+            return "错误: registry 中无 bash 工具"
+        from langcode.tools.base import run_tool
+
+        outcome = await run_tool(spec, {"command": command, "timeout_ms": step.timeout_ms}, parent_ctx)
+        return outcome.output
+
+    async def _execute_once(self, step: WorkflowStep, task: str, parent_ctx: ToolContext) -> str:
+        if step.type == "agent":
+            return await self._run_agent_step(step, task, parent_ctx)
+        command = task if step.type == "command" else ""
+        # command 步骤：prompt 字段作为模板渲染进 command
+        return await self._run_command_step(step, command, parent_ctx)
+
+    async def run(self, workflow: WorkflowDef, inputs: dict[str, str], parent_ctx: ToolContext) -> WorkflowResult:
+        workflow.validate_graph()
+        result = WorkflowResult(workflow=workflow.name)
+        values: dict[str, str] = {name: (spec.default or "") for name, spec in workflow.inputs.items()}
+        values.update({k: v for k, v in inputs.items() if v != ""})
+
+        for step in workflow.steps:
+            # 条件跳过
+            if step.skip_if_empty and not result.get(step.skip_if_empty):
+                result.skipped.append(step.id)
+                await self._emit("step_skip", {"step": step.id, "reason": f"{step.skip_if_empty} 为空"})
+                continue
+            template = step.prompt if step.type == "agent" else step.command
+            await self._emit("step_start", {"step": step.id, "type": step.type})
+
+            if step.parallel_for:
+                items = split_fanout_items(result.get(step.parallel_for))
+                if not items:
+                    result.skipped.append(step.id)
+                    await self._emit("step_skip", {"step": step.id, "reason": f"{step.parallel_for} 无 fan-out 项"})
+                    continue
+                sem = asyncio.Semaphore(step.max_concurrency)
+                current_template = template
+
+                async def run_item(
+                    idx: int,
+                    item: str,
+                    _sem: asyncio.Semaphore = sem,
+                    _tpl: str = current_template,
+                    _step: WorkflowStep = step,
+                ) -> str:
+                    async with _sem:
+                        local_values = {**values, **result.outputs, "item": item, "item_index": str(idx)}
+                        task = render_template(_tpl, local_values)
+                        return await self._execute_once(_step, task, parent_ctx)
+
+                outputs = await asyncio.gather(*[run_item(i, item) for i, item in enumerate(items)])
+                joined = "\n\n".join(f"### 项 {i}\n{out}" for i, out in enumerate(outputs))
+                step_output = joined
+            else:
+                local_values = {**values, **result.outputs}
+                task = render_template(template, local_values)
+                step_output = await self._execute_once(step, task, parent_ctx)
+            if step.type == "command":
+                step_output = strip_exit_code(step_output)
+
+            result.outputs[step.id] = step_output
+            result.final_report = step_output
+            await self._emit("step_done", {"step": step.id, "output": step_output})
+
+        # 汇总报告写文件：优先 output_step 指定，否则最后一个 agent 步骤
+        if workflow.output_file:
+            if workflow.output_step:
+                report = result.get(workflow.output_step)
+                if workflow.output_step not in result.outputs:
+                    raise ValueError(f"output_step 引用了不存在的步骤: {workflow.output_step}")
+            else:
+                agent_steps = [s.id for s in workflow.steps if s.type == "agent" and s.id in result.outputs]
+                report = result.get(agent_steps[-1]) if agent_steps else result.final_report
+            if report:
+                out_path = (parent_ctx.working_dir / workflow.output_file).resolve()
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                out_path.write_text(report, encoding="utf-8")
+                await self._emit("artifact", {"path": str(out_path)})
+        return result

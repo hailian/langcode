@@ -7,6 +7,7 @@
 
 ### Added
 
+- workflow 引擎：YAML 声明式（inputs/steps/output_file/output_step），pydantic schema + 图结构校验（id 唯一、依赖只向前、parallel_for/skip_if_empty/agent 引用合法）；步骤类型 agent（派发子代理，复用 SubagentRunner，默认禁止再派发 task）与 command（bash，输出剥离 exit code 行）；parallel_for 按前序输出逐行 fan-out（{item} 模板 + max_concurrency 信号量并行）；skip_if_empty 条件跳过；模板渲染 {inputs}/{前序步骤}/{item} 不识别占位符原样保留；报告写 output_file（默认最后 agent 步骤产出）；/workflow list|run 命令与 `langcode workflow` 子命令；examples/workflows/code-review.yaml 三步评审示例（`workflow/`）。
 - 多 agent 子代理：AgentProfile（markdown frontmatter：tools 白名单/model/max_turns/permission_mode）与发现机制（项目 .langcode/agents + ~/.langcode/agents，同名覆盖内置）；内置 general-purpose 与 explore（只读）；task 工具派发 → 独立子图（独立 session/工具裁剪/独立权限服务）跑到完成回灌父会话，子代理默认禁止再派发防递归；子代理工具事件镜像父 UI；系统提示词注入 agent 目录；/agents 命令；examples/agents 示例（`subagent/`、`tools/task.py`）。
 - 上下文压缩：token 估算（tiktoken 优先、字符启发式降级）、视图级 microcompact（裁剪旧的大段工具结果、不改持久状态）、auto compact（上下文逼近窗口上限时模型生成结构化摘要，RemoveMessage 持久化删除旧消息、工具链不拆散）、`/compact` 手动压缩命令（checkpointer 下经 aupdate_state 持久化）、独立压缩摘要模型参数（生产可配更便宜模型）（`agent/compaction.py`）。
 - 会话持久化与恢复：LangGraph AsyncSqliteSaver 检查点（消息状态按 thread_id 落 SQLite）+ 会话元数据表（标题/工作目录/模型/时间戳）；首个用户输入自动生成标题；`/sessions /resume /new` 命令、`langcode sessions` 子命令与 `--resume` 启动参数；退出时释放 aiosqlite 连接（`session/`）。

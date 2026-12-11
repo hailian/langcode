@@ -51,8 +51,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "command",
         nargs="?",
-        choices=["sessions"],
-        help="子命令：sessions 列出历史会话",
+        choices=["sessions", "workflow"],
+        help="子命令：sessions 列出历史会话；workflow <name|path> [k=v ...] 运行工作流",
+    )
+    parser.add_argument(
+        "extra_args",
+        nargs="*",
+        help="子命令参数",
     )
     return parser
 
@@ -74,6 +79,17 @@ def _run(args: argparse.Namespace) -> int:
             print("（暂无会话）")
         for record in sessions:
             print(f"{record.id[:8]}  {record.updated_at}  {record.title}")
+        return 0
+
+    if args.command == "workflow":
+        if not args.extra_args:
+            print("错误: workflow 子命令需要 <name|path> [k=v ...]", file=sys.stderr)
+            return 2
+        name = args.extra_args[0]
+        inputs = dict(arg.split("=", 1) for arg in args.extra_args[1:] if "=" in arg)
+        app = REPLApp(config, working_dir=working_dir, verbose=args.verbose, headless=True)
+        result = asyncio.run(app.run_workflow(name, inputs))
+        print(result.final_report or "（workflow 完成，无输出）")
         return 0
 
     if args.prompt:

@@ -1,0 +1,263 @@
+"""workflow 引擎测试：schema 校验、模板渲染、顺序/依赖/fan-out、REPL/CLI 集成。"""
+
+
+import pytest
+
+from langcode.config.models import langcodeConfig
+from langcode.llm.mock import MockModel
+from langcode.subagent.profile import discover_agents
+from langcode.tools.base import ToolContext
+from langcode.tools.registry import create_default_registry
+from langcode.workflow.engine import (
+    WorkflowEngine,
+    WorkflowResult,
+    render_template,
+    split_fanout_items,
+)
+from langcode.workflow.loader import discover_workflows, load_workflow
+from langcode.workflow.schema import WorkflowDef
+
+# ---- 模板与 fan-out ----
+
+def test_render_template():
+    values = {"target": "src/", "scan": "发现 A\n发现 B"}
+    out = render_template("检查 {target}：{scan}，未知 {nope} 保留", values)
+    assert out == "检查 src/：发现 A\n发现 B，未知 {nope} 保留"
+
+
+def test_split_fanout_items():
+    items = split_fanout_items("第一项\n\n第二项\n  \n第三项")
+    assert items == ["第一项", "第二项", "第三项"]
+
+
+# ---- schema 校验 ----
+
+def _wf_dict(steps, **extra):
+    return {"name": "t", "steps": steps, **extra}
+
+
+def test_validate_graph_rules():
+    wf = WorkflowDef.model_validate(
+        _wf_dict([
+            {"id": "a", "type": "agent", "prompt": "p1"},
+            {"id": "b", "type": "agent", "prompt": "{a}"},
+        ])
+    )
+    wf.validate_graph()  # 不抛
+    # 依赖只能向前
+    wf_bad = WorkflowDef.model_validate(
+        _wf_dict([
+            {"id": "a", "type": "agent", "prompt": "p", "depends_on": ["b"]},
+            {"id": "b", "type": "agent", "prompt": "q"},
+        ])
+    )
+    with pytest.raises(ValueError, match="depends_on"):
+        wf_bad.validate_graph()
+    # parallel_for 引用合法性
+    wf_p = WorkflowDef.model_validate(
+        _wf_dict([
+            {"id": "a", "type": "agent", "prompt": "p"},
+            {"id": "b", "type": "agent", "prompt": "{item}", "parallel_for": "ghost"},
+        ])
+    )
+    with pytest.raises(ValueError, match="parallel_for"):
+        wf_p.validate_graph()
+    # agent 步骤缺 prompt
+    with pytest.raises(ValueError, match="缺少 prompt"):
+        wf = WorkflowDef.model_validate(_wf_dict([{"id": "a", "type": "agent"}]))
+        wf.validate_graph()
+
+
+def test_load_workflow_yaml(tmp_path):
+    path = tmp_path / "wf.yaml"
+    path.write_text(
+        """
+name: demo
+description: 测试工作流
+inputs:
+  target:
+    description: 目标
+    default: "."
+steps:
+  - id: one
+    type: agent
+    agent: explore
+    prompt: "扫描 {target}"
+  - id: two
+    type: agent
+    prompt: "总结 {one}"
+output_file: out/report.md
+""",
+        encoding="utf-8",
+    )
+    wf = load_workflow(path)
+    assert wf.name == "demo"
+    assert wf.inputs["target"].default == "."
+    assert wf.output_file == "out/report.md"
+    assert wf.agent_types() == {"explore", "general-purpose"}
+
+
+def test_load_workflow_errors(tmp_path):
+    broken = tmp_path / "broken.yaml"
+    broken.write_text("{bad yaml", encoding="utf-8")
+    with pytest.raises(ValueError, match="YAML 解析失败"):
+        load_workflow(broken)
+    missing = tmp_path / "nope.yaml"
+    with pytest.raises(FileNotFoundError):
+        load_workflow(missing)
+
+
+# ---- 引擎执行 ----
+
+@pytest.fixture()
+def engine_env(tmp_path):
+    config = langcodeConfig(provider={"mock": True})
+    registry = create_default_registry()
+    profiles = discover_agents(tmp_path)
+    ctx = ToolContext(working_dir=tmp_path, session_id="wf", extra={"todo_store": []})
+    return config, registry, profiles, tmp_path, ctx
+
+
+async def test_engine_sequential_agent_steps(engine_env):
+    config, registry, profiles, tmp_path, ctx = engine_env
+
+    def model_factory(profile):
+        return MockModel.reply(f"结果[{profile.name}]:{profile.description[:6]}")
+
+    engine = WorkflowEngine(config, registry, profiles, tmp_path, model_factory=model_factory)
+    wf = WorkflowDef.model_validate(
+        _wf_dict([
+            {"id": "first", "type": "agent", "agent": "explore", "prompt": "探索 {target}"},
+            {"id": "second", "type": "agent", "agent": "general-purpose", "prompt": "基于 {first} 完成"},
+        ])
+    )
+    result = await engine.run(wf, {"target": "src"}, ctx)
+    assert "结果[explore]" in result.get("first")
+    assert "{first}" not in result.get("second")  # 模板已替换
+    assert result.final_report == result.get("second")
+
+
+async def test_engine_parallel_fanout(engine_env):
+    config, registry, profiles, tmp_path, ctx = engine_env
+    engine = WorkflowEngine(
+        config, registry, profiles, tmp_path,
+        model_factory=lambda profile: MockModel.reply(f"复核完成 {profile.name}"),
+    )
+    wf = WorkflowDef.model_validate(
+        _wf_dict([
+            {"id": "scan", "type": "agent", "agent": "explore", "prompt": "扫描"},
+            {"id": "review", "type": "agent", "agent": "general-purpose", "prompt": "复核 {item}", "parallel_for": "scan"},
+        ])
+    )
+    # 先手动预置 scan 输出（通过第一次运行只跑 scan）
+    result = await engine.run(wf, {}, ctx)
+    # scan 的 mock 输出为一行 → fan-out 一项
+    assert "复核完成" in result.get("review")
+
+
+async def test_engine_command_step_and_output_file(engine_env):
+    config, registry, profiles, tmp_path, ctx = engine_env
+    engine = WorkflowEngine(config, registry, profiles, tmp_path, model_factory=lambda p: MockModel.reply("报告正文"))
+    wf = WorkflowDef.model_validate(
+        _wf_dict(
+            [
+                {"id": "gen", "type": "agent", "prompt": "生成报告"},
+                {"id": "save", "type": "command", "command": "echo 'saved' > wf_out.txt"},
+            ],
+            output_file="wf_report.md",
+        )
+    )
+    result = await engine.run(wf, {}, ctx)
+    # command 输出剥离 exit code 行；副作用已发生
+    assert result.get("save") == ""
+    assert (tmp_path / "wf_out.txt").exists()
+    assert (tmp_path / "wf_report.md").exists()
+    assert "报告正文" in (tmp_path / "wf_report.md").read_text(encoding="utf-8")
+
+
+async def test_engine_skip_if_empty(engine_env):
+    config, registry, profiles, tmp_path, ctx = engine_env
+    engine = WorkflowEngine(config, registry, profiles, tmp_path, model_factory=lambda p: MockModel.reply("x"))
+    wf = WorkflowDef.model_validate(
+        _wf_dict([
+            {"id": "findings", "type": "command", "command": "printf ''"},
+            {"id": "review", "type": "agent", "prompt": "复核", "skip_if_empty": "findings"},
+            {"id": "final", "type": "agent", "prompt": "汇总"},
+        ])
+    )
+    result = await engine.run(wf, {}, ctx)
+    assert "review" in result.skipped
+    assert result.get("review") == ""
+    assert result.get("final") == "x"
+
+
+async def test_engine_unknown_agent_type(engine_env):
+    config, registry, profiles, tmp_path, ctx = engine_env
+    engine = WorkflowEngine(config, registry, profiles, tmp_path, model_factory=lambda p: MockModel.reply("x"))
+    wf = WorkflowDef.model_validate(_wf_dict([{"id": "a", "type": "agent", "agent": "ghost", "prompt": "p"}]))
+    result = await engine.run(wf, {}, ctx)
+    assert "未知 agent 类型" in result.get("a")
+
+
+async def test_engine_step_events(engine_env):
+    config, registry, profiles, tmp_path, ctx = engine_env
+    events: list[tuple[str, str]] = []
+
+    async def on_step(kind, payload):
+        events.append((kind, payload.get("step", "")))
+
+    engine = WorkflowEngine(
+        config, registry, profiles, tmp_path,
+        model_factory=lambda p: MockModel.reply("x"), on_step_event=on_step,
+    )
+    wf = WorkflowDef.model_validate(_wf_dict([{"id": "only", "type": "agent", "prompt": "p"}]))
+    await engine.run(wf, {}, ctx)
+    assert ("step_start", "only") in events and ("step_done", "only") in events
+
+
+# ---- 发现与 REPL/CLI 集成 ----
+
+def test_discover_workflows(tmp_path, monkeypatch):
+    project_dir = tmp_path / "proj"
+    (project_dir / ".langcode" / "workflows").mkdir(parents=True)
+    (project_dir / ".langcode" / "workflows" / "review.yaml").write_text(
+        "name: review\nsteps:\n  - id: a\n    type: agent\n    prompt: p\n",
+        encoding="utf-8",
+    )
+    found = discover_workflows(project_dir)
+    assert "review" in found
+
+
+async def test_repl_run_workflow(tmp_path):
+    from rich.console import Console
+
+    from langcode.repl.app import REPLApp
+
+    wf_dir = tmp_path / ".langcode" / "workflows"
+    wf_dir.mkdir(parents=True)
+    (wf_dir / "demo.yaml").write_text(
+        """
+name: demo
+steps:
+  - id: one
+    type: agent
+    agent: explore
+    prompt: "做点什么"
+""",
+        encoding="utf-8",
+    )
+    config = langcodeConfig(provider={"mock": True})
+    app = REPLApp(config, working_dir=tmp_path, console=Console(record=True, width=100))
+    try:
+        result = await app.run_workflow(
+            "demo", {}, model_factory=lambda profile: MockModel.reply(f"结果[{profile.name}]")
+        )
+        assert isinstance(result, WorkflowResult)
+        assert "explore" in result.get("one")
+        console_out = app.console.export_text()
+        assert "workflow 步骤: one" in console_out
+        # 未知的 workflow 名
+        with pytest.raises(ValueError, match="未找到 workflow"):
+            await app.run_workflow("ghost", {})
+    finally:
+        await app.aclose()

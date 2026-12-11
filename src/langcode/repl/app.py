@@ -198,6 +198,49 @@ class REPLApp:
         else:
             self.renderer.on_tool_result(f"{agent_name}·{payload['name']}", payload)
 
+    # ---- workflow ----
+
+    async def run_workflow(self, name_or_path: str, inputs: dict[str, str], model_factory: Any | None = None):
+        """按名称（发现目录）或路径运行 workflow；model_factory 可注入（测试/嵌入）。"""
+        from langcode.workflow.engine import WorkflowEngine
+        from langcode.workflow.loader import discover_workflows, load_workflow
+
+        path = Path(name_or_path)
+        if path.is_file():
+            wf = load_workflow(path)
+        else:
+            found = discover_workflows(self.working_dir)
+            if name_or_path not in found:
+                available = ", ".join(found) or "（无）"
+                raise ValueError(f"未找到 workflow: {name_or_path}（可用: {available}）")
+            wf = load_workflow(found[name_or_path])
+        engine = WorkflowEngine(
+            config=self.config,
+            registry=self.registry,
+            profiles=self.agent_profiles,
+            working_dir=self.working_dir,
+            approval_broker=self.approval_broker,
+            parent_mode=self.permission_service.mode,
+            on_step_event=self._render_step_event,
+            model_factory=model_factory,
+        )
+        return await engine.run(wf, inputs, self.ctx)
+
+    async def _render_step_event(self, kind: str, payload: dict[str, Any]) -> None:
+        """workflow 步骤事件渲染。"""
+        from rich.rule import Rule
+
+        if kind == "step_start":
+            self.console.print(Rule(f"[bold magenta]workflow 步骤: {payload['step']}[/bold magenta]（{payload['type']}）"))
+        elif kind == "step_done":
+            output = str(payload.get("output", ""))
+            preview = output[:400] + ("…" if len(output) > 400 else "")
+            self.console.print(f"[dim]步骤 {payload['step']} 完成:\n{preview}[/dim]")
+        elif kind == "step_skip":
+            self.renderer.info(f"跳过步骤 {payload['step']}: {payload['reason']}")
+        elif kind == "artifact":
+            self.renderer.info(f"产出文件: {payload['path']}")
+
     async def compact_now(self) -> bool:
         """手动 /compact：摘要替换旧消息（checkpointer 时经 aupdate_state 持久化）。"""
         from langchain_core.messages import RemoveMessage

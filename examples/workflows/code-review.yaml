@@ -1,0 +1,31 @@
+---
+name: code-review
+description: 多 agent 代码评审：扫描 → 逐项独立复核 → 汇总报告
+inputs:
+  target:
+    description: 评审目标（路径或模块名）
+    default: "."
+steps:
+  - id: scan
+    type: agent
+    agent: explore
+    prompt: |
+      扫描 {target} 的代码，找出最值得评审的问题点。
+      每行输出一条：文件路径 + 一句话问题描述。不要展开分析，只列清单。
+  - id: review
+    type: agent
+    agent: general-purpose
+    parallel_for: scan
+    max_concurrency: 4
+    prompt: |
+      独立复核以下代码问题是否真实存在，给出结论（真实/误报）与证据（文件:行号）：
+      {item}
+  - id: report
+    type: agent
+    agent: general-purpose
+    prompt: |
+      把以下复核结论汇总成评审报告：按严重程度分组，标注真实/误报，
+      给出修复建议与总体结论。复核结论如下：
+
+      {review}
+output_file: .langcode/state/workflow-report.md
