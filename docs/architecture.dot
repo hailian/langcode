@@ -1,0 +1,45 @@
+digraph langcode {
+    rankdir=LR;
+    graph [fontname="Noto Sans CJK SC", fontsize=10];
+    node [shape=box, style="rounded,filled", fillcolor="#f7f7f7", fontname="Noto Sans CJK SC", fontsize=10];
+    edge [fontname="Noto Sans CJK SC", fontsize=9];
+
+    user [label="用户", shape=ellipse, fillcolor="#e3f2fd"];
+    cli  [label="CLI / REPL\n-p 单轮 · 交互 · sessions · workflow"];
+
+    subgraph cluster_core {
+        label="核心循环";
+        style=dashed;
+        agent   [label="AgentRunner\nLangGraph StateGraph\ncall_model ↔ run_tools"];
+        llm     [label="LLM 工厂\nOpenAI 兼容 / MockModel"];
+        perm    [label="权限闸门\nplan/build/edit/yolo"];
+        compact [label="上下文压缩\nmicrocompact / auto compact"];
+    }
+
+    subgraph cluster_caps {
+        label="能力层";
+        style=dashed;
+        tools    [label="内置工具\nbash/read/write/edit/glob/grep/..."];
+        subagent [label="子代理\nSubagentRunner"];
+        workflow [label="Workflow\nYAML → 图"];
+        extras   [label="Skills / Hooks / MCP"];
+    }
+
+    subgraph cluster_state {
+        label="状态层";
+        style=dashed;
+        config  [label="分层配置\n默认 → 用户 → 项目 → .env → 环境变量"];
+        session [label="会话持久化\nSQLite checkpointer + 元数据"];
+    }
+
+    user -> cli;
+    config -> cli;
+    cli -> agent;
+    agent -> llm [label="流式 token", dir=both];
+    agent -> perm -> tools;
+    agent -> compact;
+    agent -> session [label="checkpoint", dir=both];
+    agent -> subagent;
+    cli -> workflow -> subagent;
+    tools -> extras;
+}
