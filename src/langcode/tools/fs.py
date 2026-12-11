@@ -72,10 +72,37 @@ async def _run_write(args: dict, ctx: ToolContext) -> str:
 
 
 class EditFileArgs(pydantic.BaseModel):
-    file_path: str = pydantic.Field(description="目标文件路径")
-    old_string: str = pydantic.Field(description="要替换的原文（必须与文件内容精确匹配且唯一）")
-    new_string: str = pydantic.Field(description="替换后的文本")
+    file_path: str = pydantic.Field(description="目标文件路径（必填，绝对路径或从工作目录起的相对路径）")
+    old_string: str = pydantic.Field(description="要替换的原文（必填，逐字复制自 read_file 输出并去掉行号，含缩进/空白）")
+    new_string: str = pydantic.Field(description="替换后的文本（必填）")
     replace_all: bool = pydantic.Field(default=False, description="替换全部匹配而非仅第一处")
+
+
+def _edit_mismatch_hint(content: str, old: str, path: Path) -> str:
+    """old_string 未命中时，给出文件中真实的相关片段，帮助模型自我纠正。"""
+    lines = content.splitlines()
+    old_lines = old.splitlines()
+    probe = (old_lines[0] if old_lines else "").strip()[:40]
+    if not probe:
+        return "请先用 read_file 读取该文件，再逐字复制真实原文作为 old_string。"
+    hit = -1
+    for needle in (probe, probe[:12]):
+        if not needle:
+            continue
+        for i, line in enumerate(lines):
+            if needle in line:
+                hit = i
+                break
+        if hit >= 0:
+            break
+    if hit < 0:
+        return "未找到相似内容，请先 read_file 重新读取文件，再逐字复制原文（含缩进/空白）。"
+    start = max(0, hit - 1)
+    snippet = "\n".join(f"{j + 1}\t{lines[j]}" for j in range(start, min(len(lines), start + 6)))
+    return (
+        f"找到可能相关的真实内容（第 {start + 1} 行起）：\n{snippet}\n"
+        "请复制上面的原文（去掉行号）作为 old_string，或先 read_file 重新读取。"
+    )
 
 
 async def _run_edit(args: dict, ctx: ToolContext) -> str:
@@ -90,7 +117,8 @@ async def _run_edit(args: dict, ctx: ToolContext) -> str:
         raise ValueError("old_string 与 new_string 相同")
     count = content.count(old)
     if count == 0:
-        raise ValueError(f"old_string 在文件中未找到（注意精确匹配，含空白）: {path}")
+        hint = _edit_mismatch_hint(content, old, path)
+        raise ValueError(f"old_string 在文件中未找到（注意精确匹配，含空白）: {path}\n{hint}")
     if count > 1 and not args["replace_all"]:
         raise ValueError(f"old_string 匹配 {count} 处，需唯一；可加 replace_all=true 或扩大上下文")
     if args["replace_all"]:

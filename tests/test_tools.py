@@ -80,6 +80,20 @@ async def test_edit_non_unique_fails_without_replace_all(ctx, tmp_path):
     assert not outcome.ok and "匹配 2 处" in outcome.output
 
 
+async def test_edit_mismatch_hint_shows_real_content(ctx, tmp_path):
+    """old_string 幻觉时，错误提示应带真实片段，帮助模型自我纠正。"""
+    p = tmp_path / "code.py"
+    p.write_text("def foo():\n    return 42\n", encoding="utf-8")
+    await run("read_file", create_default_registry(), {"file_path": "code.py"}, ctx)
+    outcome = await run(
+        "edit_file", create_default_registry(),
+        {"file_path": "code.py", "old_string": "def foo():\n  return 99", "new_string": "x"}, ctx,
+    )
+    assert not outcome.ok and "未找到" in outcome.output
+    assert "找到可能相关的真实内容" in outcome.output
+    assert "def foo():" in outcome.output and "return 42" in outcome.output
+
+
 async def test_bash_runs_and_reports_exit(ctx):
     outcome = await run("bash", create_default_registry(), {"command": "echo hello && echo err >&2"}, ctx)
     assert outcome.ok and "hello" in outcome.output and "err" in outcome.output and "exit code: 0" in outcome.output

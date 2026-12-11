@@ -9,7 +9,8 @@ from pathlib import Path
 TOOL_GUIDANCE = """\
 # 工具使用规则
 - 需要精确信息时优先用 glob/grep 搜索、read_file 读取，而不是猜测。
-- 编辑或覆盖文件前必须先 read_file（工具会强制校验）。
+- 编辑或覆盖文件前必须先 read_file（工具会强制校验）；edit_file 的 old_string 必须逐字复制该文件输出（去掉行号，保留缩进与空白）。
+- 工具报错（参数校验失败、old_string 未找到等）时，按错误给出的真实片段修正后重试，或重新 read_file；不要因单次工具失败就结束任务。
 - 多步任务先用 todo_write 建计划，进行中保持唯一 in_progress 条目。
 - 并行安全的工具（读文件/搜索）可同时发起多个调用。
 - bash 命令避免交互式输入；长命令使用 timeout_ms 参数。"""
