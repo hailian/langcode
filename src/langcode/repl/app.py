@@ -63,6 +63,20 @@ class REPLApp:
         self.agent_profiles = discover_agents(self.working_dir)
         self.ctx.extra["subagent_dispatcher"] = self._dispatch_subagent
         self._agent_catalog = [(p.name, p.description) for p in self.agent_profiles.values()]
+        # 技能：发现 + skill 工具加载器
+        from langcode.skills import discover_skills, load_skill_body
+
+        self.skills = discover_skills(self.working_dir)
+        self._skill_catalog = [(s.name, s.description) for s in self.skills.values()]
+
+        def _skill_loader(name: str) -> str:
+            skill = self.skills.get(name)
+            if skill is None:
+                return f"错误: 未知技能 {name}（可用: {', '.join(self.skills) or '（无）'}）"
+            self.renderer.info(f"已加载技能: {name}")
+            return load_skill_body(skill)
+
+        self.ctx.extra["skill_loader"] = _skill_loader
         # 权限：服务 + broker（可由测试/嵌入方注入覆盖）
         from langcode.permission.broker import (
             AllowAllBroker,
@@ -170,6 +184,7 @@ class REPLApp:
                 checkpointer=self.checkpointer,
                 compaction_config=self.config.compaction,
                 agent_catalog=self._agent_catalog,
+                skill_catalog=self._skill_catalog,
             )
         return self._runner
 

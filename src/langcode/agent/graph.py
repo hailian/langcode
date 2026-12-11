@@ -36,6 +36,7 @@ def build_agent_graph(
     compaction_model: BaseChatModel | None = None,
     system_prefix: str = "",
     agent_catalog: list[tuple[str, str]] | None = None,
+    skill_catalog: list[tuple[str, str]] | None = None,
 ) -> CompiledStateGraph:
     """构建 agent 图。
 
@@ -83,6 +84,7 @@ def build_agent_graph(
                 getattr(model, "model_name", "unknown"),
                 system_prefix=system_prefix,
                 agent_catalog=agent_catalog,
+                skill_catalog=skill_catalog,
             )
         )
         if not messages or not isinstance(messages[0], SystemMessage):

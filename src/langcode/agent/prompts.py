@@ -41,8 +41,9 @@ def build_system_prompt(
     model_name: str,
     system_prefix: str = "",
     agent_catalog: list[tuple[str, str]] | None = None,
+    skill_catalog: list[tuple[str, str]] | None = None,
 ) -> str:
-    """组装系统提示词：身份（可被子代理 profile 前缀覆盖）/ 环境 / 工具规则 / agent 目录 / 输出风格。"""
+    """组装系统提示词：身份（可被子代理 profile 前缀覆盖）/ 环境 / 工具规则 / agent 目录 / 技能目录 / 输出风格。"""
     cwd = str(working_dir)
     today = datetime.date.today().isoformat()
     branch = _git_branch(working_dir)
@@ -66,6 +67,12 @@ def build_system_prompt(
         sections.append(
             "# 可用子代理类型\n"
             "用 task 工具派发独立任务（prompt 必须自包含）:\n" + "\n".join(catalog_lines)
+        )
+    if skill_catalog:
+        skill_lines = [f"- {name}: {description}" for name, description in skill_catalog]
+        sections.append(
+            "# 可用技能\n"
+            "任务匹配某技能的适用场景时，先用 skill 工具加载完整指令再执行:\n" + "\n".join(skill_lines)
         )
     sections.append(OUTPUT_STYLE)
     return "\n\n".join(sections)

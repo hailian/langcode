@@ -1,0 +1,73 @@
+"""技能系统：SKILL.md 发现、目录注入系统提示词、按需加载全文（参照 ZCode skills）。"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+
+import yaml
+
+
+@dataclass
+class Skill:
+    name: str
+    description: str
+    path: Path
+    source: str  # builtin | project | user
+    body: str = ""
+
+
+def parse_skill_md(path: Path, source: str) -> Skill:
+    """解析 `<dir>/SKILL.md`：YAML frontmatter（name/description）+ 正文指令。"""
+    text = path.read_text(encoding="utf-8")
+    meta: dict = {}
+    body = text
+    if text.startswith("---"):
+        parts = text.split("---", 2)
+        if len(parts) >= 3:
+            meta = yaml.safe_load(parts[1]) or {}
+            body = parts[2].strip()
+    if not isinstance(meta, dict):
+        meta = {}
+    name = str(meta.get("name") or path.parent.name)
+    return Skill(
+        name=name,
+        description=str(meta.get("description") or ""),
+        path=path,
+        source=source,
+        body=body,
+    )
+
+
+def skill_search_paths(working_dir: Path) -> list[tuple[Path, str]]:
+    """发现目录：项目 .langcode/skills/*/SKILL.md 与 ~/.langcode/skills/*/SKILL.md。"""
+    return [
+        (working_dir / ".langcode" / "skills", "project"),
+        (Path.home() / ".langcode" / "skills", "user"),
+    ]
+
+
+def discover_skills(working_dir: Path) -> dict[str, Skill]:
+    skills: dict[str, Skill] = {}
+    for base, source in skill_search_paths(working_dir):
+        if not base.is_dir():
+            continue
+        for skill_md in sorted(base.glob("*/SKILL.md")):
+            try:
+                skill = parse_skill_md(skill_md, source)
+            except Exception:  # noqa: BLE001 —— 单个坏文件不拖垮发现
+                continue
+            skills[skill.name] = skill
+    return skills
+
+
+def load_skill_body(skill: Skill) -> str:
+    """返回技能完整指令正文（缓存于 Skill.body，首次读取）。"""
+    if not skill.body:
+        text = skill.path.read_text(encoding="utf-8")
+        if text.startswith("---"):
+            parts = text.split("---", 2)
+            if len(parts) >= 3:
+                text = parts[2].strip()
+        skill.body = text
+    return skill.body

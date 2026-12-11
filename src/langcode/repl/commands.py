@@ -140,6 +140,15 @@ def _cmd_workflow(app: REPLApp, args: str) -> None:
     app.renderer.info(f"未知子命令 {parts[0]}（list | run）")
 
 
+def _cmd_skills(app: REPLApp, _args: str) -> None:
+    if not app.skills:
+        app.console.print("（无可用技能；放在 .langcode/skills/<name>/SKILL.md 或 ~/.langcode/skills/）")
+        return
+    app.console.print("[bold]技能[/bold]（skill 工具加载全文）")
+    for skill in app.skills.values():
+        app.console.print(f"  [bold]{skill.name}[/bold]（{skill.source}）: {skill.description}")
+
+
 def _cmd_agents(app: REPLApp, _args: str) -> None:
     app.console.print("[bold]子代理类型[/bold]（task 工具派发）")
     for profile in app.agent_profiles.values():
@@ -156,6 +165,7 @@ BUILTIN_COMMANDS: list[SlashCommand] = [
     SlashCommand("resume", "恢复会话 /resume <id 前缀>", _cmd_resume),
     SlashCommand("new", "开启新会话", _cmd_new),
     SlashCommand("agents", "列出子代理类型", _cmd_agents),
+    SlashCommand("skills", "列出可用技能", _cmd_skills),
     SlashCommand("workflow", "workflow 列表/运行: /workflow list | run <name> [k=v]", _cmd_workflow),
     SlashCommand("compact", "手动压缩上下文（摘要替换旧消息）", _cmd_compact),
     SlashCommand("clear", "清空本轮会话上下文", _cmd_clear),

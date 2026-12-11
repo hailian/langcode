@@ -62,6 +62,7 @@ class AgentRunner:
         compaction_config: Any | None = None,
         compaction_model: BaseChatModel | None = None,
         agent_catalog: list[tuple[str, str]] | None = None,
+        skill_catalog: list[tuple[str, str]] | None = None,
     ) -> None:
         self.thread_id = thread_id or uuid.uuid4().hex
         self._callbacks: AgentCallbacks | None = None
@@ -84,6 +85,7 @@ class AgentRunner:
             compaction_config=compaction_config,
             compaction_model=compaction_model,
             agent_catalog=agent_catalog,
+            skill_catalog=skill_catalog,
         )
         self.config = {"configurable": {"thread_id": self.thread_id}}
 
