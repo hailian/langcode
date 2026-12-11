@@ -46,7 +46,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--resume",
         dest="resume",
         metavar="ID",
-        help="恢复指定会话（id 或 id 前缀），进入 REPL",
+        help="恢复指定会话（id 或 id 前缀），用于 REPL 或 -p 一次性模式",
     )
     parser.add_argument(
         "command",
@@ -97,7 +97,9 @@ def _run(args: argparse.Namespace) -> int:
         if args.resume and not app.resume_session(args.resume):
             print(f"未找到会话: {args.resume}", file=sys.stderr)
             return 2
-        return asyncio.run(app.run_once(args.prompt)) is None and 1 or 0
+        final = asyncio.run(app.run_once(args.prompt))
+        # run_once 返回 None 表示未产出最终回答，视为失败
+        return 0 if final is not None else 1
 
     app = REPLApp(config, working_dir=working_dir, verbose=args.verbose)
     if args.resume:

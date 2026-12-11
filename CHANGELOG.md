@@ -28,3 +28,4 @@
 
 - 会话恢复：`-p` 一次性模式配合 `--resume ID` 时不再忽略恢复参数，先恢复会话再执行单轮 prompt，会话不存在则报错返回 2（`cli.py`）；同时修复 `REPLApp` 初始化时 runner 线程 id 与会话元数据 id 不一致的问题（runner 拿到空 thread_id 后另生成 uuid，导致检查点写在一个线程、恢复时查另一个线程），新会话统一使用同一 id，恢复后模型可正确看到历史（`repl/app.py`）。
 - API key 定位一致性：`resolve_api_key` 新增 `cwd` 参数，`build_model` 透传，REPL 以 `working_dir` 传入，避免 `-C` 指定目录时 key 解析与配置加载读不同 `.env`（`config/loader.py`、`llm/factory.py`、`repl/app.py`）。
+- `--resume` 帮助文案修正为同时适用 REPL 与 `-p` 一次性模式；`-p` 退出码提取为可读判断（run_once 返回 None 表示未产出最终回答，仍视为失败退出）（`cli.py`）。
