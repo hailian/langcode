@@ -7,7 +7,8 @@
 
 ### Added
 
-- 终端 REPL 与无交互模式：rich 流式渲染（token 逐字、工具调用/结果卡片、错误高亮）、slash 命令（/help /model /tools /clear /version /quit）、`-p` 单轮 headless 模式、`-C` 工作目录、`-v` 完整工具输出；REPL 跨轮维护对话历史（`repl/`、`cli.py`）。
+- 权限系统：plan/build/edit/yolo 四种模式；判定顺序 deny 规则 > critical 风险 always-ask（压过 yolo）> yolo 直通 > plan 只读 > ask 规则 > allow 规则 > 会话级放行 > 模式默认策略；规则支持 `tool`、`tool:content` 精确与前缀（尾随 `*`）匹配；审批 broker（REPL 交互确认 + "总是允许"会话规则 / headless 自动拒绝）；权限闸门接入工具执行管线，拒绝转 ToolMessage 回灌模型（`permission/`）。
+- 终端 REPL 与无交互模式：rich 流式渲染（token 逐字、工具调用/结果卡片、错误高亮）、slash 命令（/help /model /tools /permissions /clear /version /quit），`--permission-mode` 覆盖模式、`-p` 单轮 headless 模式、`-C` 工作目录、`-v` 完整工具输出；REPL 跨轮维护对话历史（`repl/`、`cli.py`）。
 - LangGraph 核心 agent loop：`call_model ↔ run_tools` StateGraph 循环、系统提示词 section 化组装（身份/环境/工具规则/输出风格）、并发安全分批调度器、事件流运行器（token / 工具调用 / 工具结果 / 最终消息回调），turn 上限兜底（`agent/`）。
 - 内置工具集：bash / read_file / write_file / edit_file / glob / grep / webfetch / todo_write / todo_read。ToolSpec 元数据（只读、破坏性、风险级别、副作用范围、超时、并发安全）+ 统一执行管线（pydantic 入参校验、超时控制、64KB 输出截断），错误转结果回灌模型自纠错；文件编辑强制"先读后改"（`tools/`）。
 - 分层配置系统：内置默认 < `~/.langcode/config.json` < 项目 `.langcode/config.json` < `langcode_*` 环境变量，pydantic 统一校验，损坏/非法配置报错带来源路径（`config/`）。

@@ -36,6 +36,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="工具结果完整输出",
     )
+    parser.add_argument(
+        "--permission-mode",
+        dest="permission_mode",
+        choices=["plan", "build", "edit", "yolo"],
+        help="覆盖权限模式（同 langcode_PERMISSION_MODE）",
+    )
     return parser
 
 
@@ -44,10 +50,13 @@ def _run(args: argparse.Namespace) -> int:
     from langcode.repl.app import REPLApp
 
     config = load_config(cwd=Path(args.cwd) if args.cwd else None)
+    if args.permission_mode:
+        config.permission.mode = args.permission_mode  # pydantic v2 默认可变，直接覆盖 CLI 优先级
     working_dir = Path(args.cwd) if args.cwd else Path.cwd()
-    app = REPLApp(config, working_dir=working_dir, verbose=args.verbose)
     if args.prompt:
+        app = REPLApp(config, working_dir=working_dir, verbose=args.verbose, headless=True)
         return asyncio.run(app.run_once(args.prompt)) is None and 1 or 0
+    app = REPLApp(config, working_dir=working_dir, verbose=args.verbose)
     return asyncio.run(app.run_interactive())
 
 

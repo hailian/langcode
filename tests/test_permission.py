@@ -1,0 +1,206 @@
+"""权限系统测试：规则匹配、判定顺序、审批 broker、执行管线接入。"""
+
+import pytest
+from langchain_core.messages import AIMessage
+
+from langcode.agent.runner import AgentCallbacks as AgentRunnerCallbacks
+from langcode.agent.runner import AgentRunner
+from langcode.config.models import PermissionConfig
+from langcode.llm.mock import MockModel
+from langcode.permission.broker import AllowAllBroker, DenyAllBroker
+from langcode.permission.pipeline import PermissionGate
+from langcode.permission.rules import match_rule, subject_of
+from langcode.permission.service import (
+    PermissionDecision,
+    PermissionService,
+)
+from langcode.tools.base import ToolContext
+from langcode.tools.registry import create_default_registry
+
+
+@pytest.fixture()
+def registry():
+    return create_default_registry()
+
+
+@pytest.fixture()
+def ctx(tmp_path):
+    return ToolContext(working_dir=tmp_path, session_id="t", extra={"todo_store": []})
+
+
+# ---- 规则匹配 ----
+
+def test_subject_extraction():
+    assert subject_of("bash", {"command": "git status"}) == "git status"
+    assert subject_of("webfetch", {"url": "https://x.com"}) == "https://x.com"
+    assert subject_of("read_file", {"file_path": "/a/b.txt"}) == "/a/b.txt"
+    assert subject_of("todo_write", {"todos": []}) == ""
+
+
+def test_rule_matching_forms():
+    args = {"command": "git push origin main"}
+    assert match_rule("bash", "bash", args)
+    assert match_rule("bash:git push origin main", "bash", args)
+    assert match_rule("bash:git *", "bash", args)
+    assert not match_rule("bash:git status", "bash", args)
+    assert not match_rule("read_file:git *", "bash", args)
+    assert match_rule("bash:*", "bash", {"command": "anything"})
+
+
+# ---- 判定顺序 ----
+
+def _spec_of(registry, name):
+    return registry.get(name)
+
+
+def test_deny_rule_highest_priority(registry):
+    service = PermissionService(PermissionConfig(deny=["bash:rm *"]), mode="yolo")
+    result = service.check(_spec_of(registry, "bash"), {"command": "rm -rf /"})
+    assert result.decision == PermissionDecision.DENY
+
+
+def test_critical_risk_always_asks_even_yolo(registry):
+    """构造 critical 风险工具验证 always-ask 压过 yolo。"""
+    import pydantic
+
+    from langcode.tools.base import RiskLevel, SideEffectScope, ToolSpec
+
+    class Args(pydantic.BaseModel):
+        x: int = 1
+
+    spec = ToolSpec(
+        name="nuke", description="critical 工具", handler=None, args_model=Args,
+        risk_level=RiskLevel.CRITICAL, side_effect_scope=SideEffectScope.SYSTEM,
+    )
+    service = PermissionService(mode="yolo")
+    result = service.check(spec, {"x": 1})
+    assert result.decision == PermissionDecision.ASK
+
+
+def test_yolo_allows_non_critical(registry):
+    service = PermissionService(PermissionConfig(), mode="yolo")
+    assert service.check(_spec_of(registry, "bash"), {"command": "ls"}).decision == PermissionDecision.ALLOW
+
+
+def test_plan_mode_blocks_write_allows_read(registry):
+    service = PermissionService(PermissionConfig(), mode="plan")
+    assert service.check(_spec_of(registry, "bash"), {"command": "ls"}).decision == PermissionDecision.DENY
+    assert service.check(_spec_of(registry, "read_file"), {"file_path": "a.txt"}).decision == PermissionDecision.ALLOW
+    assert service.check(_spec_of(registry, "grep"), {"pattern": "x"}).decision == PermissionDecision.ALLOW
+
+
+def test_build_mode_read_only_allow_else_ask(registry):
+    service = PermissionService(PermissionConfig(), mode="build")
+    assert service.check(_spec_of(registry, "read_file"), {"file_path": "a"}).decision == PermissionDecision.ALLOW
+    assert service.check(_spec_of(registry, "glob"), {"pattern": "*"}).decision == PermissionDecision.ALLOW
+    assert service.check(_spec_of(registry, "bash"), {"command": "ls"}).decision == PermissionDecision.ASK
+    assert service.check(_spec_of(registry, "write_file"), {"file_path": "a", "content": "b"}).decision == PermissionDecision.ASK
+
+
+def test_edit_mode_allows_workspace_file_ops_asks_bash(registry):
+    service = PermissionService(PermissionConfig(), mode="edit")
+    assert service.check(_spec_of(registry, "write_file"), {"file_path": "a", "content": "b"}).decision == PermissionDecision.ALLOW
+    assert service.check(_spec_of(registry, "edit_file"), {"file_path": "a", "old_string": "x", "new_string": "y"}).decision == PermissionDecision.ALLOW
+    assert service.check(_spec_of(registry, "bash"), {"command": "ls"}).decision == PermissionDecision.ASK
+    # webfetch 只读，edit 模式放行（与 build 一致）
+    assert service.check(_spec_of(registry, "webfetch"), {"url": "https://e.com"}).decision == PermissionDecision.ALLOW
+
+
+def test_ask_rule_beats_allow_rule_in_build(registry):
+    """ask 规则先于 allow 规则判定（同一模式内）。"""
+    service = PermissionService(PermissionConfig(allow=["bash:*"], ask=["bash:git *"]), mode="build")
+    assert service.check(_spec_of(registry, "bash"), {"command": "git push"}).decision == PermissionDecision.ASK
+    assert service.check(_spec_of(registry, "bash"), {"command": "ls"}).decision == PermissionDecision.ALLOW
+
+
+def test_yolo_bypasses_ask_rules(registry):
+    """yolo 语义：除 deny/critical 外全部直通（含 ask 规则）。"""
+    service = PermissionService(PermissionConfig(ask=["bash:git *"]), mode="yolo")
+    assert service.check(_spec_of(registry, "bash"), {"command": "git push"}).decision == PermissionDecision.ALLOW
+
+
+def test_allow_rule_before_mode_defaults(registry):
+    service = PermissionService(PermissionConfig(allow=["bash:pytest *"]), mode="build")
+    result = service.check(_spec_of(registry, "bash"), {"command": "pytest -q"})
+    assert result.decision == PermissionDecision.ALLOW
+
+
+def test_session_rules_grant_then_allow(registry):
+    service = PermissionService(PermissionConfig(), mode="build")
+    assert service.check(_spec_of(registry, "bash"), {"command": "make test"}).decision == PermissionDecision.ASK
+    service.session_rules.grant("bash", {"command": "make test"})
+    assert service.check(_spec_of(registry, "bash"), {"command": "make test"}).decision == PermissionDecision.ALLOW
+    # 前缀放行：同前缀的其他命令也放行
+    assert service.check(_spec_of(registry, "bash"), {"command": "make test -j2"}).decision == PermissionDecision.ALLOW
+    assert service.check(_spec_of(registry, "bash"), {"command": "make clean"}).decision == PermissionDecision.ASK
+
+
+# ---- 管线与 broker ----
+
+async def test_gate_passes_allow_blocks_deny(registry, ctx):
+    service = PermissionService(PermissionConfig(deny=["bash:*"]), mode="yolo")
+    gate = PermissionGate(service, AllowAllBroker())
+    spec = _spec_of(registry, "bash")
+    outcome = await gate.check(spec, {"command": "ls"})
+    assert outcome is not None and not outcome.ok and "权限拒绝" in outcome.output
+    service2 = PermissionService(PermissionConfig(), mode="yolo")
+    gate2 = PermissionGate(service2, AllowAllBroker())
+    assert await gate2.check(spec, {"command": "ls"}) is None
+
+
+async def test_gate_deny_broker(registry, ctx):
+    service = PermissionService(PermissionConfig(), mode="build")
+    gate = PermissionGate(service, DenyAllBroker())
+    spec = _spec_of(registry, "write_file")
+    outcome = await gate.check(spec, {"file_path": "x", "content": "y"})
+    assert outcome is not None and "用户拒绝" in outcome.output
+
+
+async def test_gate_always_grants_session_rule(registry, ctx):
+    service = PermissionService(PermissionConfig(), mode="build")
+
+    class AlwaysBroker:
+        async def request_approval(self, tool_name, args, reason):
+            return "always"
+
+    gate2 = PermissionGate(service, AlwaysBroker())
+    spec = _spec_of(registry, "write_file")
+    assert await gate2.check(spec, {"file_path": "x", "content": "y"}) is None
+    assert service.session_rules.list_entries() != []
+
+
+# ---- agent loop 集成 ----
+
+async def test_denied_tool_returns_error_and_agent_continues(registry, ctx):
+    service = PermissionService(PermissionConfig(deny=["bash:*"]), mode="yolo")
+    model = MockModel.from_steps(
+        [
+            AIMessage(content="", tool_calls=[{"name": "bash", "args": {"command": "echo hi"}, "id": "c1"}]),
+            AIMessage(content="命令被拒绝，已停止"),
+        ]
+    )
+    runner = AgentRunner(model, registry, ctx, thread_id="perm1",
+                         permission_service=service, approval_broker=AllowAllBroker())
+    results = []
+
+    def on_tool_result(name, payload):
+        results.append(payload)
+
+    final = await runner.run("跑命令", AgentRunnerCallbacks(on_tool_result=on_tool_result))
+    assert final.content == "命令被拒绝，已停止"
+    assert results and not results[0]["ok"] and "权限拒绝" in results[0]["output"]
+
+
+async def test_allowed_tool_executes_normally(registry, ctx):
+    service = PermissionService(PermissionConfig(), mode="yolo")
+    model = MockModel.from_steps(
+        [
+            AIMessage(content="", tool_calls=[{"name": "bash", "args": {"command": "echo permitted"}, "id": "c1"}]),
+            AIMessage(content="done"),
+        ]
+    )
+    runner = AgentRunner(model, registry, ctx, thread_id="perm2",
+                         permission_service=service, approval_broker=AllowAllBroker())
+    final = await runner.run("跑命令", AgentRunnerCallbacks())
+    assert final.content == "done"
+

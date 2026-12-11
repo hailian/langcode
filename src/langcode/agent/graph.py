@@ -17,7 +17,7 @@ from langgraph.graph.state import CompiledStateGraph
 from langcode.agent.prompts import build_system_prompt
 from langcode.agent.scheduler import execute_tool_calls
 from langcode.agent.state import AgentState
-from langcode.tools.base import ToolContext
+from langcode.tools.base import ToolContext, ToolOutcome
 from langcode.tools.registry import ToolRegistry
 
 # 默认安全上限：正常任务远达不到；防止模型工具循环失控
@@ -30,10 +30,13 @@ def build_agent_graph(
     ctx: ToolContext,
     max_turns: int = DEFAULT_MAX_TURNS,
     on_tool_event: Callable[[str, dict[str, Any]], Awaitable[None]] | None = None,
+    gate: Callable[[Any, dict[str, Any]], Awaitable[Any]] | None = None,
 ) -> CompiledStateGraph:
     """构建 agent 图。
 
     on_tool_event(kind, payload) 用于 UI：kind ∈ tool_call / tool_result。
+    gate(spec, args) 为权限闸门：返回 None 放行；返回 ToolOutcome 则以该
+    结果作为工具消息（拒绝/拦截），不执行工具。
     """
     specs = {spec.name: spec for spec in registry.all()}
     lc_tools = registry.to_langchain_tools(ctx)
@@ -59,10 +62,24 @@ def build_agent_graph(
         if on_tool_event:
             for call in last.tool_calls:
                 await on_tool_event("tool_call", {"name": call["name"], "args": call.get("args") or {}})
-        executed = await execute_tool_calls(last.tool_calls, specs, ctx)
+        # 先过权限闸门（ask 可能在此时挂起等用户），通过者才进入调度执行
+        plan: list[tuple[dict[str, Any], Any]] = []  # (call, 预置结果或 None)
+        pending: list[dict[str, Any]] = []
+        for call in last.tool_calls:
+            spec = specs.get(call["name"])
+            pre: Any = None
+            if spec is None:
+                pre = ToolOutcome(ok=False, output=f"未知工具: {call['name']}（检查工具名拼写）")
+            elif gate is not None:
+                pre = await gate(spec, call.get("args") or {})
+            if pre is None:
+                pending.append(call)
+            plan.append((call, pre))
+        executed = await execute_tool_calls(pending, specs, ctx)
+        executed_iter = iter(executed)
         tool_messages: list[ToolMessage] = []
-        for item in executed:
-            call, outcome = item["call"], item["outcome"]
+        for call, pre in plan:
+            outcome = pre if pre is not None else next(executed_iter)["outcome"]
             if on_tool_event:
                 await on_tool_event(
                     "tool_result",

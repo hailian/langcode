@@ -28,6 +28,7 @@ class REPLApp:
         registry: ToolRegistry | None = None,
         verbose: bool = False,
         thread_id: str | None = None,
+        headless: bool = False,
     ) -> None:
         self.config = config
         self.console = console or Console()
@@ -46,6 +47,24 @@ class REPLApp:
         self._thread_id = thread_id
         self._runner = None  # 惰性构建：模型缺 key 时把报错留给调用方处理
         self._model = None
+        # 权限：服务 + broker（可由测试/嵌入方注入覆盖）
+        from langcode.permission.broker import (
+            AllowAllBroker,
+            DenyAllBroker,
+            InteractiveApprovalBroker,
+        )
+        from langcode.permission.service import PermissionService
+
+        self.permission_service = PermissionService(
+            config=config.permission,
+            mode=config.permission.mode,
+        )
+        if config.permission.mode == "yolo":
+            self.approval_broker = AllowAllBroker()
+        elif headless:
+            self.approval_broker = DenyAllBroker()
+        else:
+            self.approval_broker = InteractiveApprovalBroker(self.console)
 
     @property
     def runner(self):
@@ -54,7 +73,12 @@ class REPLApp:
             from langcode.agent.runner import AgentRunner
 
             self._runner = AgentRunner(
-                self._model, self.registry, self.ctx, thread_id=self._thread_id
+                self._model,
+                self.registry,
+                self.ctx,
+                thread_id=self._thread_id,
+                permission_service=self.permission_service,
+                approval_broker=self.approval_broker,
             )
         return self._runner
 

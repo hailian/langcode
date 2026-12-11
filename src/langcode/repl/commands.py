@@ -64,10 +64,27 @@ def _cmd_version(app: REPLApp, _args: str) -> None:
     app.console.print(f"langcode {__version__}")
 
 
+def _cmd_permissions(app: REPLApp, _args: str) -> None:
+    from langcode.permission.service import PermissionService
+
+    service: PermissionService = app.permission_service
+    app.console.print(f"[bold]权限模式[/bold]: {service.mode}")
+    for label, rules in (("allow", service.rules.allow), ("ask", service.rules.ask), ("deny", service.rules.deny)):
+        if rules:
+            app.console.print(f"[bold]{label}[/bold]: {', '.join(rules)}")
+    entries = service.session_rules.list_entries()
+    if entries:
+        app.console.print("[bold]会话内放行[/bold]:")
+        for tool, pattern in entries:
+            app.console.print(f"  {tool}: {pattern}")
+    app.console.print("[dim]模式说明: plan=只读探索 build=默认确认写操作 edit=文件编辑免确认 yolo=全放行[/dim]")
+
+
 BUILTIN_COMMANDS: list[SlashCommand] = [
     SlashCommand("help", "显示本帮助", _cmd_help),
     SlashCommand("model", "查看当前模型配置", _cmd_model),
     SlashCommand("tools", "列出已注册工具", _cmd_tools),
+    SlashCommand("permissions", "查看权限模式与规则", _cmd_permissions),
     SlashCommand("clear", "清空本轮会话上下文", _cmd_clear),
     SlashCommand("version", "显示版本", _cmd_version),
     SlashCommand("quit", "退出（/exit 同义）", _cmd_quit),

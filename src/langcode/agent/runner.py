@@ -26,6 +26,13 @@ MessageCallback = Callable[[AIMessage], None]
 ErrorCallback = Callable[[Exception], None]
 
 
+class AllowAllStub:
+    """无 broker 注入时的兜底：有权限服务但未指定 broker 时放行（yolo 语义）。"""
+
+    async def request_approval(self, tool_name: str, args: dict[str, Any], reason: str) -> str:
+        return "allow"
+
+
 @dataclass
 class AgentCallbacks:
     """REPL / headless 消费的事件集合；None 表示忽略。"""
@@ -49,13 +56,21 @@ class AgentRunner:
         ctx: ToolContext,
         thread_id: str | None = None,
         max_turns: int = DEFAULT_MAX_TURNS,
+        permission_service: Any | None = None,
+        approval_broker: Any | None = None,
     ) -> None:
         self.thread_id = thread_id or uuid.uuid4().hex
         self._callbacks: AgentCallbacks | None = None
         # 无 checkpointer 时的跨轮上下文：最近一次运行的完整状态（REPL 用）
         self.last_values: dict[str, Any] = {}
+        gate = None
+        if permission_service is not None:
+            from langcode.permission.pipeline import PermissionGate
+
+            broker = approval_broker or AllowAllStub()
+            gate = PermissionGate(permission_service, broker).check
         self.graph: CompiledStateGraph = build_agent_graph(
-            model, registry, ctx, max_turns=max_turns, on_tool_event=self._bridge_tool_event
+            model, registry, ctx, max_turns=max_turns, on_tool_event=self._bridge_tool_event, gate=gate
         )
         self.config = {"configurable": {"thread_id": self.thread_id}}
 
