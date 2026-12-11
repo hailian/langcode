@@ -7,6 +7,7 @@
 
 ### Added
 
+- LangGraph 核心 agent loop：`call_model ↔ run_tools` StateGraph 循环、系统提示词 section 化组装（身份/环境/工具规则/输出风格）、并发安全分批调度器、事件流运行器（token / 工具调用 / 工具结果 / 最终消息回调），turn 上限兜底（`agent/`）。
 - 内置工具集：bash / read_file / write_file / edit_file / glob / grep / webfetch / todo_write / todo_read。ToolSpec 元数据（只读、破坏性、风险级别、副作用范围、超时、并发安全）+ 统一执行管线（pydantic 入参校验、超时控制、64KB 输出截断），错误转结果回灌模型自纠错；文件编辑强制"先读后改"（`tools/`）。
 - 分层配置系统：内置默认 < `~/.langcode/config.json` < 项目 `.langcode/config.json` < `langcode_*` 环境变量，pydantic 统一校验，损坏/非法配置报错带来源路径（`config/`）。
 - 模型接入：OpenAI 兼容工厂（默认智谱 GLM，可配 DeepSeek/Kimi 等任意兼容端点）与离线 `MockModel`（脚本化多步工具调用、流式分片），`langcode_MOCK=1` 零配置体验（`llm/`）。

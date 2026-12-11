@@ -63,7 +63,9 @@ class MockModel(BaseChatModel):
     ) -> Iterator[ChatGenerationChunk]:
         """把文本按字符切片产出，模拟流式输出；tool_calls 在最后一个分片携带。"""
         message = self._next_message()
-        chunks = list(message.content) if isinstance(message.content, str) else [message.content]
+        pieces = list(message.content) if isinstance(message.content, str) else [message.content]
+        # 空内容也必须产出至少一个分片，否则基类判为无生成结果
+        chunks = pieces if pieces else [""]
         total = len(chunks)
         for i, piece in enumerate(chunks):
             kwargs_chunk: dict[str, Any] = {}

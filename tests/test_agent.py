@@ -1,0 +1,157 @@
+"""核心 agent loop 测试（MockModel 全离线）。"""
+
+import pytest
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
+
+from langcode.agent.runner import AgentCallbacks, AgentRunner
+from langcode.agent.scheduler import schedule_batches
+from langcode.llm.mock import MockModel
+from langcode.tools.base import ToolContext
+from langcode.tools.registry import create_default_registry
+
+
+@pytest.fixture()
+def registry():
+    return create_default_registry()
+
+
+@pytest.fixture()
+def ctx(tmp_path):
+    return ToolContext(working_dir=tmp_path, session_id="test")
+
+
+def test_schedule_batches_groups_concurrent_safe():
+    specs = {
+        "read_file": type("S", (), {"concurrent_safe": True, "name": "read_file"})(),
+        "bash": type("S", (), {"concurrent_safe": False, "name": "bash"})(),
+    }
+    calls = [
+        {"name": "read_file", "args": {}, "id": "1"},
+        {"name": "read_file", "args": {}, "id": "2"},
+        {"name": "bash", "args": {}, "id": "3"},
+        {"name": "bash", "args": {}, "id": "4"},
+        {"name": "unknown", "args": {}, "id": "5"},
+        {"name": "read_file", "args": {}, "id": "6"},
+    ]
+    batches = schedule_batches(calls, specs)  # type: ignore[arg-type]
+    assert [[c["id"] for c in b] for b in batches] == [["1", "2"], ["3"], ["4"], ["5"], ["6"]]
+
+
+async def test_agent_loop_tool_then_answer(registry, ctx):
+    model = MockModel.from_steps(
+        [
+            AIMessage(content="", tool_calls=[{"name": "bash", "args": {"command": "echo loop-ok"}, "id": "c1"}]),
+            AIMessage(content="命令输出已完成"),
+        ]
+    )
+    runner = AgentRunner(model, registry, ctx, thread_id="t1")
+    tokens, tool_calls, tool_results = [], [], []
+
+    def on_token(t):
+        tokens.append(t)
+
+    def on_tool_call(name, payload):
+        tool_calls.append((name, payload))
+
+    def on_tool_result(name, payload):
+        tool_results.append((name, payload))
+
+    final = await runner.run("跑一下命令", AgentCallbacks(
+        on_token=on_token, on_tool_call=on_tool_call, on_tool_result=on_tool_result
+    ))
+    assert final.content == "命令输出已完成"
+    assert "".join(tokens) == "命令输出已完成"
+    assert tool_calls and tool_calls[0][0] == "bash"
+    assert tool_results and "loop-ok" in tool_results[0][1]["output"]
+
+
+async def test_tool_message_fed_back_to_model(registry, ctx):
+    """第二轮调用时模型应收到第一轮的 ToolMessage。"""
+    seen: list = []
+
+    class InspectMock(MockModel):
+        def _stream(self, messages, stop=None, run_manager=None, **kwargs):
+            seen.append(list(messages))
+            yield from super()._stream(messages, stop, run_manager, **kwargs)
+
+    model = InspectMock.from_steps(
+        [
+            AIMessage(content="", tool_calls=[{"name": "read_file", "args": {"file_path": "a.txt"}, "id": "c1"}]),
+            AIMessage(content="读完"),
+        ]
+    )
+    (ctx.working_dir / "a.txt").write_text("内容X\n", encoding="utf-8")
+    runner = AgentRunner(model, registry, ctx, thread_id="t2")
+    final = await runner.run("读文件", AgentCallbacks())
+    assert final.content == "读完"
+    second_call_messages = seen[1]
+    tool_msgs = [m for m in second_call_messages if isinstance(m, ToolMessage)]
+    assert tool_msgs and "内容X" in tool_msgs[0].content
+    assert tool_msgs[0].tool_call_id == "c1"
+
+
+async def test_system_message_prepended(registry, ctx):
+    seen: list = []
+
+    class InspectMock(MockModel):
+        def _stream(self, messages, stop=None, run_manager=None, **kwargs):
+            seen.append(list(messages))
+            yield from super()._stream(messages, stop, run_manager, **kwargs)
+
+    model = InspectMock.reply("好的")
+    runner = AgentRunner(model, registry, ctx, thread_id="t3")
+    await runner.run("你好", AgentCallbacks())
+    first = seen[0]
+    assert isinstance(first[0], SystemMessage)
+    assert "langcode" in first[0].content
+    assert isinstance(first[-1], HumanMessage)
+
+
+async def test_unknown_tool_returns_error_to_model(registry, ctx):
+    model = MockModel.from_steps(
+        [
+            AIMessage(content="", tool_calls=[{"name": "no_such_tool", "args": {}, "id": "c1"}]),
+            AIMessage(content="工具不存在，任务无法完成"),
+        ]
+    )
+    runner = AgentRunner(model, registry, ctx, thread_id="t4")
+    final = await runner.run("用不存在的工具", AgentCallbacks())
+    assert final.content == "工具不存在，任务无法完成"
+
+
+async def test_max_turns_guard(registry, ctx, monkeypatch):
+    """模型永远要求调工具时，turn 上限兜底终止。"""
+    model = MockModel.from_steps([
+        AIMessage(content="", tool_calls=[{"name": "glob", "args": {"pattern": "*"}, "id": f"c{i}"}])
+        for i in range(10)
+    ])
+    runner = AgentRunner(model, registry, ctx, thread_id="t5", max_turns=3)
+    final = await runner.run("无限循环", AgentCallbacks())
+    assert "上限" in final.content
+
+
+async def test_parallel_safe_tools_execute_in_batch(registry, ctx, tmp_path):
+    """两个 read_file 并发安全，应合并执行（结果都返回）。"""
+    (tmp_path / "1.txt").write_text("one\n", encoding="utf-8")
+    (tmp_path / "2.txt").write_text("two\n", encoding="utf-8")
+    model = MockModel.from_steps(
+        [
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {"name": "read_file", "args": {"file_path": "1.txt"}, "id": "a"},
+                    {"name": "read_file", "args": {"file_path": "2.txt"}, "id": "b"},
+                ],
+            ),
+            AIMessage(content="两个都读了"),
+        ]
+    )
+    runner = AgentRunner(model, registry, ctx, thread_id="t6")
+    results = []
+
+    def on_tool_result(name, payload):
+        results.append(payload["output"])
+
+    final = await runner.run("读两个文件", AgentCallbacks(on_tool_result=on_tool_result))
+    assert final.content == "两个都读了"
+    assert any("one" in r for r in results) and any("two" in r for r in results)

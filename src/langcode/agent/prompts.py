@@ -1,0 +1,56 @@
+"""系统提示词组装（参照 ZCode context/builder.ts 的 section 化结构）。"""
+
+from __future__ import annotations
+
+import datetime
+import subprocess
+from pathlib import Path
+
+TOOL_GUIDANCE = """\
+# 工具使用规则
+- 需要精确信息时优先用 glob/grep 搜索、read_file 读取，而不是猜测。
+- 编辑或覆盖文件前必须先 read_file（工具会强制校验）。
+- 多步任务先用 todo_write 建计划，进行中保持唯一 in_progress 条目。
+- 并行安全的工具（读文件/搜索）可同时发起多个调用。
+- bash 命令避免交互式输入；长命令使用 timeout_ms 参数。"""
+
+OUTPUT_STYLE = """\
+# 回复风格
+- 直接回答，不复述工具调用过程；结果要点化。
+- 中文回复（用户切换语言时跟随用户）。
+- 承认不确定性：没有验证过的结论要说明。"""
+
+
+def _git_branch(cwd: Path) -> str | None:
+    try:
+        result = subprocess.run(
+            ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    branch = result.stdout.strip()
+    return branch or None
+
+
+def build_system_prompt(working_dir: Path, model_name: str) -> str:
+    """组装系统提示词：身份 / 环境 / 工具规则 / 输出风格。"""
+    cwd = str(working_dir)
+    today = datetime.date.today().isoformat()
+    branch = _git_branch(working_dir)
+    env_lines = [f"- 工作目录: {cwd}", f"- 日期: {today}", f"- 模型: {model_name}"]
+    if branch:
+        env_lines.append(f"- git 分支: {branch}")
+    env_lines.append("- 平台: linux")
+    return "\n\n".join(
+        [
+            "你是 langcode，一个交互式编码 agent：可以读写文件、执行命令、搜索代码、"
+            "抓取网页，并维护任务清单。用工具解决实际任务，不虚构结果。",
+            "# 环境信息\n" + "\n".join(env_lines),
+            TOOL_GUIDANCE,
+            OUTPUT_STYLE,
+        ]
+    )
