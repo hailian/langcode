@@ -18,9 +18,18 @@ def prefix_tail_has_shell_meta(tail: str) -> bool:
     return any(meta in tail for meta in SHELL_META_CHARS)
 
 
+_DEFAULT_SUBJECT_KEYS = ("command", "url", "file_path", "path", "pattern")
+# 搜索类工具的主参数是 pattern（path 只是搜索范围限定），规则主体应取 pattern，
+# 否则 `glob:*.py` 这类规则实际拿目录 path 对比、永不按预期命中
+_SUBJECT_KEYS_BY_TOOL = {
+    "glob": ("command", "pattern", "path"),
+    "grep": ("command", "pattern", "path"),
+}
+
+
 def subject_of(tool_name: str, args: dict[str, Any]) -> str:
-    """从工具入参提取规则匹配主体。"""
-    for key in ("command", "url", "file_path", "path", "pattern"):
+    """从工具入参提取规则匹配主体（按工具选择主参数键序）。"""
+    for key in _SUBJECT_KEYS_BY_TOOL.get(tool_name, _DEFAULT_SUBJECT_KEYS):
         value = args.get(key)
         if isinstance(value, str):
             return value

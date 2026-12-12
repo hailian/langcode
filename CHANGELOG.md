@@ -13,6 +13,7 @@
 
 ### Fixed
 
+- glob/grep 权限规则主体错位：`subject_of` 按固定键序取 `path` 优先于 `pattern`，而搜索类工具的主参数是 `pattern`——`glob:*.py` 这类规则实际拿目录 path 对比、永不按预期命中。`subject_of` 改为按工具选择主参数键序（glob/grep 先 `pattern` 后 `path`），其余工具不变（`permission/rules.py`）。
 - `critical_bash_patterns` 子串误报：单词模式（`halt`、`reboot` 等）按无词边界的子串匹配，yolo 下 `echo halted` 实测触发 always-ask——误报方向安全但削弱 yolo 可用性、诱导用户无脑确认。单词模式改为词边界匹配（`halt` 命中裸命令/独立词、不误报 `halted`），含空白的短语模式（`rm -rf /`）保持子串匹配，配置注释同步说明语义（`permission/service.py`、`config/models.py`）。
 - workflow 子代理未接入上下文压缩：REPL 的 task 派发传了 `compaction_config`，workflow 引擎构造 `SubagentRunner` 时没传——同一条子代理路径两套行为，workflow 长任务的子上下文可能撑爆窗口。现在引擎同样传入 `config.compaction`（`workflow/engine.py`）。
 - workflow fan-out 并发审批互踩：`parallel_for` 各项经 gather 并发执行，多项同时需要确认时会并发调用 `InteractiveApprovalBroker`（多个 rich Confirm 在线程中同时打印、竞争 stdin），REPL 下确认弹层交错、输入归属不明。新增 `SerializedApprovalBroker` 互斥壳，workflow 引擎统一包壳后下发——command 步骤闸门与子代理派发共用同一条串行审批通道，同一时刻只弹一个确认（`permission/broker.py`、`workflow/engine.py`）。

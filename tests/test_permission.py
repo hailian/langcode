@@ -308,3 +308,13 @@ def test_critical_word_patterns_use_word_boundary(registry):
     assert service.check(_spec_of(registry, "bash"), {"command": "git push && reboot"}).decision == PermissionDecision.ASK
     # 短语模式仍按子串匹配
     assert service.check(_spec_of(registry, "bash"), {"command": "x rm -rf /tmp/y"}).decision == PermissionDecision.ASK
+
+
+def test_subject_extraction_search_tools_prefer_pattern():
+    """glob/grep 的规则主体取 pattern（主参数），不再是 path。"""
+    assert subject_of("glob", {"pattern": "*.py", "path": "src"}) == "*.py"
+    assert subject_of("grep", {"pattern": "密码", "path": "src", "glob": "*.py"}) == "密码"
+    # 无 pattern 时回退 path
+    assert subject_of("glob", {"path": "src"}) == "src"
+    # 其他工具键序不变
+    assert subject_of("read_file", {"file_path": "/a/b.txt"}) == "/a/b.txt"
