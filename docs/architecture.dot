@@ -5,31 +5,31 @@ digraph langcode {
     edge [fontname="Noto Sans CJK SC", fontsize=9];
 
     user [label="用户", shape=ellipse, fillcolor="#e3f2fd"];
-    cli  [label="CLI / REPL\n-p 单轮 · 交互 · sessions · workflow"];
+    cli  [label="CLI / REPL\n-p 单轮 · 交互 · sessions · workflow\nShift+Tab 切模式 · Esc 中断回合"];
 
     subgraph cluster_core {
         label="核心循环";
         style=dashed;
         agent   [label="AgentRunner\nLangGraph StateGraph\ncall_model ↔ run_tools"];
-        llm     [label="LLM 工厂\nOpenAI 兼容 / MockModel"];
-        perm    [label="权限闸门\nplan/build/edit/yolo"];
-        compact [label="上下文压缩\nmicrocompact / auto compact"];
+        llm     [label="LLM 工厂\nOpenAI 兼容 / MockModel\n流式 token · 瞬时错误重试"];
+        perm    [label="权限闸门\nservice 八级判定\n+ broker 交互审批"];
+        compact [label="上下文压缩\nmicrocompact / auto compact\n分块摘要 · HumanMessage 注入"];
     }
 
     subgraph cluster_caps {
         label="能力层";
         style=dashed;
-        tools    [label="内置工具\nbash/read/write/edit/glob/grep/..."];
-        subagent [label="子代理\nSubagentRunner"];
-        workflow [label="Workflow\nYAML → 图"];
-        extras   [label="Skills / Hooks / MCP"];
+        tools    [label="内置工具\n统一管线 run_tool\n校验 → 超时 → 字符截断"];
+        subagent [label="子代理\nSubagentRunner\n独立子图 · 工具裁剪 · 防递归"];
+        workflow [label="Workflow\nYAML → 校验 → 拓扑排序\nfan-out 并行 · 报告落盘"];
+        extras   [label="Skills / Hooks / MCP\n生命周期钩子 · 技能加载\nMCP 工具桥接"];
     }
 
     subgraph cluster_state {
         label="状态层";
         style=dashed;
         config  [label="分层配置\n默认 → 用户 → 项目 → .env → 环境变量"];
-        session [label="会话持久化\nSQLite checkpointer + 元数据"];
+        session [label="会话持久化\nAsyncSqliteSaver 检查点\n+ SQLite 元数据（同库）"];
     }
 
     user -> cli;
@@ -42,4 +42,5 @@ digraph langcode {
     agent -> subagent;
     cli -> workflow -> subagent;
     tools -> extras;
+    extras -> agent [label="Pre/PostToolUse · Stop 续跑"];
 }

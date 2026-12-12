@@ -12,6 +12,7 @@
 
 ### Fixed
 
+- 文档与架构图同步核对（纯文档修正）：① README 权限模式段落补 Esc 中断回合说明（回合运行期间按 Esc 即时取消、bash 按进程组回收、`-p` 与无 tty 环境不可用，此前只写了 Shift+Tab 切换）；② 能力表权限行补 Shift+Tab 循环切换；③ 架构树补 `agent/state.py`、workflow loader、`__main__.py` 与 repl 装配职责，permission 标注八级判定；④ `docs/architecture.dot`/`.svg` 补齐已实现但图上缺失的路径：统一工具管线（校验→超时→截断）、hooks Pre/PostToolUse 与 Stop 续跑事件回流、Shift+Tab/Esc 交互、瞬时错误重试、八级判定、HumanMessage 注入、分块摘要、拓扑排序与 fan-out、防递归等（`README.md`、`docs/architecture.dot`）。
 - 杂项坏味道清理（#39）：① 删除零消费者的死元数据 `destructive`（字段定义+两处声明）；② `EmptyToolArgs`/`EmptyArgs` 两处重复 → 统一为 `base.EmptyArgs`；③ scheduler 以 `id(call)` 当字典键（依赖对象存活期的脆弱写法）→ 改索引映射；④ bash 命令超时上限与 ToolSpec 兜底同为 600s 致双计时器同时到期、错误来源不确定 → 兜底提至 660s；⑤ 凭据剥离的 `_KEY` 模式过粗误伤 GPG_KEY/KEYSTORE → 改为具体密钥名（API_KEY/ACCESS_KEY/…）；⑥ `_db` 未在 `__init__` 初始化致早抛错时 aclose 触发 AttributeError 掩盖原始异常 → 先置 None；⑦ 会话标题截断不去换行 → 取首行+省略号；⑧ commands.py 过时 docstring（「返回 (handled, should_quit)」早已不符）→ 改写；⑨ registry 方法内 import run_tool → 上提模块级；⑩ search 两处重复的根目录相对路径解析 → 抽 `_resolve_root`（`tools/*`、`agent/scheduler.py`、`repl/app.py`、`repl/commands.py`）。
 - 会话前缀查找两处精度问题：① `find()` 用 LIKE，前缀含 `%`/`_` 被当通配符放大匹配（`ab_12` 会命中 `abX12`）；② `updated_at` 精确到秒，同秒两条会话在 ORDER BY 下顺序不定，前缀「不唯一」判定可能误判。现在 LIKE 前缀先转义（ESCAPE `\`），`updated_at` 改毫秒精度（timespec="milliseconds"）。补两例回归测试（`session/store.py`、`tests/test_session.py`）。
 - `langcode -p ""` 空串静默落入交互模式：`-p` 为 falsy 时直接走交互分支，用户预期单轮却进了 REPL。现在 `args.prompt is not None` 判空显式，`-p ""` 报错退出码 2。补回归测试（`cli.py`、`tests/test_session.py`）。

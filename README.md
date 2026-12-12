@@ -8,7 +8,7 @@ LangGraph 版生产级 Agent CLI，用 Python + LangGraph 实现：
 | 内置工具 | bash / read_file / write_file / edit_file / glob / grep / webfetch / todo（风险分级 + 超时 + 输出截断） |
 | 多 agent | task 工具派发子代理，markdown frontmatter 定义类型，独立上下文/工具集/权限，默认防递归 |
 | workflow | YAML 声明式：depends_on 拓扑 DAG、parallel_for fan-out、条件跳过、agent/command 步骤、报告落盘 |
-| 权限系统 | plan / build / edit / yolo 四模式，规则匹配（精确/前缀），交互审批 + "总是允许"会话规则 |
+| 权限系统 | plan / build / edit / yolo 四模式（REPL 内 Shift+Tab 循环切换），规则匹配（精确/前缀），交互审批 + "总是允许"会话规则 |
 | 会话持久化 | LangGraph AsyncSqliteSaver 检查点 + 会话元数据，`/resume` 恢复 |
 | 上下文压缩 | microcompact（工具结果裁剪）+ auto compact（结构化摘要替换旧消息）+ `/compact` |
 | skills | SKILL.md 技能目录注入 + skill 工具按需加载 |
@@ -79,7 +79,7 @@ bash scripts/smoke.sh   # 离线端到端冒烟
 | `edit` | 文件编辑（write/edit）免确认；bash/网络需确认 |
 | `yolo` | 全放行（critical 风险、危险 bash 命令与 deny 规则除外；危险命令默认列表见 `permission.critical_bash_patterns`，可配置） |
 
-REPL 输入提示符右侧实时显示当前模式；REPL 等待输入时按 `Shift+Tab` 即按 `plan → build → edit → yolo → plan` 循环切换（无需回车、已输入文本保留；agent 回合运行期间按键不生效，回合结束后可用）（`/mode <mode>` 可直达指定模式），切换即时生效于下一次工具权限判定。
+REPL 输入提示符右侧实时显示当前模式；REPL 等待输入时按 `Shift+Tab` 即按 `plan → build → edit → yolo → plan` 循环切换（无需回车、已输入文本保留；agent 回合运行期间按键不生效，回合结束后可用）（`/mode <mode>` 可直达指定模式），切换即时生效于下一次工具权限判定。agent 回合运行期间按 `Esc` 中断当前操作（流式响应/工具调用即时取消，bash 子进程按进程组回收；`Ctrl+C` 语义不变，提示区分两种来源）；非交互模式（`-p`）与无 tty 环境无此能力。
 
 判定顺序：deny 规则 > plan 只读 > critical always-ask > yolo > ask 规则 > allow 规则 > 会话内放行 > 模式默认（plan 先于 critical：plan 是只读模式，危险命令直接 deny 而非弹确认）。REPL 审批时选"总是允许"会在本会话内对同前缀操作免确认；前缀匹配带 shell 元字符防护——前缀之外拼接 `;` `&&` `|` `>` 等操作符的命令不再命中 allow/ask/会话放行的前缀规则（防借道放大授权）；deny 规则不受此防护约束，前缀命中即拒绝（防拼接命令逃过显式禁止）。注意：bash 命令本质上是任意执行，规则匹配提供的是授权粒度而非安全沙箱——元字符防护只挡 shell 操作符拼接，挡不住工具自身的命令执行向量（如 `git clone ext::sh -c …`、`find -exec`、`python -c`、`awk system()`），`bash:git *` 这类宽前缀 allow 规则仍可被这些向量借道执行任意命令，授权范围请按需收紧。
 
@@ -137,16 +137,16 @@ langcode workflow <name|path> [k=v ...]
 
 ```
 src/langcode/
-├── agent/      # 核心：StateGraph 图（call_model↔run_tools）、调度器、提示词、压缩、运行器
-├── tools/      # ToolSpec 元数据 + 统一执行管线 + 内置工具 + task/skill
-├── subagent/   # AgentProfile 发现 + SubagentRunner（独立子图）
+├── agent/      # 核心：StateGraph 图（call_model↔run_tools）、运行器、调度器、提示词、压缩、状态
+├── tools/      # ToolSpec 元数据 + 统一执行管线（校验→超时→截断）+ 内置工具 + task/skill/todo
+├── subagent/   # AgentProfile 发现 + SubagentRunner（独立子图）+ 内置类型
 ├── workflow/   # YAML schema → 校验 → 引擎编排
 ├── permission/ # 服务判定 + 规则匹配 + 审批 broker + 管线闸门
-├── session/    # SQLite 会话元数据（消息在 LangGraph checkpointer）
-├── repl/       # rich 渲染 + slash 命令 + 应用装配
+├── session/    # SQLite 会话元数据（消息在 LangGraph checkpointer，同库）
+├── repl/       # 应用装配 + rich 渲染 + slash 命令
 ├── hooks/      # 进程钩子执行器
 ├── mcp_client.py
-├── config/ llm/ skills.py cli.py
+├── config/ llm/ skills.py cli.py __main__.py
 ```
 
 工具元数据声明只读/破坏性/风险级别/副作用范围/超时；权限服务按固定优先级判定；
