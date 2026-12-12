@@ -97,6 +97,9 @@ class REPLApp:
         # ESC 中断：agent 回合运行期间监听裸 ESC 键，命中即取消当前任务
         self._esc_interrupt = asyncio.Event()
         self._esc_watcher_task: asyncio.Task[None] | None = None
+        # 回合期间 Esc 监听捕获的用户按键：不再静默丢弃，回合结束后作为
+        # 下一轮输入提交（队列语义，与主流 agent CLI 的按键队列一致）
+        self._esc_queued_input: list[str] = []
         # 技能：发现 + skill 工具加载器
         from langcode.skills import discover_skills, load_skill_body
 
@@ -216,9 +219,11 @@ class REPLApp:
         终端一次只发 1 字节 0x1b（方向键等以 Esc 开头的转义序列会在同一读里带
         后续字节），读到孤立 0x1b 即取消回合任务。
 
-        任务正常结束时（大多数回合不会按 Esc）立即恢复终端规范模式，窗口极短；
-        期间即使吞掉个别按键也只是单回合内的输入丢失，不影响正确性。
+        监听期间捕获的普通按键不丢弃：缓存进 _esc_queued_input，回合结束后
+        作为下一轮输入提交（见 _drain_esc_queued）——此前直接 read 消费后无视，
+        用户在长回合里敲的字静默丢失且无任何提示。
         """
+
         try:
             import termios
             import tty
@@ -259,10 +264,15 @@ class REPLApp:
                 if not readable:
                     continue
                 data = await loop.run_in_executor(None, lambda: os.read(fd, 32))
-                if data and data[0] == 0x1B and len(data) == 1:
+                if not data:
+                    continue
+                if data[0] == 0x1B and len(data) == 1:
                     self._esc_interrupt.set()
                     task.cancel("Esc 中断")
                     return
+                if data[0] != 0x1B:
+                    # 普通按键：队列化，回合结束后提交下一轮
+                    self._esc_queued_input.append(data.decode("utf-8", errors="replace"))
         except (asyncio.CancelledError, KeyboardInterrupt):
             raise
         except OSError:
@@ -285,6 +295,22 @@ class REPLApp:
         if self._esc_interrupt.is_set():
             return "⚠ 已用 Esc 中断当前操作"
         return "⚠ 已中断当前操作（Ctrl+C）"
+
+    def _drain_esc_queued(self) -> str | None:
+        """把回合期间队列化的用户按键作为下一轮输入提交（run_interactive 调用）。
+
+        返回队列文本；队列为空（或仅剩空白）返回 None。单个 ESC 触发的中断
+        路径不会走到这里：中断在读到 ESC 的同一轮发生，队列此时为空。
+        """
+        if not self._esc_queued_input:
+            return None
+        pieces = self._esc_queued_input
+        self._esc_queued_input = []
+        text = "".join(pieces).strip()
+        if not text:
+            return None
+        self.renderer.info(f"已提交回合期间输入的下一轮指令: {text[:200]}")
+        return text
 
     # ---- 会话生命周期 ----
 
@@ -921,6 +947,19 @@ class REPLApp:
                 finally:
                     # 监听器已在 _run_turn 的 finally 里 cancel+await 收场，这里只需复位事件
                     self._esc_interrupt.clear()
+                # 回合期间 Esc 监听捕获的用户按键：队列化而非丢弃，
+                # 回合结束后（含 Esc 中断路径）作为下一轮输入提交
+                while True:
+                    queued = self._drain_esc_queued()
+                    if queued is None:
+                        break
+                    try:
+                        await self.process_input(queued)
+                        if self.request_quit:
+                            break
+                    except Exception as exc:  # noqa: BLE001 —— 队列提交失败不击穿主循环
+                        self.renderer.error(f"队列指令提交失败: {type(exc).__name__}: {exc}")
+                        break
                 if self.request_quit:
                     break
             self.renderer.info("再见")

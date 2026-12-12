@@ -643,3 +643,56 @@ async def test_updated_at_refreshed_each_turn(tmp_path, monkeypatch):
     assert after_first == "2026-01-01T10:00:03.000"
     assert after_second == "2026-01-01T10:00:04.000"
     assert after_first < after_second
+
+
+async def test_watched_keystrokes_queued_not_swallowed(app, monkeypatch):
+    """回合期间用户按下的普通按键不再静默丢弃：入队，回合后作为下一轮提交。"""
+    import asyncio as _asyncio
+    import os as _os
+    import select as _select_mod
+    import termios as _termios
+
+    class OneShotRunner:
+        last_values: dict = {}
+
+        def run(self, *args, **kwargs):
+            async def _inner():
+                await _asyncio.sleep(0.2)  # 给监听器时间读取按键
+                from langchain_core.messages import AIMessage
+
+                return AIMessage(content="完成")
+
+            return _inner()
+
+    app._runner = OneShotRunner()  # type: ignore[assignment]
+    app._esc_watch_enabled = lambda: True  # type: ignore[method-assign]
+
+    r, w = _os.pipe()
+    _os.set_blocking(r, False)
+    app._esc_stdin_fd = lambda: r  # type: ignore[method-assign]
+
+    def fake_select(rlist, *_a, **_k):
+        return ([fd for fd in rlist if fd == r], [], [])
+
+    import tty as _tty_mod
+
+    monkeypatch.setattr(_select_mod, "select", fake_select)
+    monkeypatch.setattr(_termios, "tcgetattr", lambda fd: [0, 0, 0, 0, 0, 0, {}])
+    monkeypatch.setattr(_termios, "tcsetattr", lambda *a: None)
+    monkeypatch.setattr(_tty_mod, "tcgetattr", lambda fd: [0, 0, 0, 0, 0, 0, {}])
+    monkeypatch.setattr(_tty_mod, "tcsetattr", lambda *a: None)
+
+    try:
+        _os.write(w, "查一下".encode())  # 回合期间敲入的普通文本（字节字面量仅支持 ASCII）
+        result = await _asyncio.wait_for(app.process_input("普通问题"), timeout=5)
+        assert result is not None and result.content == "完成"
+
+        # 队列持有按键（此前被静默吞掉）；drain 后为空
+        assert app._drain_esc_queued() == "查一下"
+        assert app._drain_esc_queued() is None
+        text = app.console.export_text()
+        assert "已提交回合期间输入的下一轮指令" in text  # 提交时附明确提示
+    finally:
+        _os.close(r)
+        _os.close(w)
+        await app.aclose()
