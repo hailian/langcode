@@ -298,3 +298,13 @@ async def test_serialized_broker_runs_one_at_a_time():
     answers = await asyncio.gather(*[broker.request_approval("bash", {}, "r") for _ in range(5)])
     assert answers == ["allow"] * 5
     assert inner.max_active == 1
+
+
+def test_critical_word_patterns_use_word_boundary(registry):
+    """单词模式按词边界匹配：echo halted 不误报，裸 halt 命中。"""
+    service = PermissionService(PermissionConfig(), mode="yolo")
+    assert service.check(_spec_of(registry, "bash"), {"command": "echo halted at noon"}).decision == PermissionDecision.ALLOW
+    assert service.check(_spec_of(registry, "bash"), {"command": "halt"}).decision == PermissionDecision.ASK
+    assert service.check(_spec_of(registry, "bash"), {"command": "git push && reboot"}).decision == PermissionDecision.ASK
+    # 短语模式仍按子串匹配
+    assert service.check(_spec_of(registry, "bash"), {"command": "x rm -rf /tmp/y"}).decision == PermissionDecision.ASK

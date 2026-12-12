@@ -36,7 +36,8 @@ class PermissionConfig(BaseModel):
     allow: list[str] = Field(default_factory=list)
     ask: list[str] = Field(default_factory=list)
     deny: list[str] = Field(default_factory=list)
-    # bash 命令命中这些子串（忽略大小写）时升级为 critical：always-ask 压过 yolo。
+    # bash 命令命中这些模式（忽略大小写）时升级为 critical：always-ask 压过 yolo。
+    # 含空白的模式按子串匹配，单词模式按词边界匹配（"halt" 不误报 "echo halted"）。
     # 默认列表只收"不可逆/系统级"操作，日常构建测试命令不受影响。
     critical_bash_patterns: list[str] = Field(
         default_factory=lambda: [

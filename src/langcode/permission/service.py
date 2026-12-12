@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from enum import Enum
 from typing import TYPE_CHECKING, Any
@@ -84,14 +85,20 @@ class PermissionService:
     def _critical_bash_hit(self, tool_name: str, args: dict[str, Any]) -> str | None:
         """bash 命令命中危险模式（不可逆/系统级操作）时返回命中的模式串。
 
-        按子串匹配（忽略大小写），配置可覆盖默认列表；命中即升级为
-        critical always-ask，压过 yolo / allow 规则 / 会话放行。
+        忽略大小写。含空白的模式（如 ``rm -rf /``）按子串匹配；单词模式
+        （如 ``halt``）按词边界匹配——``echo halted`` 这类普通词不再误报。
+        配置可覆盖默认列表；命中即升级为 critical always-ask，压过
+        yolo / allow 规则 / 会话放行。
         """
         if tool_name != "bash" or not self.critical_bash_patterns:
             return None
         command = str(args.get("command", "")).lower()
         for pattern in self.critical_bash_patterns:
-            if pattern.lower() in command:
+            needle = pattern.lower()
+            if " " in needle:
+                if needle in command:
+                    return pattern
+            elif re.search(rf"(?<![a-z0-9_/.-]){re.escape(needle)}(?![a-z0-9_/.-])", command):
                 return pattern
         return None
 
