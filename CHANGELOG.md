@@ -14,6 +14,7 @@
 
 ### Fixed
 
+- `task` 工具的 `description` 死字段：TaskArgs 要求必填"任务简述（3-5 个词），用于展示"，但 handler 从未使用——徒增模型填写负担且与 TaskArgs 自相矛盾。已从 schema 移除该字段（`tools/task.py`）。
 - hooks 串行执行使钩子多时事件循环延迟明显：每个事件内 hook 按配置顺序逐个 spawn 子进程（默认超时 60s/个），10 个 hook 就是最坏 10 分钟串行等待，无背压控制。现在事件内 hook 并发执行（受新增 `hooks.max_concurrent_hooks` 信号量背压，默认 4），总延迟压到最慢的单个 hook；阻断语义保持（任一 hook 阻断即整体 blocked）（`hooks/runner.py`、`config/models.py`）。
 - .env 手写解析器简陋：只支持裸 KEY=VALUE，不认 `export` 前缀、行内注释与多行引号值，其他工具（python-dotenv 风格）写的 .env 迁移过来易踩坑（`KEY=va#lue` 还会把 `#` 保留进值）。解析器重写为 `_parse_dotenv`：支持 `export KEY=value` 前缀剥除、未加引号值的行内注释（须空格+#，不误伤 URL 中的 #）、单/双引号包裹的多行值与引号内 #、`KEY=` 空值保留、无 = 的行忽略（`config/loader.py`）。
 - 工具输出按字节截断且无续读引导：64KB 字节截断会把中文腰斩成乱码，截断后模型不知如何分段获取（read_file 有 offset 可绕，bash/webfetch 无引导）。`_truncate` 改为按**字符**截断（不再产生乱码），`ToolSpec.max_chars`（默认 64K 字符）+ 新增 `resume_hint` 字段——bash/webfetch/read_file 各自附差异化续读引导（bash 建议更精确命令或管道分段、webfetch 建议 curl 过滤、read_file 提示 offset/limit 分页）（`tools/base.py`、`tools/bash.py`、`tools/fs.py`、`tools/webfetch.py`）。

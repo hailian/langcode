@@ -18,7 +18,6 @@ SubagentDispatcher = Callable[[str, str, ToolContext], Awaitable[str]]
 
 
 class TaskArgs(pydantic.BaseModel):
-    description: str = pydantic.Field(description="任务简述（3-5 个词），用于展示")
     prompt: str = pydantic.Field(description="给子代理的完整任务指令，需自包含（子代理看不到父会话上下文）")
     subagent_type: str = pydantic.Field(
         default="general-purpose", description="子代理类型（见系统提示词中的 agent 目录）"
