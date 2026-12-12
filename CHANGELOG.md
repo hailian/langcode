@@ -7,6 +7,7 @@
 
 ### Fixed
 
+- 权限规则前缀匹配可被 shell 元字符借道绕过：`bash:git *` 之类的 allow 规则（以及会话级"总是允许"）此前会放行 `git status; rm -rf /` 这类拼接命令；现在前缀匹配的剩余部分出现 `;` `&&` `||` `|` `&` 反引号 `$(` 换行 重定向等操作符即视为不命中（精确匹配不受影响），配置规则与会话放行共用同一防线（`permission/rules.py`、`permission/service.py`、README 安全边界说明）。
 - "先读后改"校验形同虚设：`_read_state` 是模块级全局 dict，跨会话残留且永不失效——新会话未读过也能直接 edit、文件被 bash/外部改掉后仍按过期内容编辑。现迁移到 `ToolContext.extra["read_state"]`（会话级），记录读取时的 mtime_ns/size 快照，write/edit 前同时校验"本会话读过"与"读取后未被外部修改"，`/new`、`/resume` 切换会话即作废旧快照（`tools/fs.py`、`repl/app.py`）。
 - `/workflow run` 运行期异常击穿 REPL 主循环：slash 命令的挂起协程现在被捕获渲染为错误，REPL 存活可继续输入；`langcode workflow` 子命令同样改为可读错误 + 非零退出码，不再打印裸 traceback；`output_step` 引用不存在的步骤从运行期提前到加载期校验（`repl/app.py`、`cli.py`、`workflow/schema.py`）。
 - `/clear` 在 checkpointer（默认交互模式）下不清上下文：只清了内存 `history` 而持久化状态原样保留，下一轮消息仍从检查点恢复；现在直接删除整个 thread 的检查点数据，下一轮从全新状态开始（`repl/app.py`、`repl/commands.py`）。

@@ -18,7 +18,7 @@ from enum import Enum
 from typing import TYPE_CHECKING, Any
 
 from langcode.config.models import PermissionConfig, PermissionMode
-from langcode.permission.rules import PermissionRules, subject_of
+from langcode.permission.rules import PermissionRules, prefix_tail_has_shell_meta, subject_of
 from langcode.tools.base import RiskLevel, SideEffectScope, ToolSpec
 
 if TYPE_CHECKING:
@@ -56,7 +56,10 @@ class SessionPermissionRules:
             if name != tool_name:
                 continue
             if pattern.endswith("*") and subject.startswith(pattern[:-1]):
-                return True
+                # 与配置规则同一防线：前缀之外拼 shell 操作符的命令不再放行
+                if not prefix_tail_has_shell_meta(subject[len(pattern) - 1:]):
+                    return True
+                continue
             if pattern == subject:
                 return True
         return False
