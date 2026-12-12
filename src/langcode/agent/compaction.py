@@ -114,7 +114,7 @@ def split_for_compaction(messages: list[BaseMessage], keep_recent: int) -> tuple
 
 
 async def summarize_messages(model: BaseChatModel, old_messages: list[BaseMessage]) -> AIMessage:
-    """让模型生成旧段的结构化摘要。"""
+    """让模型生成旧段的结构化摘要（旧段过大时分块摘要后合并，见 summarize_messages_chunked）。"""
     transcript = []
     for message in old_messages:
         role = type(message).__name__.replace("Message", "").lower()
@@ -126,6 +126,51 @@ async def summarize_messages(model: BaseChatModel, old_messages: list[BaseMessag
     response = await model.ainvoke([{"role": "user", "content": SUMMARY_PROMPT + "\n\n" + "\n".join(transcript)}])
     text = response.content if isinstance(response.content, str) else str(response.content)
     return AIMessage(content=f"[上下文摘要，此前 {len(old_messages)} 条消息已压缩]\n{text}")
+
+
+def _split_into_chunks(messages: list[BaseMessage], budget_tokens: int) -> list[list[BaseMessage]]:
+    """按 token 预算贪心切块（单条超预算的消息单独成块，避免单次摘要请求超窗）。"""
+    chunks: list[list[BaseMessage]] = []
+    current: list[BaseMessage] = []
+    tokens = 0
+    for message in messages:
+        size = _message_tokens(message)
+        if current and tokens + size > budget_tokens:
+            chunks.append(current)
+            current, tokens = [], 0
+        current.append(message)
+        tokens += size
+    if current:
+        chunks.append(current)
+    return chunks or [list(messages)]
+
+
+async def summarize_messages_chunked(
+    model: BaseChatModel,
+    old_messages: list[BaseMessage],
+    chunk_budget_tokens: int = 24_000,
+) -> AIMessage:
+    """分块摘要 + 合并：旧段超过单次预算时逐块摘要，再让模型把块摘要合成一份。
+
+    单次请求始终携带不超过 chunk_budget_tokens 的转写文本，避免"为减压而发的
+    摘要请求自己超窗"；小块直接单次摘要，不发无谓的合并调用。
+    """
+    if count_message_tokens(old_messages) <= chunk_budget_tokens:
+        return await summarize_messages(model, old_messages)
+    chunks = _split_into_chunks(old_messages, chunk_budget_tokens)
+    if len(chunks) == 1:
+        return await summarize_messages(model, old_messages)
+    partials: list[AIMessage] = []
+    for chunk in chunks:
+        partials.append(await summarize_messages(model, chunk))
+    sections = "\n\n".join(f"### 第 {idx} 块摘要（共 {len(chunks)} 块）\n{m.content}" for idx, m in enumerate(partials, start=1))
+    merge_prompt = (
+        "你是上下文压缩器。以下是同一份对话历史按块生成的多份摘要，请合并为一份连贯的结构化摘要，"
+        "保留全部要点（目标/操作/文件/决策/未完成事项），不要新增信息：\n\n" + sections
+    )
+    response = await model.ainvoke([{"role": "user", "content": merge_prompt}])
+    text = response.content if isinstance(response.content, str) else str(response.content)
+    return AIMessage(content=f"[上下文摘要，此前 {len(old_messages)} 条消息已分块压缩]\n{text}")
 
 
 async def apply_auto_compact(
@@ -144,7 +189,9 @@ async def apply_auto_compact(
     old, recent = split_for_compaction(messages, config.keep_recent_messages)
     if not old:
         return None
-    summary = await summarize_messages(model, old)
+    # 摘要请求按窗口比例分预算，防止压缩请求自身撑爆上下文
+    chunk_budget = max(config.context_window_tokens // 4, 8_000)
+    summary = await summarize_messages_chunked(model, old, chunk_budget_tokens=chunk_budget)
     return {"messages": [*[RemoveMessage(id=m.id) for m in old if m.id], summary]}
 
 

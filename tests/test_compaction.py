@@ -118,6 +118,45 @@ async def test_apply_auto_compact_below_threshold_returns_none():
     assert delta is None
 
 
+async def test_split_into_chunks_respects_budget():
+    """按 token 预算贪心切块：预算收紧则块数增加，单条超预算的消息独立成块。"""
+    from langcode.agent.compaction import _message_tokens, _split_into_chunks
+
+    messages = [HumanMessage(content="x" * 2000) for _ in range(4)]
+    one = _message_tokens(messages[0])
+    # 预算 = 两条的量 → 两条一块，共 2 块
+    assert len(_split_into_chunks(messages, budget_tokens=one * 2)) == 2
+    # 预算 < 一条 → 每条独立成块
+    assert len(_split_into_chunks(messages, budget_tokens=one - 1)) == 4
+
+
+async def test_summarize_messages_chunked_merges_multiple_chunks():
+    """超预算的旧段走分块：两次块摘要 + 一次合并，模型被调用 3 次。"""
+    from langcode.agent.compaction import count_message_tokens, summarize_messages_chunked
+
+    model = MockModel.from_steps(
+        [AIMessage(content="块1摘要"), AIMessage(content="块2摘要"), AIMessage(content="合并摘要")]
+    )
+    # 生成足够多消息，确保总量确实超过单块预算（BPE 对重复字符编码高效）
+    messages = [HumanMessage(content=f"第 {i} 段历史记录 " + "x" * 3000) for i in range(80)]
+    assert count_message_tokens(messages) > 24_000  # 确认确实超过单块预算
+    summary = await summarize_messages_chunked(model, messages, chunk_budget_tokens=24_000)
+    assert "分块压缩" in summary.content
+    assert "合并摘要" in summary.content
+    assert model._cursor >= 3  # 多块摘要 + 一次合并
+
+
+async def test_summarize_messages_chunked_single_chunk_short_circuits():
+    """小块直接单次摘要，不发无谓的合并调用。"""
+    from langcode.agent.compaction import summarize_messages_chunked
+
+    model = MockModel.reply("简短摘要")
+    messages = [HumanMessage(content="小段历史")]
+    summary = await summarize_messages_chunked(model, messages, chunk_budget_tokens=24_000)
+    assert "上下文摘要" in summary.content and "分块压缩" not in summary.content
+    assert model._cursor == 1
+
+
 async def test_graph_auto_compact_integration():
     """工具结果撑爆小窗口时，第二次 call_model 收到摘要视图。"""
     from pathlib import Path

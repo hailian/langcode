@@ -433,7 +433,7 @@ class REPLApp:
         """手动 /compact：摘要替换旧消息（checkpointer 时经 aupdate_state 持久化）。"""
         from langchain_core.messages import RemoveMessage
 
-        from langcode.agent.compaction import split_for_compaction
+        from langcode.agent.compaction import split_for_compaction, summarize_messages_chunked
 
         config = self.config.compaction
         # 手动压缩不设阈值：直接对当前状态全量执行
@@ -445,15 +445,15 @@ class REPLApp:
             self.renderer.info("上下文不足，无需压缩")
             return False
         model = self._model or build_model(self.config, cwd=self.working_dir)
-        # 手动压缩跳过阈值判断：直接摘要替换
-        from langcode.agent.compaction import summarize_messages
-
+        # 手动压缩跳过阈值判断：直接摘要替换（大上下文同样走分块摘要，防请求超窗）
         old, recent = split_for_compaction(messages, config.keep_recent_messages)
         if not old:
             self.renderer.info("上下文不足，无需压缩")
             return False
         self.renderer.info(f"压缩中：{len(old)} 条旧消息生成摘要…")
-        summary = await summarize_messages(model, old)
+        summary = await summarize_messages_chunked(
+            model, old, chunk_budget_tokens=max(config.context_window_tokens // 4, 8_000)
+        )
 
         delta_messages = [*[RemoveMessage(id=m.id) for m in old if m.id], summary]
         if self.checkpointer is not None:
