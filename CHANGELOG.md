@@ -12,6 +12,7 @@
 
 ### Fixed
 
+- workflow agent 步骤无任何超时：`timeout_ms` 字段此前只接线到 command 步骤（传给 bash 工具），agent 步骤完全不读取——模型卡死/单 turn 无限挂起时只有 max_turns 兜底，单 turn 内无时限，workflow 可无限挂起。现在 `_run_agent_step` 用 `asyncio.wait_for` 包住子代理回合，超时取消（SubagentRunner 的 finally 清理子线程、bash 工具按进程组回收），步骤产出「agent 步骤 X 超时（>Nms）」错误文本、流程继续；schema 字段注释同步说明两种类型的语义。补回归测试：挂起子代理 50ms 超时、后续步骤不受影响（`workflow/engine.py`、`workflow/schema.py`、`tests/test_workflow.py`）。
 - .env 解析：闭引号后跟行内注释被误判为多行未闭合引号，吞掉后续所有行（实测 `A="hello" # c\nB=world\n` 解析为空——A、B 全丢）；与「兼容 python-dotenv 风格」的声明不符（python-dotenv 对该组合处理正确）。现在引号值按位置找闭引号：同行闭合且其后只有空白/注释 → 去引号取值；多行值的闭合行带注释同样支持；闭引号后跟非注释内容视为非法行整行忽略（不吞后续）。补三组回归测试（同行闭引号+注释、多行闭合行+注释、非法闭合行隔离）（`config/loader.py`、`tests/test_config.py`）。
 - MCP 连接失败的 client 泄漏：`connect()` 在 `get_tools()` 成功后才把 client 存入 `_clients`，get_tools 抛异常时 client 对象被直接丢弃——`aclose` 永远关不到它，stdio 会话/子进程可能残留，与 0.2.0「防进程残留」的修复目标相悖。现在 get_tools 失败路径先 `_close_client`（从 aclose 抽出的单 client 关闭助手）再进入错误状态。补回归测试：FakeClient get_tools 抛错后必须收到 aclose（`mcp_client.py`、`tests/test_mcp.py`）。
 - README 安全边界说明夸大元字符防护能力：只说「非安全沙箱」但未点破元字符防护的具体盲区——它只挡 shell 操作符拼接，挡不住工具自身的命令执行向量（`git clone ext::sh -c …`、`find -exec`、`python -c`、`awk system()` 等，实测 `bash:git *` allow 规则 + build 模式免确认放行 ext:: 向量）。现补充具体向量示例与「宽前缀 allow 规则可被借道执行任意命令，授权范围按需收紧」的指引（`README.md`，纯文档修正）。

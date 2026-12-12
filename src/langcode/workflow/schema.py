@@ -51,6 +51,8 @@ class WorkflowStep(pydantic.BaseModel):
     agent: str = "general-purpose"
     # command 步骤
     command: str = ""
+    # 步骤超时（毫秒）：command 传给 bash 工具；agent 包 asyncio.wait_for，
+    # 超时取消子代理回合（模型卡死/单 turn 无限挂起时的兜底）
     timeout_ms: int = 600_000
     # fan-out
     parallel_for: str | None = None

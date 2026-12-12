@@ -333,6 +333,38 @@ async def test_engine_command_step_requires_permission(engine_env):
     assert "权限拒绝" not in result.get("cmd")
 
 
+async def test_engine_agent_step_timeout(engine_env, monkeypatch):
+    """agent 步骤 timeout_ms 生效：模型卡死时取消子代理，步骤产出错误文本、流程继续。"""
+    import asyncio
+
+    from langcode.subagent.runner import SubagentRunner
+
+    config, registry, profiles, tmp_path, ctx = engine_env
+    real_run = SubagentRunner.run
+
+    async def selective_hang(self, profile, task, ctx):
+        if task == "p":  # 只挂起 stuck 步骤（prompt "p"），next 走真实 MockModel 路径
+            await asyncio.sleep(60)
+            return "unreachable"
+        return await real_run(self, profile, task, ctx)
+
+    monkeypatch.setattr(SubagentRunner, "run", selective_hang)
+    engine = WorkflowEngine(
+        config, registry, profiles, tmp_path,
+        model_factory=lambda p: MockModel.reply("x"),
+        approval_broker=AllowAllBroker(),
+    )
+    wf = WorkflowDef.model_validate(
+        _wf_dict([
+            {"id": "stuck", "type": "agent", "prompt": "p", "timeout_ms": 50},
+            {"id": "next", "type": "agent", "prompt": "继续"},
+        ])
+    )
+    result = await engine.run(wf, {}, ctx)
+    assert "超时" in result.get("stuck") and "50" in result.get("stuck")
+    assert result.get("next") == "x"  # 超时不拖垮后续步骤
+
+
 async def test_engine_unknown_agent_type(engine_env):
     config, registry, profiles, tmp_path, ctx = engine_env
     engine = WorkflowEngine(config, registry, profiles, tmp_path, model_factory=lambda p: MockModel.reply("x"))

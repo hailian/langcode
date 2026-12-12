@@ -137,7 +137,12 @@ class WorkflowEngine:
             session_id=uuid.uuid4().hex,
             extra={"todo_store": [], "parent_session": parent_ctx.session_id},
         )
-        return await runner.run(profile, task, ctx)
+        try:
+            # 步骤级 timeout_ms 对 agent 步骤同样生效：模型卡死/单 turn 挂起时
+            # 取消子代理（SubagentRunner 的 finally 清理子线程，bash 工具按进程组回收）
+            return await asyncio.wait_for(runner.run(profile, task, ctx), timeout=step.timeout_ms / 1000)
+        except asyncio.TimeoutError:
+            return f"错误: agent 步骤 {step.id} 超时（>{step.timeout_ms}ms），已取消子代理回合"
 
     async def _run_command_step(self, step: WorkflowStep, command: str, parent_ctx: ToolContext) -> str:
         spec = self.registry.get("bash")
