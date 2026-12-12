@@ -256,3 +256,22 @@ async def test_ctrl_c_twice_in_a_row_exits(tmp_path, monkeypatch):
     monkeypatch.setattr(app, "process_input", always_interrupt)
     with pytest.raises(KeyboardInterrupt):
         await app.run_interactive()
+
+
+def test_renderer_preserves_markup_like_output():
+    """工具输出含 [xx] 形式文本（如 [stderr]、[exit code: 2]）不被当 rich 标记吞掉。"""
+    from langcode.repl.renderer import Renderer
+
+    console = Console(record=True, width=200)
+    renderer = Renderer(console)
+    renderer.on_tool_call("bash", {"args": {"command": "[ -x f ] && echo hi"}})
+    renderer.on_tool_result("bash", {"ok": True, "output": "[stderr]\nls: nope\n[exit code: 2]"})
+    out = console.export_text()
+    assert "[stderr]" in out and "[exit code: 2]" in out
+    assert "[ -x f ]" in out
+
+    console2 = Console(record=True, width=200)
+    renderer2 = Renderer(console2, verbose=True)
+    renderer2.on_tool_result("bash", {"ok": False, "output": "[stderr]\nboom\n[exit code: 1]"})
+    out2 = console2.export_text()
+    assert "[stderr]" in out2 and "[exit code: 1]" in out2 and "boom" in out2

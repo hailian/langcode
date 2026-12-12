@@ -52,7 +52,9 @@ class Renderer:
     def on_tool_call(self, name: str, payload: dict[str, Any]) -> None:
         self.end_stream()
         args = payload.get("args") or {}
-        self.console.print(f"[magenta]→ {name}[/magenta] {summarize_args(args)}")
+        # 参数/输出是外部内容，可能含 [xx] 形式的富文本标记：标记只用于前缀，正文 markup=False 打印防吞字
+        self.console.print(f"[magenta]→ {name}[/magenta]", end=" ")
+        self.console.print(summarize_args(args), markup=False, highlight=False, soft_wrap=True)
 
     def on_tool_result(self, name: str, payload: dict[str, Any]) -> None:
         ok = payload.get("ok", True)
@@ -60,9 +62,11 @@ class Renderer:
         style = "dim" if ok else "bold red"
         prefix = "✓" if ok else "✗"
         if self.verbose:
-            self.console.print(f"[{style}]{prefix} {name}\n{output}[/{style}]")
+            self.console.print(f"[{style}]{prefix} {name}[/]", markup=True)
+            self.console.print(output, markup=False, highlight=False, soft_wrap=True)
         else:
-            self.console.print(f"[{style}]{prefix} {name}: {summarize_output(output)}[/{style}]")
+            self.console.print(f"[{style}]{prefix} {name}:[/]", markup=True, end=" ")
+            self.console.print(summarize_output(output), markup=False, highlight=False, soft_wrap=True)
 
     def assistant_markdown(self, text: str) -> None:
         """整段 Markdown 渲染（verbose 或无 token 流时用）。"""

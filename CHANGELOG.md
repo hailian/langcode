@@ -13,6 +13,7 @@
 
 ### Fixed
 
+- REPL 工具输出渲染吞富文本标记：工具参数/输出被内插进带 rich 标记的格式串后 `console.print`，输出中的 `[stderr]`、`[exit code: N]`、`[ -x f ]` 等被当作 markup 标签静默吞掉（verbose 与非 verbose 分支实测均丢字），bash 输出的 stderr 标头与退出码在终端不可见。现在标记只用于 `✓/✗` 前缀行，参数与正文一律 `markup=False` 打印（`repl/renderer.py`）。
 - 权限元字符防护漏 `${` 参数展开：`SHELL_META_CHARS` 已覆盖 `$(`、反引号、重定向等，但 `${` 缺失——`bash:git *` 这类前缀规则实测仍放行 `git status ${HOME}`，展开结果可携带任意命令片段借道放大授权。`${` 已补入元字符列表（进程替换 `<(` 由既有 `<` 覆盖），测试补充对应用例（`permission/rules.py`）。
 - CI 冒烟步骤必失败：`smoke.sh` 硬编码 `$ROOT/.venv/bin/langcode`，而 CI 直接 `pip install -e ".[dev]"` 装进系统解释器、不建 `.venv`，冒烟关卡必然找不到入口。现在优先用项目 `.venv`，缺失时回退 PATH 中的 `langcode` 命令（`scripts/smoke.sh`）。
 - 异步路径上的同步 SQLite：REPL 事件循环内直接调用 `SessionStore`（同步 sqlite3）会阻塞主线程。异步热路径（建会话、改标题、删会话）改为 `asyncio.to_thread` 执行；连接以 `check_same_thread=False` 打开并加锁串行化，同步调用入口（CLI 子命令、slash 列表）不受影响（`repl/app.py`、`session/store.py`）。
