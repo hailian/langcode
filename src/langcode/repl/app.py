@@ -726,6 +726,38 @@ class REPLApp:
             on_tool_result=on_tool_result,
         )
 
+    async def _run_turn(self, coro: Any) -> Any:
+        """把一轮 agent 执行包成 task 并挂 ESC 监听协程，统一处理两种取消来源。
+
+        - Esc（``_esc_interrupt`` 置位）：watcher 已取消回合任务，提示后返回
+          None（本轮放弃，REPL 照常继续）。
+        - 外层取消（SIGINT → asyncio.run 取消主任务）：``await run_task`` 处被
+          打断，但回合任务本身并未被取消——若只捕获不处理，回合变孤儿继续
+          流式输出/写检查点，与下一轮输入并发操作同一 runner。这里显式取消
+          并等待其收场（bash 按进程组回收、检查点写入），随后向上重抛，由
+          主循环按「连续两次 Ctrl+C 强退」计数。
+        """
+        run_task = asyncio.create_task(coro)
+        self._esc_watcher_task = asyncio.create_task(self._esc_watch(run_task))
+        try:
+            return await run_task
+        except asyncio.CancelledError:
+            self.streamed_last_turn = self.renderer.end_stream()
+            if self._esc_interrupt.is_set():
+                self.renderer.info(self._esc_note(run_task) or "⚠ 已中断当前操作")
+                return None
+            if not run_task.done():
+                run_task.cancel()
+            try:
+                await run_task
+            except asyncio.CancelledError:
+                pass
+            except Exception as exc:  # noqa: BLE001 —— 收场异常也要让取消语义继续向上传播
+                self.renderer.error(f"回合收场异常: {type(exc).__name__}: {exc}")
+            raise
+        finally:
+            self._esc_watcher_task = None
+
     async def process_input(self, user_text: str) -> AIMessage | None:
         """处理一条用户输入（命令或对话），返回最终 assistant 消息。"""
         stripped = user_text.strip()
@@ -757,24 +789,17 @@ class REPLApp:
         # 图片输入：用户消息直接指向图片文件时构造多模态内容块（text + image_url）
         multimodal = self._image_content(stripped) if stripped else None
         try:
-            # 包成 task 以便 ESC 监听器在运行中取消；CancelledError 归入中断提示
-            run_task = asyncio.create_task(
+            final = await self._run_turn(
                 self.runner.run(
                     stripped, self.build_callbacks(), history=history, multimodal_content=multimodal
                 )
             )
-            self._esc_watcher_task = asyncio.create_task(self._esc_watch(run_task))
-            try:
-                final = await run_task
-            except asyncio.CancelledError:
-                self.streamed_last_turn = self.renderer.end_stream()
-                note = self._esc_note(run_task)
-                self.renderer.info(note or "⚠ 已中断当前操作")
-                return None
-            finally:
-                self._esc_watcher_task = None
+        except asyncio.CancelledError:
+            raise  # 外层取消（Ctrl+C）：已就地清理回合任务，交主循环计数
         except Exception as exc:  # noqa: BLE001
             self.renderer.error(f"{type(exc).__name__}: {exc}")
+            return None
+        if final is None:
             return None
         self.history = list(self.runner.last_values.get("messages", self.history))
         self.streamed_last_turn = self.renderer.end_stream()
@@ -787,19 +812,11 @@ class REPLApp:
             if stop.continue_turn and stop.additional_context:
                 extra = "\n\n".join(stop.additional_context)
                 self.renderer.info("Stop hook 请求补充一轮")
-                run_task = asyncio.create_task(
+                final = await self._run_turn(
                     self.runner.run(extra, self.build_callbacks(), history=self.history)
                 )
-                self._esc_watcher_task = asyncio.create_task(self._esc_watch(run_task))
-                try:
-                    final = await run_task
-                except asyncio.CancelledError:
-                    self.streamed_last_turn = self.renderer.end_stream()
-                    note = self._esc_note(run_task)
-                    self.renderer.info(note or "⚠ 已中断当前操作")
+                if final is None:
                     return None
-                finally:
-                    self._esc_watcher_task = None
                 self.history = list(self.runner.last_values.get("messages", self.history))
                 self.streamed_last_turn = self.renderer.end_stream()
         return final

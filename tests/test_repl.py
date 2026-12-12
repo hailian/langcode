@@ -348,6 +348,45 @@ async def test_ctrl_c_twice_in_a_row_exits(tmp_path, monkeypatch):
         await app.run_interactive()
 
 
+async def test_ctrl_c_cancels_turn_task_no_orphan(tmp_path, monkeypatch):
+    """外层取消（SIGINT→主任务取消）时回合任务必须被就地取消收场，不得变孤儿继续跑。"""
+    import asyncio
+
+    from langcode.config.models import langcodeConfig
+
+    config = langcodeConfig(
+        provider={"mock": True}, session={"store_path": str(tmp_path / "orphan.db")}
+    )
+    app = REPLApp(config, working_dir=tmp_path, console=Console(record=True, width=100))
+    app._input_fn = lambda *_: ""  # 测试注入：关闭 Esc 监听路径，孤立 ESC 不会出现
+    await app._ensure_session()
+
+    state = {"cancelled": False}
+
+    async def slow_run(*args, **kwargs):
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            state["cancelled"] = True
+            raise
+        from langchain_core.messages import AIMessage as _AIM
+
+        return _AIM(content="unreachable")
+
+    monkeypatch.setattr(app.runner, "run", slow_run)
+    try:
+        task = asyncio.create_task(app.process_input("慢回合"))
+        await asyncio.sleep(0.05)  # 让回合真正进入 slow_run 的 await
+        assert not task.done()
+        task.cancel()  # 模拟 SIGINT → asyncio.run 取消主任务
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        # 回合任务已被就地取消并收场（而非吞掉取消后变孤儿继续 sleep）
+        assert state["cancelled"] is True
+    finally:
+        await app.aclose()
+
+
 def test_renderer_preserves_markup_like_output():
     """工具输出含 [xx] 形式文本（如 [stderr]、[exit code: 2]）不被当 rich 标记吞掉。"""
     from langcode.repl.renderer import Renderer
