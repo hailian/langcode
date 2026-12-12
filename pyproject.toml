@@ -1,5 +1,6 @@
 [build-system]
-requires = ["setuptools>=68", "wheel"]
+# license = "MIT"（PEP 639 SPDX 字符串）需要 setuptools>=77；低于此版本构建会失败
+requires = ["setuptools>=77", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]

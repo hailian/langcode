@@ -12,6 +12,7 @@
 
 ### Fixed
 
+- 打包元数据脆弱：`license = "MIT"`（PEP 639 SPDX 字符串）需要 setuptools>=77 才能构建，而 build-system 只声明 `>=68`，旧构建环境会直接失败；build 要求提升为 `setuptools>=77` 并注明原因（`pyproject.toml`）。
 - glob 200 条匹配上限静默截断无提示，模型会误以为结果完整；截断时附加说明行引导缩小范围；grep 模块文档补充"纯 Python 实现、超大仓库性能有限"的已知取舍说明（`tools/search.py`）。
 - 系统提示词平台信息硬编码"linux"：在 macOS/Windows 上会向模型报告错误的平台、影响命令建议；改为 `platform.system()`/`platform.machine()` 实时取值（`agent/prompts.py`；bash 工具的 `LC_ALL` 平台限定已在 bash 隔离提交中处理）。
 - aiosqlite 直接 import 但未声明依赖：`repl/app.py` 依赖 langgraph-checkpoint-sqlite 的传递依赖，上游变动即断；pyproject 显式声明 `aiosqlite>=0.19`。
