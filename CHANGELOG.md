@@ -13,6 +13,7 @@
 
 ### Fixed
 
+- webfetch SSRF 防线的 DNS rebinding 残余（TOCTOU）：`assert_public_host` 校验与实际连接是两次独立解析，攻击者控制的 DNS 可在校验时返回公网 IP、连接时 rebinding 到内网。改为"解析即钉死"——校验通过的 addrinfo 直接注入 `socket.getaddrinfo`，本次请求（含每跳重定向重新钉死）的 TCP 连接使用同一批已校验 IP；并发请求经模块级锁串行 patch（`tools/webfetch.py`）。
 - 死依赖 `pydantic-settings`：pyproject 声明但 src/tests 全无引用（配置体系直接用 pydantic BaseModel + 自研分层合并），已从依赖列表移除。
 - README plan 模式行措辞漂移：仍写「只放行 read_file/glob/grep/webfetch 等」，未反映 todo_write 已在 plan 放行（todo_write 只写会话内清单、无文件/命令副作用）；更新为如实描述。
 - 连续两次 Ctrl+C 强退带裸 traceback：REPL 内首次 Ctrl+C 已捕获为"中断本轮"，二次向上传播时 `cli.main` 未处理 KeyboardInterrupt，直接穿透 `asyncio.run` 打印堆栈。现在安静输出"已中断"并以惯例退出码 130 退出（`cli.py`）。

@@ -3,6 +3,12 @@
 带 SSRF 防护：目标主机（含每一跳重定向）解析出的 IP 若落在
 私网/回环/链路本地/保留段则拒绝——webfetch 是只读工具，plan/build
 模式免确认放行，不设防会被 prompt 注入借道探测内网。
+
+DNS rebinding 防护：校验与连接是两次独立解析，存在 TOCTOU（校验时
+返回公网 IP、连接时被 rebinding 到内网）。实现为"解析即钉死"——
+校验通过的解析结果直接注入 `socket.getaddrinfo`，本次请求的 TCP
+连接使用同一批 IP，不再二次查询 DNS。并发请求经模块级锁串行，
+避免全局 patch 相互覆盖。
 """
 
 from __future__ import annotations
@@ -10,6 +16,8 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import re
+import socket
+import threading
 from urllib.parse import urlsplit
 
 import httpx
@@ -21,6 +29,8 @@ USER_AGENT = "langcode-agent/0.1 (+https://github.com/langcode)"
 
 # 手动跟随的重定向跳数上限（每跳都做内网校验）
 MAX_REDIRECTS = 5
+# DNS pinning 的全局 patch 串行锁（webfetch 并发安全，patch 期间互斥即可）
+_PIN_LOCK = threading.Lock()
 
 
 class WebFetchArgs(pydantic.BaseModel):
@@ -60,11 +70,16 @@ def is_blocked_ip(ip: str) -> bool:
     )
 
 
-async def assert_public_host(url: str) -> None:
-    """校验 URL 目标主机解析出的全部 IP 均为公网地址；否则抛 ValueError。"""
+def _host_of(url: str) -> str:
     host = (urlsplit(url).hostname or "").strip()
     if not host:
         raise ValueError(f"URL 缺少主机名: {url}")
+    return host
+
+
+async def resolve_public_host(url: str) -> list[tuple]:
+    """解析目标主机并校验全部 IP 均为公网；返回校验通过的 addrinfo（供连接钉死复用）。"""
+    host = _host_of(url)
     try:
         infos = await asyncio.get_running_loop().getaddrinfo(host, None)
     except (OSError, ValueError) as exc:
@@ -74,6 +89,32 @@ async def assert_public_host(url: str) -> None:
         raise ValueError(
             f"拒绝访问内网/保留地址 {host} → {', '.join(blocked)}（webfetch 仅允许公网目标）"
         )
+    return infos
+
+
+def pinned_getaddrinfo(host: str, infos: list[tuple], real=socket.getaddrinfo):
+    """构造钉死 DNS 的 getaddrinfo 替身：host 的查询直接返回已校验的解析结果。"""
+
+    def pinned(h, port, *args, **kwargs):
+        if h == host:
+            # 原始 infos 端口为 0，按实际请求端口重建 sockaddr（兼容 IPv6 四元组）
+            return [(f, t, p, cn, (sa[0], port, *sa[2:])) for f, t, p, cn, sa in infos]
+        return real(h, port, *args, **kwargs)
+
+    return pinned
+
+
+async def _send_with_pinned_dns(client: httpx.AsyncClient, request: httpx.Request, url: str) -> httpx.Response:
+    """校验并连接使用同一次解析结果：钉死 DNS 发送单个请求。"""
+    host = _host_of(url)
+    infos = await resolve_public_host(url)
+    real_getaddrinfo = socket.getaddrinfo
+    with _PIN_LOCK:
+        socket.getaddrinfo = pinned_getaddrinfo(host, infos, real_getaddrinfo)
+        try:
+            return await client.send(request, follow_redirects=False)
+        finally:
+            socket.getaddrinfo = real_getaddrinfo
 
 
 async def _run_webfetch(args: dict, ctx: ToolContext) -> str:
@@ -84,12 +125,12 @@ async def _run_webfetch(args: dict, ctx: ToolContext) -> str:
         timeout=30,
         headers={"User-Agent": USER_AGENT},
     ) as client:
-        # 手动跟随重定向：每一跳都重新校验目标，防公网 302 跳内网
+        # 手动跟随重定向：每一跳都重新校验并钉死 DNS，防公网 302 跳内网
         current_url = url
         resp = None
         for _ in range(MAX_REDIRECTS + 1):
-            await assert_public_host(current_url)
-            resp = await client.send(client.build_request("GET", current_url), follow_redirects=False)
+            request = client.build_request("GET", current_url)
+            resp = await _send_with_pinned_dns(client, request, current_url)
             if resp.is_redirect and resp.has_redirect_location:
                 current_url = str(resp.next_request.url)
                 continue
@@ -110,7 +151,7 @@ def webfetch_tool() -> ToolSpec:
         name="webfetch",
         description=(
             "抓取网页/接口内容并转为纯文本返回（自动跟随重定向，仅公网目标，"
-            "内网/回环/链路本地地址被拒绝）。仅 http/https。"
+            "内网/回环/链路本地地址被拒绝，DNS 解析钉死防 rebinding）。仅 http/https。"
         ),
         handler=_run_webfetch,
         args_model=WebFetchArgs,

@@ -298,3 +298,25 @@ async def test_glob_truncation_notice(ctx, tmp_path):
     outcome = await run("glob", create_default_registry(), {"pattern": "*.txt"}, ctx)
     assert outcome.ok and "已截断" in outcome.output
     assert outcome.output.count(".txt") >= 200 and outcome.output.count(".txt") < 251
+
+
+def test_pinned_getaddrinfo_returns_verified_addresses():
+    """DNS 钉死：host 查询直接返回校验过的解析结果并按请求端口重建 sockaddr。"""
+    import socket as socket_mod
+
+    from langcode.tools.webfetch import pinned_getaddrinfo
+
+    infos = socket_mod.getaddrinfo("localhost", None)
+    pinned = pinned_getaddrinfo("localhost", infos)
+    for _family, _type, _proto, _cn, sockaddr in pinned("localhost", 8443):
+        assert sockaddr[1] == 8443
+    # 其他 host 透传给真实 getaddrinfo（注入 stub 避免 DNS 依赖）
+    calls = []
+
+    def fake_real(h, port, *args, **kwargs):
+        calls.append((h, port))
+        return [("SENTINEL",)]
+
+    pinned2 = pinned_getaddrinfo("localhost", infos, real=fake_real)
+    assert pinned2("example.org", 80) == [("SENTINEL",)]
+    assert calls == [("example.org", 80)]
