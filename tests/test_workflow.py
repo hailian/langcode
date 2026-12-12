@@ -440,3 +440,16 @@ async def test_engine_fanout_capped_by_max_items(engine_env):
     result = await engine.run(wf, {}, ctx)
     assert len(calls) == 2  # 只派发前 2 项
     assert "超过上限 2" in result.get("fan")
+
+
+async def test_engine_serializes_approval_broker(engine_env):
+    """engine 把 broker 包上串行壳并下发给子代理（command 与 agent 步骤共用一条审批通道）。"""
+    from langcode.permission.broker import AllowAllBroker, DenyAllBroker, SerializedApprovalBroker
+
+    config, registry, profiles, tmp_path, ctx = engine_env
+    engine = WorkflowEngine(config, registry, profiles, tmp_path, approval_broker=AllowAllBroker())
+    assert isinstance(engine.approval_broker, SerializedApprovalBroker)
+    # 无 broker 时退化为全拒，同样走串行壳
+    engine2 = WorkflowEngine(config, registry, profiles, tmp_path)
+    assert isinstance(engine2.approval_broker, SerializedApprovalBroker)
+    assert isinstance(engine2.approval_broker._inner, DenyAllBroker)

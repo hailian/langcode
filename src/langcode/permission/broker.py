@@ -51,3 +51,19 @@ class DenyAllBroker:
 
     async def request_approval(self, tool_name: str, args: dict[str, Any], reason: str) -> str:
         return "deny"
+
+
+class SerializedApprovalBroker:
+    """把并发审批串行化：同一时刻只弹一个确认。
+
+    workflow fan-out 等并发路径上多项同时需要确认时，裸 broker 会并发
+    弹出多个交互提示、竞争终端 stdin；包一层互斥锁逐个问。
+    """
+
+    def __init__(self, inner: ApprovalBroker) -> None:
+        self._inner = inner
+        self._lock = asyncio.Lock()
+
+    async def request_approval(self, tool_name: str, args: dict[str, Any], reason: str) -> str:
+        async with self._lock:
+            return await self._inner.request_approval(tool_name, args, reason)

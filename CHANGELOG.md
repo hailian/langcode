@@ -13,6 +13,7 @@
 
 ### Fixed
 
+- workflow fan-out 并发审批互踩：`parallel_for` 各项经 gather 并发执行，多项同时需要确认时会并发调用 `InteractiveApprovalBroker`（多个 rich Confirm 在线程中同时打印、竞争 stdin），REPL 下确认弹层交错、输入归属不明。新增 `SerializedApprovalBroker` 互斥壳，workflow 引擎统一包壳后下发——command 步骤闸门与子代理派发共用同一条串行审批通道，同一时刻只弹一个确认（`permission/broker.py`、`workflow/engine.py`）。
 - REPL 工具输出渲染吞富文本标记：工具参数/输出被内插进带 rich 标记的格式串后 `console.print`，输出中的 `[stderr]`、`[exit code: N]`、`[ -x f ]` 等被当作 markup 标签静默吞掉（verbose 与非 verbose 分支实测均丢字），bash 输出的 stderr 标头与退出码在终端不可见。现在标记只用于 `✓/✗` 前缀行，参数与正文一律 `markup=False` 打印（`repl/renderer.py`）。
 - 权限元字符防护漏 `${` 参数展开：`SHELL_META_CHARS` 已覆盖 `$(`、反引号、重定向等，但 `${` 缺失——`bash:git *` 这类前缀规则实测仍放行 `git status ${HOME}`，展开结果可携带任意命令片段借道放大授权。`${` 已补入元字符列表（进程替换 `<(` 由既有 `<` 覆盖），测试补充对应用例（`permission/rules.py`）。
 - CI 冒烟步骤必失败：`smoke.sh` 硬编码 `$ROOT/.venv/bin/langcode`，而 CI 直接 `pip install -e ".[dev]"` 装进系统解释器、不建 `.venv`，冒烟关卡必然找不到入口。现在优先用项目 `.venv`，缺失时回退 PATH 中的 `langcode` 命令（`scripts/smoke.sh`）。

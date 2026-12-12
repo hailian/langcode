@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from langcode.config.models import langcodeConfig
-from langcode.permission.broker import DenyAllBroker
+from langcode.permission.broker import DenyAllBroker, SerializedApprovalBroker
 from langcode.permission.pipeline import PermissionGate
 from langcode.permission.service import PermissionService
 from langcode.subagent.profile import AgentProfile
@@ -83,10 +83,12 @@ class WorkflowEngine:
         self.parent_mode = parent_mode
         self.model_factory = model_factory
         self.on_step_event = on_step_event
-        # command 步骤与子代理一样过权限闸门：无 broker 时退化为全拒（宁拒勿放）
-        broker = approval_broker or DenyAllBroker()
+        # command 步骤与子代理一样过权限闸门：无 broker 时退化为全拒（宁拒勿放）；
+        # broker 包串行壳——fan-out 并发项同时需要确认时逐个弹层，避免交互提示互踩
+        raw_broker = approval_broker or DenyAllBroker()
+        self.approval_broker = SerializedApprovalBroker(raw_broker)
         service = PermissionService(config=config.permission, mode=parent_mode)
-        self.gate = PermissionGate(service, broker).check
+        self.gate = PermissionGate(service, self.approval_broker).check
 
     async def _emit(self, kind: str, payload: dict[str, Any]) -> None:
         if self.on_step_event:

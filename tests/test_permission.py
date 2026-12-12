@@ -273,3 +273,28 @@ def test_plan_mode_allows_todo_write(registry):
     assert service.check(_spec_of(registry, "todo_write"), {"todos": []}).decision == PermissionDecision.ALLOW
     # 真正的写操作仍被拒绝
     assert service.check(_spec_of(registry, "write_file"), {"file_path": "a", "content": "b"}).decision == PermissionDecision.DENY
+
+
+async def test_serialized_broker_runs_one_at_a_time():
+    """并发审批串行化：同一时刻只有一个确认在途（fan-out 多项同时问不再互踩）。"""
+    import asyncio
+
+    from langcode.permission.broker import SerializedApprovalBroker
+
+    class SlowBroker:
+        def __init__(self):
+            self.active = 0
+            self.max_active = 0
+
+        async def request_approval(self, tool_name, args, reason):
+            self.active += 1
+            self.max_active = max(self.max_active, self.active)
+            await asyncio.sleep(0.01)
+            self.active -= 1
+            return "allow"
+
+    inner = SlowBroker()
+    broker = SerializedApprovalBroker(inner)
+    answers = await asyncio.gather(*[broker.request_approval("bash", {}, "r") for _ in range(5)])
+    assert answers == ["allow"] * 5
+    assert inner.max_active == 1
