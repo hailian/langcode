@@ -353,3 +353,14 @@ def test_cli_sessions_rm_deletes_session(monkeypatch, tmp_path, capsys):
     args_bad = cli.build_parser().parse_args(["sessions", "rm", "zzzz"])
     assert cli._run(args_bad) == 2
     store.close()
+
+
+def test_cli_double_ctrl_c_exits_quietly(monkeypatch):
+    """二次 Ctrl+C 强退：main 捕获 KeyboardInterrupt，安静退出码 130 而非裸 traceback。"""
+    from langcode import cli
+
+    def raise_interrupt(_args):
+        raise KeyboardInterrupt()
+
+    monkeypatch.setattr(cli, "_run", raise_interrupt)
+    assert cli.main(["-p", "x"]) == 130

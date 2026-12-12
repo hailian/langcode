@@ -143,6 +143,9 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(f"工作目录不存在: {args.cwd}")
     try:
         return _run(args)
+    except KeyboardInterrupt:  # 二次 Ctrl+C 强退（首次已被 REPL 捕获为"中断本轮"）
+        print("\n已中断（Ctrl+C）")
+        return 130
     except RuntimeError as exc:  # 配置类错误（缺 key 等）
         print(f"错误: {exc}", file=sys.stderr)
         return 2

@@ -13,6 +13,7 @@
 
 ### Fixed
 
+- 连续两次 Ctrl+C 强退带裸 traceback：REPL 内首次 Ctrl+C 已捕获为"中断本轮"，二次向上传播时 `cli.main` 未处理 KeyboardInterrupt，直接穿透 `asyncio.run` 打印堆栈。现在安静输出"已中断"并以惯例退出码 130 退出（`cli.py`）。
 - `depends_on` 自依赖静默忽略：拓扑排序实现显式跳过 `dep == step.id`，步骤声明 `depends_on: [自身]` 能通过校验并照常执行，依赖语义无声丢失。现在加载期报错（`workflow/schema.py`）。
 - glob/grep 权限规则主体错位：`subject_of` 按固定键序取 `path` 优先于 `pattern`，而搜索类工具的主参数是 `pattern`——`glob:*.py` 这类规则实际拿目录 path 对比、永不按预期命中。`subject_of` 改为按工具选择主参数键序（glob/grep 先 `pattern` 后 `path`），其余工具不变（`permission/rules.py`）。
 - `critical_bash_patterns` 子串误报：单词模式（`halt`、`reboot` 等）按无词边界的子串匹配，yolo 下 `echo halted` 实测触发 always-ask——误报方向安全但削弱 yolo 可用性、诱导用户无脑确认。单词模式改为词边界匹配（`halt` 命中裸命令/独立词、不误报 `halted`），含空白的短语模式（`rm -rf /`）保持子串匹配，配置注释同步说明语义（`permission/service.py`、`config/models.py`）。
