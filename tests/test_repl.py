@@ -425,6 +425,51 @@ async def test_esc_watch_degrades_without_termios(app, monkeypatch):
     target.cancel()
 
 
+async def test_stop_hook_continue_without_context_triggers_extra_round(tmp_path, monkeypatch):
+    """Stop hook 只声明 continue:true（无 additionalContext）也应触发补充轮：
+    此前 continue 与 context 隐式绑定，只 continue 的 hook 永远不生效。"""
+
+    from langchain_core.messages import AIMessage
+    from rich.console import Console
+
+    from langcode.config.models import langcodeConfig
+    from langcode.hooks.runner import HookOutcome
+    from langcode.repl.app import REPLApp
+
+    config = langcodeConfig(provider={"mock": True}, session={"store_path": str(tmp_path / "s.db")})
+    app = REPLApp(config, working_dir=tmp_path, console=Console(record=True, width=100))
+    try:
+        await app._ensure_session()
+        calls: list[str] = []
+        real_run = app.runner.run
+
+        async def recording_run(text, callbacks=None, history=None, multimodal_content=None):
+            calls.append(text)
+            return await real_run(text, callbacks, history=history, multimodal_content=multimodal_content)
+
+        monkeypatch.setattr(app.runner, "run", recording_run)
+        outcomes = iter([
+            HookOutcome(continue_turn=True),  # 无 additionalContext
+            HookOutcome(),  # 第二轮结束：不再继续
+        ])
+
+        async def fake_run_event(event, payload):
+            if event == "Stop":
+                return next(outcomes)
+            return HookOutcome()
+
+        monkeypatch.setattr(app.hooks, "run_event", fake_run_event)
+        monkeypatch.setattr(app.hooks, "is_enabled", lambda: True)
+
+        final = await app.process_input("做点事")
+        assert isinstance(final, AIMessage)
+        assert len(calls) == 2  # 原始输入 + 补充轮
+        assert calls[0] == "做点事"
+        assert "请继续完成剩余工作" in calls[1]  # 通用续跑指令
+    finally:
+        await app.aclose()
+
+
 def test_renderer_error_info_preserve_markup_like_text():
     """error/info 的消息文本含 [Errno 2] 等不被当 rich 标记吞掉（与工具输出同防线）。"""
     from langcode.repl.renderer import Renderer

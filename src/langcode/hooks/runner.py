@@ -7,6 +7,9 @@
     "hookSpecificOutput": {"additionalContext": str, "permissionDecision": "deny|allow"}}
 - 非 JSON stdout / 超时 / 非 2 非 0 退出码记录为失败，不中断主流程
 - matcher 为正则，匹配事件的主体（工具名 / prompt / 来源）
+- Stop 事件：`"continue": true` 即请求补充一轮；附带
+  hookSpecificOutput.additionalContext 时作为补充轮的注入上下文，
+  未附带则用通用续跑指令（continue 与 context 相互独立，不隐式绑定）
 """
 
 from __future__ import annotations

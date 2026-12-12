@@ -12,6 +12,7 @@
 
 ### Fixed
 
+- Stop hook 补充轮的隐式耦合：触发条件此前要求 `continue_turn and additional_context` 同时成立——只声明 `"continue": true` 的 hook 永远不触发补充轮；该语义未体现在字段命名也未写入 docstring。现在 `continue_turn` 单独即触发；有 additionalContext 用之，没有则给通用续跑指令（「请继续完成剩余工作」）。hooks 模块 docstring 补充 Stop 语义说明。补 REPL 级集成回归测试（continue 无 context 触发补充轮、注入通用指令）（`repl/app.py`、`hooks/runner.py`、`tests/test_repl.py`）。
 - todo 清单实际跨会话残留，与 docstring 相反：`/new`、`/resume` 只 pop `read_state`，`todo_store` 从不清空——旧会话清单串台误导新会话的模型，`tools/todo.py` 声称「重启/换会话即清空」不成立。现在两处会话切换一并重置 `todo_store`。补回归测试锁定 `/new` 与 `/resume` 后清单为空（`repl/app.py`、`tests/test_session.py`）。
 - CLI `sessions` 子命令硬编码默认库路径：`SessionStore()` 与 `delete_thread_data(None, …)` 均无视 `session.store_path` 配置——自定义存储时 CLI 列表/删除与 REPL 操作两套库，`sessions rm` 可能删错目标。现在与 REPL 同源：配置的 store_path 透传给元数据存储与检查点清理（缺省仍回落 `~/.langcode/state/`）。补回归测试：配置路径同时透传两处（`cli.py`、`tests/test_session.py`）。
 - MCP JSON schema → pydantic 转换过浅：只映射顶层原始类型——嵌套 object 塌缩成 dict、array 丢元素类型；「required 但带 default」被降级为 `类型 | None`，下发模型的参数 schema 失真（模型可合法传 null）。现在 `_annotation_of` 递归展开：嵌套 object 生成嵌套 pydantic 模型（内部必填/类型语义保留）、array 递归取元素类型；required+default 保留真实类型与默认值；无 properties 的 object 与无法表达的组合类型（anyOf 等）仍回退 dict/str 保守处理。补嵌套/数组/必填默认值回归测试（`mcp_client.py`、`tests/test_mcp.py`）。

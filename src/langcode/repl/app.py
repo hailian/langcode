@@ -829,8 +829,12 @@ class REPLApp:
                 "Stop", {"reason": "turn_completed", "final": str(final.content)[:400]}
             )
             self._log_hook_failures(stop)
-            if stop.continue_turn and stop.additional_context:
-                extra = "\n\n".join(stop.additional_context)
+            if stop.continue_turn:
+                # continue: true 即触发补充轮；有 additionalContext 用之，
+                # 没有则给通用续跑指令（continue 与 context 不再隐式绑定）
+                extra = "\n\n".join(stop.additional_context) if stop.additional_context else (
+                    "（Stop hook 请求补充一轮：请继续完成剩余工作，若任务已完成请说明状态）"
+                )
                 self.renderer.info("Stop hook 请求补充一轮")
                 final = await self._run_turn(
                     self.runner.run(extra, self.build_callbacks(), history=self.history)
