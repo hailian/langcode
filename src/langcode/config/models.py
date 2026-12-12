@@ -110,7 +110,10 @@ class McpServerConfig(BaseModel):
     url: str | None = None
     headers: dict[str, str] = Field(default_factory=dict)
     enabled: bool = True
+    # 连接/发现超时
     timeout_ms: int = 30_000
+    # 单次工具调用超时（长任务 server 可调大）
+    tool_timeout_ms: int = 120_000
 
 
 class McpConfig(BaseModel):

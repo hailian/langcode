@@ -140,5 +140,25 @@ class McpManager:
         return ordered
 
     async def aclose(self) -> None:
+        """释放 client 引用并尽力关闭底层连接。
+
+        langchain-mcp-adapters ≥0.2 按"每次工具调用新建会话、用完即关"管理
+        stdio/http 连接，client 本身不持有持久会话；对旧版可能持有持久
+        session/子进程的实现，尽力调用其 aclose/close，避免进程残留。
+        """
+        import inspect
+
+        for client in self._clients.values():
+            for closer_name in ("aclose", "close"):
+                closer = getattr(client, closer_name, None)
+                if closer is None:
+                    continue
+                try:
+                    result = closer()
+                    if inspect.isawaitable(result):
+                        await result
+                except Exception:  # noqa: BLE001 —— 退出清理尽力而为
+                    pass
+                break
         self._clients = {}
         self._tools = {}

@@ -190,3 +190,47 @@ async def test_repl_mcp_lifecycle(tmp_path, server_cfg):
         assert "math" in out and "已连接" in out
     finally:
         await app.aclose()
+
+
+async def test_repl_mcp_tool_metadata_conservative(tmp_path, server_cfg):
+    """MCP 工具元数据按保守上限声明：非并发安全、SYSTEM 范围、server 级调用超时。"""
+    from rich.console import Console
+
+    from langcode.repl.app import REPLApp
+
+    server_cfg.tool_timeout_ms = 7_500
+    config = langcodeConfig(
+        provider={"mock": True},
+        session={"store_path": str(tmp_path / "s.sqlite3")},
+        mcp={"enabled": True, "servers": {"math": server_cfg.model_dump()}},
+    )
+    app = REPLApp(config, working_dir=tmp_path, console=Console(record=True, width=100))
+    try:
+        await app._ensure_session()
+        spec = app.registry.get("mcp__math__add")
+        assert spec is not None
+        assert not spec.concurrent_safe
+        assert spec.side_effect_scope.value == "system"
+        assert spec.timeout_ms == 7_500
+    finally:
+        await app.aclose()
+
+
+async def test_mcp_aclose_tolerates_legacy_clients(tmp_path, server_cfg):
+    """aclose 对持有持久会话的旧版 client 尽力调用 aclose/close，不抛错。"""
+    config = McpConfig(enabled=True, servers={"math": server_cfg})
+    manager = McpManager(config, tmp_path)
+    await manager.connect()
+
+    class LegacyClient:
+        def __init__(self):
+            self.closed = False
+
+        async def aclose(self):
+            self.closed = True
+
+    legacy = LegacyClient()
+    manager._clients["legacy"] = legacy
+    await manager.aclose()
+    assert legacy.closed
+    assert manager._clients == {} and manager._tools == {}

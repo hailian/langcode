@@ -167,7 +167,12 @@ class REPLApp:
         self._session_ready = True
 
     def _register_mcp_tools(self) -> None:
-        """把 MCP 工具桥接为 ToolSpec 注册（mcp__<server>__<tool> 命名）。"""
+        """把 MCP 工具桥接为 ToolSpec 注册（mcp__<server>__<tool> 命名）。
+
+        MCP 工具的副作用对本地不可知，元数据按保守上限声明：非并发安全、
+        SYSTEM 副作用范围（edit 模式下仍需确认）；调用超时用 server 级
+        `tool_timeout_ms` 配置。
+        """
         import pydantic
 
         from langcode.mcp_client import json_schema_to_model
@@ -177,6 +182,8 @@ class REPLApp:
             spec_name = f"mcp__{server}__{tool.name}"
             if self.registry.get(spec_name) is not None:
                 continue
+            server_cfg = self.mcp.config.servers.get(server)
+            tool_timeout_ms = server_cfg.tool_timeout_ms if server_cfg is not None else 120_000
             args_schema = getattr(tool, "args_schema", None)
             if isinstance(args_schema, dict):
                 args_schema = json_schema_to_model(spec_name, args_schema)
@@ -199,10 +206,10 @@ class REPLApp:
                     handler=_make_handler(tool),
                     args_model=args_schema,
                     read_only=False,
-                    concurrent_safe=True,
+                    concurrent_safe=False,
                     risk_level=RiskLevel.MEDIUM,
-                    side_effect_scope=SideEffectScope.NETWORK,
-                    timeout_ms=60_000,
+                    side_effect_scope=SideEffectScope.SYSTEM,
+                    timeout_ms=tool_timeout_ms,
                 )
             )
 
