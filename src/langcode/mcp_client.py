@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 from dataclasses import dataclass
 from pathlib import Path
@@ -146,7 +147,11 @@ class McpManager:
             try:
                 client = MultiServerMCPClient({name: connection})
                 try:
-                    tools = await client.get_tools()
+                    # 连接/发现超时接线（此前 timeout_ms 是死配置）：
+                    # get_tools 失败路径先关闭已构造的 client 再降级
+                    tools = await asyncio.wait_for(
+                        client.get_tools(), timeout=server.timeout_ms / 1000
+                    )
                 except BaseException:
                     # 连接失败也必须关闭已构造的 client：stdio 会话/子进程可能已启动，
                     # 不入 _clients 意味着 aclose 永远关不到它（进程/连接泄漏）
@@ -155,6 +160,10 @@ class McpManager:
                 self._clients[name] = client
                 self._tools[name] = tools
                 self._status[name] = McpServerStatus(name, server.type, True, tool_count=len(tools))
+            except asyncio.TimeoutError:
+                self._status[name] = McpServerStatus(
+                    name, server.type, False, error=f"连接超时（>{server.timeout_ms}ms）"
+                )
             except Exception as exc:  # noqa: BLE001 —— 单 server 失败不影响整体
                 self._status[name] = McpServerStatus(
                     name, server.type, False, error=f"{type(exc).__name__}: {exc}"
