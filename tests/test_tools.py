@@ -155,6 +155,23 @@ async def test_bash_strips_credential_env(monkeypatch, ctx, tmp_path):
     assert env["PLAIN_VAR"] == "keep-me"
 
 
+async def test_bash_cancelled_kills_process_group(ctx):
+    """运行中取消（Ctrl+C 语义）时按进程组回收，不留孤儿进程。"""
+    import asyncio
+    import subprocess
+
+    from langcode.tools.bash import _run_bash
+
+    task = asyncio.create_task(_run_bash({"command": "sleep 30", "timeout_ms": 600_000}, ctx))
+    await asyncio.sleep(0.5)  # 等进程组起来
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    # 确认 sleep 子进程已被回收（无孤儿残留）
+    result = subprocess.run(["pgrep", "-f", "sleep 30"], capture_output=True, text=True, timeout=10)
+    assert not result.stdout.strip(), f"取消后仍有孤儿进程: {result.stdout}"
+
+
 async def test_glob_matches_recursively(ctx, tmp_path):
     (tmp_path / "src").mkdir()
     (tmp_path / "src" / "mod.py").write_text("x = 1\n", encoding="utf-8")

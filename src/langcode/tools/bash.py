@@ -67,6 +67,14 @@ async def _run_bash(args: dict, ctx) -> str:
         _kill_process_tree(proc)
         await proc.wait()
         raise TimeoutError(f"命令超时（>{args['timeout_ms']}ms）：{args['command']}") from None
+    except asyncio.CancelledError:
+        # 运行中取消（Ctrl+C）：进程组一并回收，避免后台子进程成孤儿继续跑
+        _kill_process_tree(proc)
+        try:
+            await proc.wait()
+        except Exception:  # noqa: BLE001 —— 取消上下文中等待失败不掩盖原始取消
+            pass
+        raise
     parts = []
     if stdout:
         parts.append(stdout.decode("utf-8", errors="replace"))
