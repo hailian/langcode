@@ -85,6 +85,37 @@ async def test_failed_server_isolated(tmp_path):
     await manager.aclose()
 
 
+def test_json_schema_to_model_nested_and_required_default():
+    """schema 转换递归展开：嵌套 object 生成嵌套模型、array 保元素类型、
+    required+default 保留真实类型（不再降级 Optional）。"""
+    from pydantic import ValidationError
+
+    from langcode.mcp_client import json_schema_to_model
+
+    schema = {
+        "type": "object",
+        "properties": {
+            "name": {"type": "string", "description": "名称"},
+            "opts": {
+                "type": "object",
+                "properties": {"retries": {"type": "integer"}},
+                "required": ["retries"],
+            },
+            "tags": {"type": "array", "items": {"type": "string"}},
+            "forced": {"type": "integer", "default": 3},
+        },
+        "required": ["name", "opts", "forced"],
+    }
+    model = json_schema_to_model("Demo", schema)
+    inst = model(name="n", opts={"retries": 1})  # forced 省略 → 默认 3（类型仍为 int）
+    assert inst.forced == 3 and isinstance(inst.forced, int)
+    with pytest.raises(ValidationError):
+        model(name="n", forced=1)  # 缺 opts（必填）
+    ok = model(name="n", forced=1, opts={"retries": "5"}, tags=["a", "b"])
+    assert ok.opts.retries == 5 and isinstance(ok.opts.retries, int)  # 嵌套模型校验+转型
+    assert ok.tags == ["a", "b"]
+
+
 async def test_failed_connect_closes_client(tmp_path, monkeypatch):
     """get_tools 失败时已构造的 client 必须被关闭（否则 stdio 子进程/会话泄漏，
     aclose 永远关不到未入册的 client）。"""

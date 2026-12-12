@@ -17,27 +17,58 @@ _TYPE_MAP = {
     "integer": int,
     "number": float,
     "boolean": bool,
-    "array": list,
-    "object": dict,
 }
 
 
-def json_schema_to_model(name: str, schema: dict) -> type:
-    """把 MCP 工具的 JSON schema 转为 pydantic 模型（供 ToolSpec 校验与 bind_tools）。"""
+def _annotation_of(name: str, meta: dict) -> type:
+    """JSON schema 片段 → pydantic 类型注解（object/array 递归展开）。"""
+    schema_type = meta.get("type")
+    if schema_type == "array":
+        items = meta.get("items") if isinstance(meta.get("items"), dict) else {}
+        return list[_annotation_of(name, items)]
+    if schema_type == "object" and isinstance(meta.get("properties"), dict):
+        # 嵌套对象：生成嵌套 pydantic 模型（塌缩成 dict 会丢失内部结构与必填语义）
+        import pydantic
+
+        nested_fields = _fields_from_properties(f"{name}_", meta["properties"], meta.get("required") or [])
+        if not nested_fields:
+            return dict
+        return pydantic.create_model(f"{name}_Nested", **nested_fields)
+    return _TYPE_MAP.get(schema_type, str)
+
+
+def _fields_from_properties(prefix: str, properties: dict, required: list[str]) -> dict[str, tuple]:
+    """properties + required → pydantic 字段表。
+
+    required 且带 default：保留真实类型（非 | None）+ 默认值——旧实现降级为
+    Optional 类型，下发模型的参数 schema 失真（模型可传 null）。
+    """
     import pydantic
 
-    properties = schema.get("properties") or {}
-    required = set(schema.get("required") or [])
     fields: dict[str, tuple] = {}
     for prop, meta in properties.items():
         meta = meta if isinstance(meta, dict) else {}
-        py_type = _TYPE_MAP.get(meta.get("type", "string"), str)
+        py_type = _annotation_of(f"{prefix}{prop}", meta)
         description = meta.get("description", "")
-        default = meta.get("default")
-        if prop in required and default is None:
-            fields[prop] = (py_type, pydantic.Field(..., description=description))
+        if prop in required:
+            if "default" in meta:
+                fields[prop] = (py_type, pydantic.Field(default=meta["default"], description=description))
+            else:
+                fields[prop] = (py_type, pydantic.Field(..., description=description))
         else:
-            fields[prop] = (py_type | None, pydantic.Field(default=default, description=description))
+            fields[prop] = (py_type | None, pydantic.Field(default=meta.get("default"), description=description))
+    return fields
+
+
+def json_schema_to_model(name: str, schema: dict) -> type:
+    """把 MCP 工具的 JSON schema 转为 pydantic 模型（供 ToolSpec 校验与 bind_tools）。
+
+    支持嵌套 object（递归生成嵌套模型）与 array 元素类型；仅顶层原始类型
+    映射无法表达的（如 anyOf/oneOf 组合）回退为 str/dict 保守处理。
+    """
+    import pydantic
+
+    fields = _fields_from_properties(f"{name}_", schema.get("properties") or {}, schema.get("required") or [])
     if not fields:
         fields["payload"] = (dict | None, pydantic.Field(default=None, description="自由参数"))
     return pydantic.create_model(f"{name}_Args", **fields)
