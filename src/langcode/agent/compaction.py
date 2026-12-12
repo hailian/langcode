@@ -26,13 +26,33 @@ SUMMARY_PROMPT = """\
 
 
 def estimate_tokens(text: str) -> int:
-    """单段文本 token 估算；tiktoken 缺省时用字符启发式（中文约 1 token/字，英文约 0.25/字）。"""
+    """单段文本 token 估算；tiktoken 缺省时用字符启发式。
+
+    启发式与常见 tokenizer 的量级对齐：CJK 字符约 1 token/字，
+    其他字符（拉丁/空白/标点）约 0.25 token/字（4 字符 ≈ 1 token）。
+    旧实现 len//2 对中文低估约 2~3 倍，会导致 auto compact 触发过晚、撞上窗口上限。
+    """
     try:
         import tiktoken
 
         return max(1, len(tiktoken.get_encoding("cl100k_base").encode(text)))
     except Exception:  # noqa: BLE001 —— 可选依赖缺失或编码表不可用时降级
-        return max(1, len(text) // 2)
+        return max(1, _heuristic_tokens(text))
+
+
+_CJK_RANGES = (
+    (0x2E80, 0x9FFF),  # CJK 部首扩展 → 统一表意文字
+    (0x3000, 0x303F),  # CJK 标点
+    (0xF900, 0xFAFF),  # 兼容表意文字
+    (0xFF00, 0xFFEF),  # 全角字符
+    (0x20000, 0x2FA1F),  # 扩展 B~F
+)
+
+
+def _heuristic_tokens(text: str) -> int:
+    cjk = sum(1 for ch in text if any(lo <= ord(ch) <= hi for lo, hi in _CJK_RANGES))
+    other = len(text) - cjk
+    return cjk + (other + 3) // 4
 
 
 def _message_tokens(message: BaseMessage) -> int:
@@ -48,11 +68,15 @@ def count_message_tokens(messages: list[BaseMessage]) -> int:
     return sum(_message_tokens(m) for m in messages) + 64
 
 
-def should_auto_compact(messages: list[BaseMessage], config: CompactionConfig) -> bool:
-    """上下文超出 (窗口 - 缓冲 - 输出预留) 时触发压缩。"""
+def should_auto_compact(messages: list[BaseMessage], config: CompactionConfig, overhead_tokens: int = 0) -> bool:
+    """上下文超出 (窗口 - 缓冲 - 输出预留 - 额外开销) 时触发压缩。
+
+    overhead_tokens 计入系统提示词等不随消息持久化、但每次请求都会
+    占用窗口的内容，避免预算虚高、压缩触发过晚。
+    """
     if not config.enabled:
         return False
-    budget = config.context_window_tokens - config.buffer_tokens - config.reserve_output_tokens
+    budget = config.context_window_tokens - config.buffer_tokens - config.reserve_output_tokens - overhead_tokens
     return count_message_tokens(messages) > budget
 
 
@@ -108,12 +132,14 @@ async def apply_auto_compact(
     model: BaseChatModel,
     messages: list[BaseMessage],
     config: CompactionConfig,
+    overhead_tokens: int = 0,
 ) -> dict | None:
     """执行 auto compact，返回要合并进状态的消息增量（RemoveMessage + 摘要）。
 
+    overhead_tokens：系统提示词等固定窗口开销，计入触发判断。
     返回 None 表示无需压缩或无旧段可压缩。
     """
-    if not should_auto_compact(messages, config):
+    if not should_auto_compact(messages, config, overhead_tokens):
         return None
     old, recent = split_for_compaction(messages, config.keep_recent_messages)
     if not old:

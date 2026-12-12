@@ -21,6 +21,27 @@ def test_estimate_tokens_fallback():
     assert estimate_tokens("") >= 1
 
 
+def test_estimate_tokens_heuristic_cjk_aware():
+    """无 tiktoken 时的启发式：CJK 约 1 token/字，拉丁约 0.25 token/字。"""
+    from langcode.agent.compaction import _heuristic_tokens
+
+    assert _heuristic_tokens("你好世界") == 4  # 旧实现 len//2 会低估成 2
+    assert _heuristic_tokens("abcdefgh") == 2  # 8 拉丁字符 ≈ 2 token
+    # 混合文本：CJK 计字数，其余向上取整除 4（"world" 5 字符 → 2）
+    assert _heuristic_tokens("你好world你好") == 4 + 2
+    # 中文长文本不再被系统性低估（对比旧 len//2）
+    text = "这是一段中文内容" * 100
+    assert _heuristic_tokens(text) >= len(text) * 0.9
+
+
+def test_should_auto_compact_counts_overhead():
+    """系统提示词等固定开销计入预算：小消息 + 大开销也要触发压缩。"""
+    config = CompactionConfig(context_window_tokens=1000, buffer_tokens=100, reserve_output_tokens=100)
+    small = [HumanMessage(content="hi")]
+    assert not should_auto_compact(small, config)
+    assert should_auto_compact(small, config, overhead_tokens=1500)
+
+
 def test_count_message_tokens():
     messages = [HumanMessage(content="a" * 200), AIMessage(content="b" * 100)]
     total = count_message_tokens(messages)

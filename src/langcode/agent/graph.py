@@ -50,7 +50,7 @@ def build_agent_graph(
     compaction_model 用于摘要生成，缺省复用主模型（生产可配更便宜的模型）。
     system_prefix 前置身份提示词（子代理 profile），并进系统提示词组装。
     """
-    from langcode.agent.compaction import apply_auto_compact, compacted_view
+    from langcode.agent.compaction import apply_auto_compact, compacted_view, estimate_tokens
 
     compaction_model = compaction_model or model
 
@@ -66,10 +66,23 @@ def build_agent_graph(
                 "turns": state.get("turns", 0),
             }
         messages = list(state["messages"])
+        system = SystemMessage(
+            content=build_system_prompt(
+                ctx.working_dir,
+                getattr(model, "model_name", "unknown"),
+                system_prefix=system_prefix,
+                agent_catalog=agent_catalog,
+                skill_catalog=skill_catalog,
+            )
+        )
         # auto compact：上下文逼近窗口时用摘要替换旧消息（RemoveMessage 持久化删除）
+        # 系统提示词每次请求都占窗口但不随消息持久化，作为固定开销计入触发判断
         compact_delta: dict[str, Any] | None = None
         if compaction_config is not None:
-            compact_delta = await apply_auto_compact(compaction_model, messages, compaction_config)
+            overhead = estimate_tokens(system.content)
+            compact_delta = await apply_auto_compact(
+                compaction_model, messages, compaction_config, overhead_tokens=overhead
+            )
             if compact_delta is not None:
                 # 摘要消息在增量里；本轮发模型用压缩后的视图
                 from langcode.agent.compaction import split_for_compaction
@@ -80,15 +93,6 @@ def build_agent_graph(
         # microcompact：视图级裁剪旧工具结果（不改持久状态）
         if compaction_config is not None:
             messages = compacted_view(messages, compaction_config)
-        system = SystemMessage(
-            content=build_system_prompt(
-                ctx.working_dir,
-                getattr(model, "model_name", "unknown"),
-                system_prefix=system_prefix,
-                agent_catalog=agent_catalog,
-                skill_catalog=skill_catalog,
-            )
-        )
         if not messages or not isinstance(messages[0], SystemMessage):
             messages = [system, *messages]
         response = await model_with_tools.ainvoke(messages)
