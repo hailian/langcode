@@ -225,9 +225,12 @@ class WorkflowEngine:
         # 汇总报告写文件：优先 output_step 指定，否则最后一个 agent 步骤
         if workflow.output_file:
             if workflow.output_step:
-                report = result.get(workflow.output_step)
-                if workflow.output_step not in result.outputs:
-                    raise ValueError(f"output_step 引用了不存在的步骤: {workflow.output_step}")
+                if workflow.output_step in result.skipped:
+                    # 步骤被 skip_if_empty / 空 fan-out 合法跳过：写说明而非把「跳过」
+                    # 当「不存在」崩掉整个 run（存在性已在加载期校验）
+                    report = f"（output_step 指向的步骤 {workflow.output_step} 被条件跳过，无输出）"
+                else:
+                    report = result.get(workflow.output_step)
             else:
                 agent_steps = [s.id for s in workflow.steps if s.type == "agent" and s.id in result.outputs]
                 report = result.get(agent_steps[-1]) if agent_steps else result.final_report

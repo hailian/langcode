@@ -253,6 +253,30 @@ async def test_engine_skip_if_empty(engine_env):
     assert result.get("final") == "x"
 
 
+async def test_engine_skipped_output_step_writes_note_not_crash(engine_env):
+    """output_step 指向被跳过的步骤：写说明并正常收场，而非把「跳过」当「不存在」崩掉。"""
+    config, registry, profiles, tmp_path, ctx = engine_env
+    engine = WorkflowEngine(
+        config, registry, profiles, tmp_path,
+        model_factory=lambda p: MockModel.reply("x"),
+        approval_broker=AllowAllBroker(),
+    )
+    wf = WorkflowDef.model_validate(
+        _wf_dict(
+            [
+                {"id": "findings", "type": "command", "command": "printf ''"},
+                {"id": "review", "type": "agent", "prompt": "复核", "skip_if_empty": "findings"},
+            ],
+            output_file="report.md",
+            output_step="review",
+        )
+    )
+    result = await engine.run(wf, {}, ctx)  # 此前在此抛 ValueError
+    assert "review" in result.skipped
+    written = (tmp_path / "report.md").read_text(encoding="utf-8")
+    assert "被条件跳过" in written
+
+
 async def test_engine_command_step_requires_permission(engine_env):
     """command 步骤必须过权限闸门：build+全拒 broker 拒绝执行；yolo 放行。"""
     config, registry, profiles, tmp_path, ctx = engine_env
