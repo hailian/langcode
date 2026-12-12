@@ -151,6 +151,11 @@ class WorkflowEngine:
                     result.skipped.append(step.id)
                     await self._emit("step_skip", {"step": step.id, "reason": f"{step.parallel_for} 无 fan-out 项"})
                     continue
+                max_items = self.config.workflow.max_fanout_items
+                truncation_note = ""
+                if len(items) > max_items:
+                    truncation_note = f"…[fan-out 项数 {len(items)} 超过上限 {max_items}，已截断；请收紧前序步骤输出]"
+                    items = items[:max_items]
                 sem = asyncio.Semaphore(step.max_concurrency)
                 current_template = template
 
@@ -166,8 +171,19 @@ class WorkflowEngine:
                         task = render_template(_tpl, local_values)
                         return await self._execute_once(_step, task, parent_ctx)
 
-                outputs = await asyncio.gather(*[run_item(i, item) for i, item in enumerate(items)])
-                joined = "\n\n".join(f"### 项 {i}\n{out}" for i, out in enumerate(outputs))
+                # 单项失败不拖垮整步：异常转为该项的错误文本，汇总步骤可见
+                outcomes = await asyncio.gather(
+                    *[run_item(i, item) for i, item in enumerate(items)], return_exceptions=True
+                )
+                sections = []
+                for i, out in enumerate(outcomes):
+                    if isinstance(out, BaseException):
+                        sections.append(f"### 项 {i}\n错误: {type(out).__name__}: {out}")
+                    else:
+                        sections.append(f"### 项 {i}\n{out}")
+                joined = "\n\n".join(sections)
+                if truncation_note:
+                    joined += f"\n{truncation_note}"
                 step_output = joined
             else:
                 local_values = {**values, **result.outputs}

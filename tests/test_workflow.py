@@ -331,17 +331,18 @@ def _parallel_with_failure(concurrency: int) -> WorkflowDef:
     )
 
 
-async def test_engine_parallel_failure_propagates_and_others_finish(engine_env):
-    """并发中一项失败：异常向外传播，已派发的其他任务不被取消。"""
+async def test_engine_parallel_failure_isolated_others_finish(engine_env):
+    """并发中一项失败：该项输出错误文本，其余项正常完成，步骤不整体失败。"""
     config, registry, profiles, tmp_path, ctx = engine_env
     completed: list[str] = []
     engine = WorkflowEngine(config, registry, profiles, tmp_path,
                             model_factory=_flaky_model_factory(completed),
                             approval_broker=AllowAllBroker())
-    with pytest.raises(RuntimeError, match="模拟子代理失败"):
-        await engine.run(_parallel_with_failure(4), {}, ctx)
-    await asyncio.sleep(0.1)  # gather 传播异常后，其余任务仍会跑完
+    result = await asyncio.wait_for(engine.run(_parallel_with_failure(4), {}, ctx), timeout=10)
     assert len(completed) == 3
+    fanout = result.get("fan")
+    assert "错误: RuntimeError" in fanout and "模拟子代理失败" in fanout
+    assert "### 项 0" in fanout  # 失败隔离后各项仍按序产出小节
 
 
 async def test_engine_parallel_failure_releases_semaphore(engine_env):
@@ -352,17 +353,44 @@ async def test_engine_parallel_failure_releases_semaphore(engine_env):
                             model_factory=_flaky_model_factory(completed),
                             approval_broker=AllowAllBroker())
     # max_concurrency=1：首项成功后第二项失败，其余两项在等待队列
-    with pytest.raises(RuntimeError, match="模拟子代理失败"):
-        await engine.run(_parallel_with_failure(1), {}, ctx)
-    await asyncio.sleep(0.1)
+    result = await asyncio.wait_for(engine.run(_parallel_with_failure(1), {}, ctx), timeout=10)
     assert len(completed) == 3
+    assert "错误: RuntimeError" in result.get("fan")
 
 
-async def test_engine_parallel_all_fail_raises_without_hang(engine_env):
-    """全部子代理失败：异常正常传播且不挂起。"""
+async def test_engine_parallel_all_fail_isolated_without_hang(engine_env):
+    """全部子代理失败：每项错误文本，不挂起也不整体抛出。"""
     config, registry, profiles, tmp_path, ctx = engine_env
     engine = WorkflowEngine(config, registry, profiles, tmp_path,
                             model_factory=_flaky_model_factory([], fail_marker="处理"),
                             approval_broker=AllowAllBroker())
-    with pytest.raises(RuntimeError, match="模拟子代理失败"):
-        await asyncio.wait_for(engine.run(_parallel_with_failure(4), {}, ctx), timeout=5)
+    result = await asyncio.wait_for(engine.run(_parallel_with_failure(4), {}, ctx), timeout=5)
+    fanout = result.get("fan")
+    assert fanout.count("错误: RuntimeError") == 4
+
+
+async def test_engine_fanout_capped_by_max_items(engine_env):
+    """fan-out 项数受 config.workflow.max_fanout_items 上限约束并提示截断。"""
+    config, registry, profiles, tmp_path, ctx = engine_env
+    config.workflow.max_fanout_items = 2
+    calls: list[str] = []
+
+    def factory(profile):
+        class Counting(MockModel):
+            def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+                calls.append(str(messages[-1].content))
+                return super()._generate(messages, stop, run_manager, **kwargs)
+
+        return Counting.reply("处理完成")
+
+    engine = WorkflowEngine(config, registry, profiles, tmp_path,
+                            model_factory=factory, approval_broker=AllowAllBroker())
+    wf = WorkflowDef.model_validate(
+        _wf_dict([
+            {"id": "seed", "type": "command", "command": "printf '一\\n二\\n三\\n四\\n'"},
+            {"id": "fan", "type": "agent", "agent": "explore", "prompt": "处理 {item}", "parallel_for": "seed"},
+        ])
+    )
+    result = await engine.run(wf, {}, ctx)
+    assert len(calls) == 2  # 只派发前 2 项
+    assert "超过上限 2" in result.get("fan")

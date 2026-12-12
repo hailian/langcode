@@ -78,6 +78,8 @@ class WorkflowConfig(BaseModel):
     step_timeout_ms: int = 600_000
     # workflow 内子代理默认禁止再派发 Task（防递归爆炸），显式开启才允许
     allow_nested_task: bool = False
+    # parallel_for fan-out 单步最多派发的项数；超出截断并提示，防一行异常输出放大成上百次 LLM 调用
+    max_fanout_items: int = Field(default=50, ge=1)
 
 
 class HookDefinition(BaseModel):
