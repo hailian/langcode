@@ -406,6 +406,27 @@ async def test_tool_timeout(ctx):
     assert not outcome.ok and "超时" in outcome.output
 
 
+async def test_tool_timeout_catches_builtin_timeout_error(ctx):
+    """工具自行 raise 内建 TimeoutError 也归入超时文案（3.10 下与
+    asyncio.TimeoutError 不是同一类，此前走通用 except 文案不一致）。"""
+    import pydantic as _pydantic
+
+    from langcode.tools.base import RiskLevel, SideEffectScope, ToolSpec
+
+    class Args(_pydantic.BaseModel):
+        pass
+
+    async def raise_builtin_timeout(_args, _ctx):
+        raise TimeoutError("handler 内部超时")
+
+    spec = ToolSpec(
+        name="slow", description="", handler=raise_builtin_timeout, args_model=Args,
+        read_only=True, risk_level=RiskLevel.LOW, side_effect_scope=SideEffectScope.NONE,
+    )
+    outcome = await run_tool(spec, {}, ctx)
+    assert not outcome.ok and "超时" in outcome.output and "执行失败" not in outcome.output
+
+
 async def test_bash_stdin_is_devnull(ctx):
     """stdin 接 /dev/null：等 stdin 的交互命令立即 EOF 退出，不再挂起吃终端输入。"""
     reg = ToolRegistry()

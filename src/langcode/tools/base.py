@@ -120,7 +120,10 @@ async def run_tool(
             spec.handler(validated.model_dump(exclude_none=True), ctx),
             timeout=spec.timeout_ms / 1000,
         )
-    except asyncio.TimeoutError:
+    # 同时接住 wait_for 的 asyncio.TimeoutError 与工具自行 raise 的内建
+    # TimeoutError（如 bash 命令超时）：3.11+ 两者同类，3.10 不是——统一
+    # 归入超时文案，避免 3.10 下走通用 except 输出不一致的错误信息
+    except (asyncio.TimeoutError, TimeoutError):
         return ToolOutcome(
             ok=False, output=f"工具 {spec.name} 超时（>{spec.timeout_ms}ms）"
         )
