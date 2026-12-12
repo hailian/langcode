@@ -697,10 +697,16 @@ class REPLApp:
         ".bmp": "image/bmp",
     }
 
+    # 图片输入 base64 编码前字节上限：全量读入并编码会把整张图塞进上下文
+    # 才由上游报错，撑爆窗口前没有拦截点（参考 read_file 的 10MB 防线）
+    MAX_IMAGE_BYTES = 10 * 1024 * 1024
+
     def _image_content(self, user_text: str) -> list[dict] | None:
         """用户输入指向图片文件时构造多模态内容块（text + image_url data URL）。
 
         模型不支持多模态时由上游报错（fail loud 而非静默丢图）。
+        超过 MAX_IMAGE_BYTES 的图片拒绝：base64 后约放大 33%，在入参侧
+        拦截并引导改用文件描述/裁剪后的小图，而非等上下文爆炸。
         """
         candidate = Path(user_text.strip()).expanduser()
         if not candidate.is_absolute():
@@ -708,17 +714,25 @@ class REPLApp:
         if not candidate.is_file() or candidate.suffix.lower() not in self._IMAGE_EXTS:
             return None
         try:
-            import base64
-
-            data = base64.b64encode(candidate.read_bytes()).decode("ascii")
-            suffix = candidate.suffix.lower()
-            mime = self._IMAGE_MIME.get(suffix, f"image/{suffix[1:]}")
-            return [
-                {"type": "text", "text": f"用户附上了图片 {candidate}，请分析其中的内容。"},
-                {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{data}"}},
-            ]
+            size = candidate.stat().st_size
+            data = candidate.read_bytes()
         except OSError:
             return None
+        if size > self.MAX_IMAGE_BYTES:
+            self.renderer.info(
+                f"图片过大（{size} 字节 > {self.MAX_IMAGE_BYTES} 上限），拒绝整图输入：{candidate}。"
+                "可用 bash 裁剪（如 imagemagick/ffmpeg）后指向小图，或直接文字描述内容"
+            )
+            return None
+        import base64
+
+        encoded = base64.b64encode(data).decode("ascii")
+        suffix = candidate.suffix.lower()
+        mime = self._IMAGE_MIME.get(suffix, f"image/{suffix[1:]}")
+        return [
+            {"type": "text", "text": f"用户附上了图片 {candidate}，请分析其中的内容。"},
+            {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{encoded}"}},
+        ]
 
     async def clear_history(self) -> None:
         """清空对话上下文（todo 清单保留）。

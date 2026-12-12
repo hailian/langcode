@@ -696,3 +696,20 @@ async def test_watched_keystrokes_queued_not_swallowed(app, monkeypatch):
         _os.close(r)
         _os.close(w)
         await app.aclose()
+
+
+async def test_oversized_image_rejected_at_input(app, tmp_path):
+    """超限图片在入参侧拒绝并引导裁剪，而非整图 base64 进上下文。"""
+    big = tmp_path / "big.png"
+    big.write_bytes(b"\x89PNG" + b"x" * (app.MAX_IMAGE_BYTES + 1))  # 超出上限
+    small = tmp_path / "small.png"
+    small.write_bytes(b"\x89PNG" + b"ok")
+
+    assert app._image_content(str(big)) is None  # 超限：拒绝
+    out = app.console.export_text()
+    assert "图片过大" in out and "裁剪" in out
+
+    content = app._image_content(str(small))  # 正常：构造内容块
+    assert content is not None
+    assert content[0]["text"].count("small.png") == 1
+    assert content[1]["image_url"]["url"].startswith("data:image/png;base64,")
