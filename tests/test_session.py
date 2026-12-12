@@ -417,6 +417,16 @@ def test_cli_sessions_uses_configured_store_path(monkeypatch, tmp_path, capsys):
     store.close()
 
 
+def test_cli_empty_prompt_reports_error(monkeypatch, capsys):
+    """-p 显式传空串：报错退出码 2，而非因 falsy 静默落入交互模式。"""
+    import langcode.config.loader as loader_mod
+    from langcode import cli
+
+    monkeypatch.setattr(loader_mod, "load_config", lambda cwd=None: langcodeConfig(provider={"mock": True}))
+    assert cli._run(cli.build_parser().parse_args(["-p", ""])) == 2
+    assert "不能为空" in capsys.readouterr().err
+
+
 def test_cli_double_ctrl_c_exits_quietly(monkeypatch):
     """二次 Ctrl+C 强退：main 捕获 KeyboardInterrupt，安静退出码 130 而非裸 traceback。"""
     from langcode import cli

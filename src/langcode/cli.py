@@ -148,7 +148,11 @@ def _run(args: argparse.Namespace) -> int:
         print(result.final_report or "（workflow 完成，无输出）")
         return 0
 
-    if args.prompt:
+    if args.prompt is not None:
+        if not args.prompt:
+            # -p 显式传了空串：报错而非因 falsy 静默落入交互模式（用户预期是单轮）
+            print("错误: -p 的 prompt 不能为空", file=sys.stderr)
+            return 2
         app = REPLApp(config, working_dir=working_dir, verbose=args.verbose, headless=True)
         if args.resume and not app.resume_session(args.resume):
             print(f"未找到会话: {args.resume}", file=sys.stderr)

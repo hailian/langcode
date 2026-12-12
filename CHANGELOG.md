@@ -12,6 +12,7 @@
 
 ### Fixed
 
+- `langcode -p ""` 空串静默落入交互模式：`-p` 为 falsy 时直接走交互分支，用户预期单轮却进了 REPL。现在 `args.prompt is not None` 判空显式，`-p ""` 报错退出码 2。补回归测试（`cli.py`、`tests/test_session.py`）。
 - `/` 开头的输入一律进命令通道：未知命令提示后直接丢弃，模型无法处理「/etc/hosts 怎么配」这类以路径开头的提问。现在先查命令表，未命中的 `/` 开头输入交给 agent（附「未匹配命令，交给模型处理」提示），已知命令行为不变。补回归测试（`repl/app.py`、`tests/test_repl.py`）。
 - read_file 无文件大小防线，全量读入：超大文件（minidump/数据集等）连 offset/limit 也先把整文件读进内存再切窗。现在 stat 预检，默认 10MB 上限（`MAX_READ_FILE_BYTES`），超限拒绝并引导改用 bash 分段提取（sed -n / head -c）。补回归测试（`tools/fs.py`、`tests/test_tools.py`）。
 - workflow 输入空串被静默丢弃：`inputs` 显式传 `k=""` 时 `if v != ""` 把它过滤掉，带默认值的 input 无法显式置空（默认值悄悄生效）。现在调用方传入的值（含空串）优先生效；CLI 侧缺 `=` 的多余参数也不再静默丢弃，显式报错退出码 2。补两例回归测试（`workflow/engine.py`、`cli.py`、`tests/test_workflow.py`）。
