@@ -66,6 +66,37 @@ async def test_clear_empties_checkpointer_state(tmp_path):
         await app.aclose()
 
 
+async def test_image_input_builds_multimodal_message(tmp_path):
+    """用户输入指向图片文件时构造 text + image_url 多模态内容块。"""
+    from langchain_core.messages import HumanMessage
+
+    config = langcodeConfig(provider={"mock": True}, session={"store_path": str(tmp_path / "img.db")})
+    app = REPLApp(config, working_dir=tmp_path, console=Console(record=True, width=100))
+    img = tmp_path / "photo.png"
+    img.write_bytes(b"\x89PNG\r\n\x1a\nfake-bytes")
+    try:
+        await app._ensure_session()
+        blocks = app._image_content("photo.png")
+        assert blocks is not None
+        assert blocks[0]["type"] == "text"
+        assert blocks[1]["type"] == "image_url"
+        assert blocks[1]["image_url"]["url"].startswith("data:image/png;base64,")
+
+        # 非图片路径与普通文本不触发多模态
+        assert app._image_content("readme.md") is None
+        assert app._image_content("普通文本输入") is None
+        assert app._image_content("不存在.png") is None
+
+        # 全链路：图片输入经 process_input 产出正常回复
+        await app.process_input("photo.png")
+        state = await app.runner.graph.aget_state(app.runner.config)
+        human = [m for m in state.values.get("messages", []) if isinstance(m, HumanMessage)]
+        assert human and isinstance(human[-1].content, list)
+        assert human[-1].content[1]["type"] == "image_url"
+    finally:
+        await app.aclose()
+
+
 async def test_run_once_returns_final_text(app):
     from langcode.agent.runner import AgentRunner
     from langcode.tools.base import ToolContext

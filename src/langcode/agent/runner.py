@@ -116,13 +116,25 @@ class AgentRunner:
             )
 
     async def run(
-        self, user_text: str, callbacks: AgentCallbacks | None = None, history: list | None = None
+        self,
+        user_text: str,
+        callbacks: AgentCallbacks | None = None,
+        history: list | None = None,
+        multimodal_content: list[dict] | None = None,
     ) -> AIMessage:
-        """执行一轮对话。history 传入此前轮次的完整消息列表（无 checkpointer 时维持上下文）。"""
+        """执行一轮对话。history 传入此前轮次的完整消息列表（无 checkpointer 时维持上下文）。
+
+        multimodal_content 非空时作为用户消息的多模态内容块（text + image_url），
+        供 /image 等命令发送图片输入；模型不支持多模态时由上游报错。
+        """
         callbacks = callbacks or AgentCallbacks()
         self._callbacks = callbacks
         try:
-            messages = [*(history or []), HumanMessage(content=user_text)]
+            if multimodal_content is not None:
+                human = HumanMessage(content=multimodal_content)
+            else:
+                human = HumanMessage(content=user_text)
+            messages = [*(history or []), human]
             state_input: dict[str, Any] = {"messages": messages, "turns": 0}
             latest_values: dict[str, Any] = {}
             async for mode, payload in self.graph.astream(

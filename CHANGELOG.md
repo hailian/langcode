@@ -10,6 +10,7 @@
 - CI 工作流：`.github/workflows/ci.yml` 在 push/PR 时跑 ruff + pytest（Python 3.10~3.12 矩阵，全部离线 MockModel）+ smoke.sh 端到端冒烟，测试与 lint 不再只靠本地自觉。
 - 会话删除入口与检查点清理：会话数据此前只增不减（`SessionStore.delete` 无任何调用入口，且即使调用也只删元数据、checkpointer thread 数据成孤儿）。新增 REPL `/sessions delete <id 前缀>` 与 CLI `langcode sessions rm <id 前缀>`，删除时经 `adelete_thread` 一并清理检查点数据（新辅助 `session/store.py::delete_thread_data` 供无连接场景使用）；删除当前会话自动开启新会话（`repl/app.py`、`repl/commands.py`、`cli.py`）。
 - 危险 bash 命令升级 critical：命中不可逆/系统级操作模式（`rm -rf /`、`dd` 写裸设备、`mkfs`、关机重启、fork 炸弹等，忽略大小写子串匹配）时即使 yolo 也强制确认。此前 CRITICAL 风险级别没有任何内置工具使用，yolo 的"critical 除外"防线为空；现经 `permission.critical_bash_patterns` 配置（默认列表可覆盖/清空），README yolo 行同步修正（`config/models.py`、`permission/service.py`）。
+- 图片输入支持：用户消息直接指向图片文件（png/jpg/jpeg/gif/webp/bmp，相对或绝对路径）时自动构造 text + image_url（data URL）多模态内容块发送给模型（模型不支持多模态时由上游报错而非静默丢图），支持"看图调试"场景（`repl/app.py`、`agent/runner.py`）。
 
 ### Fixed
 

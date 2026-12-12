@@ -467,6 +467,30 @@ class REPLApp:
 
     # ---- 输入处理 ----
 
+    _IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"}
+
+    def _image_content(self, user_text: str) -> list[dict] | None:
+        """用户输入指向图片文件时构造多模态内容块（text + image_url data URL）。
+
+        模型不支持多模态时由上游报错（fail loud 而非静默丢图）。
+        """
+        candidate = Path(user_text.strip()).expanduser()
+        if not candidate.is_absolute():
+            candidate = self.working_dir / candidate
+        if not candidate.is_file() or candidate.suffix.lower() not in self._IMAGE_EXTS:
+            return None
+        try:
+            import base64
+
+            data = base64.b64encode(candidate.read_bytes()).decode("ascii")
+            mime = f"image/{candidate.suffix[1:]}"
+            return [
+                {"type": "text", "text": f"用户附上了图片 {candidate}，请分析其中的内容。"},
+                {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{data}"}},
+            ]
+        except OSError:
+            return None
+
     async def clear_history(self) -> None:
         """清空对话上下文（todo 清单保留）。
 
@@ -544,8 +568,12 @@ class REPLApp:
                 return None
         await self._maybe_title_session(stripped)
         history = None if self.checkpointer is not None else self.history
+        # 图片输入：用户消息直接指向图片文件时构造多模态内容块（text + image_url）
+        multimodal = self._image_content(stripped) if stripped else None
         try:
-            final = await self.runner.run(stripped, self.build_callbacks(), history=history)
+            final = await self.runner.run(
+                stripped, self.build_callbacks(), history=history, multimodal_content=multimodal
+            )
         except Exception as exc:  # noqa: BLE001
             self.renderer.error(f"{type(exc).__name__}: {exc}")
             return None
