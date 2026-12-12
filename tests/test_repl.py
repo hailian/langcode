@@ -127,6 +127,32 @@ async def test_tool_events_rendered(app, tmp_path):
     assert "read_file" in recorded
 
 
+async def test_workflow_command_failure_does_not_crash_repl(tmp_path):
+    """/workflow run 运行期异常只渲染错误，REPL 主循环存活可继续输入。"""
+    from langcode.config.models import langcodeConfig
+
+    wf_dir = tmp_path / ".langcode" / "workflows"
+    wf_dir.mkdir(parents=True)
+    (wf_dir / "bad.yaml").write_text(
+        "name: bad\nsteps:\n  - id: a\n    type: agent\n    prompt: hi\n"
+        "output_step: ghost\noutput_file: r.md\n",
+        encoding="utf-8",
+    )
+    config = langcodeConfig(provider={"mock": True}, session={"store_path": str(tmp_path / "wf.db")})
+    console = Console(record=True, width=100)
+    app = REPLApp(config, working_dir=tmp_path, console=console)
+    try:
+        await app._ensure_session()
+        await app.process_input("/workflow run bad")  # 异常被捕获，不向外抛
+        out = console.export_text()
+        assert "output_step" in out and "错误:" in out
+        assert app._pending_async is None
+        # REPL 仍可继续处理命令
+        assert app.handle_command("/version")
+    finally:
+        await app.aclose()
+
+
 async def test_command_model_and_tools(app):
     app.handle_command("/model")
     app.handle_command("/tools")

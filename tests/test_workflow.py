@@ -68,6 +68,12 @@ def test_validate_graph_rules():
     with pytest.raises(ValueError, match="缺少 prompt"):
         wf = WorkflowDef.model_validate(_wf_dict([{"id": "a", "type": "agent"}]))
         wf.validate_graph()
+    # output_step 引用合法性：加载期报错而非运行期炸掉
+    wf_out = WorkflowDef.model_validate(
+        _wf_dict([{"id": "a", "type": "agent", "prompt": "p"}], output_step="ghost")
+    )
+    with pytest.raises(ValueError, match="output_step"):
+        wf_out.validate_graph()
 
 
 def test_load_workflow_yaml(tmp_path):

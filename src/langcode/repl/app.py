@@ -475,8 +475,12 @@ class REPLApp:
         if stripped.startswith("/"):
             if self.handle_command(stripped):
                 if self._pending_async is not None:
-                    await self._pending_async
-                    self._pending_async = None
+                    try:
+                        await self._pending_async
+                    except Exception as exc:  # noqa: BLE001 —— slash 命令失败不能击穿 REPL 主循环
+                        self.renderer.error(f"{type(exc).__name__}: {exc}")
+                    finally:
+                        self._pending_async = None
                 return None
         self._maybe_title_session(stripped)
         history = None if self.checkpointer is not None else self.history

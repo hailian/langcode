@@ -87,6 +87,10 @@ class WorkflowDef(pydantic.BaseModel):
             if step.type == "command" and not step.command:
                 raise ValueError(f"command 步骤 {step.id} 缺少 command")
             seen.add(step.id)
+        # output_step 引用合法性：加载期报错，而不是运行到落盘才炸
+        step_ids = {step.id for step in self.steps}
+        if self.output_step and self.output_step not in step_ids:
+            raise ValueError(f"output_step 引用了不存在的步骤: {self.output_step}（可用: {', '.join(step_ids)}）")
 
     def agent_types(self) -> set[str]:
         return {step.agent for step in self.steps if step.type == "agent"}

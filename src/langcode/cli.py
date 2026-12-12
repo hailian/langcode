@@ -95,7 +95,11 @@ def _run(args: argparse.Namespace) -> int:
         name = args.extra_args[0]
         inputs = dict(arg.split("=", 1) for arg in args.extra_args[1:] if "=" in arg)
         app = REPLApp(config, working_dir=working_dir, verbose=args.verbose, headless=True)
-        result = asyncio.run(app.run_workflow(name, inputs))
+        try:
+            result = asyncio.run(app.run_workflow(name, inputs))
+        except Exception as exc:  # noqa: BLE001 —— workflow 失败要给可读错误与非零退出码，不打印裸 traceback
+            print(f"workflow 执行失败: {type(exc).__name__}: {exc}", file=sys.stderr)
+            return 1
         print(result.final_report or "（workflow 完成，无输出）")
         return 0
 
