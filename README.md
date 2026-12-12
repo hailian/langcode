@@ -74,7 +74,7 @@ bash scripts/smoke.sh   # 离线端到端冒烟
 
 | 模式 | 行为 |
 | --- | --- |
-| `plan` | 只读探索：只放行 read_file/glob/grep/webfetch 等，写操作拒绝 |
+| `plan` | 只读探索：放行只读工具与 todo_write（会话内清单，无文件/命令副作用），写文件/执行命令拒绝 |
 | `build`（默认） | 只读放行；bash/写文件等需确认 |
 | `edit` | 文件编辑（write/edit）免确认；bash/网络需确认 |
 | `yolo` | 全放行（critical 风险、危险 bash 命令与 deny 规则除外；危险命令默认列表见 `permission.critical_bash_patterns`，可配置） |
