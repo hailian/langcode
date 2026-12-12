@@ -453,3 +453,27 @@ async def test_engine_serializes_approval_broker(engine_env):
     engine2 = WorkflowEngine(config, registry, profiles, tmp_path)
     assert isinstance(engine2.approval_broker, SerializedApprovalBroker)
     assert isinstance(engine2.approval_broker._inner, DenyAllBroker)
+
+
+async def test_engine_subagent_receives_compaction_config(engine_env, monkeypatch):
+    """workflow 子代理与 REPL task 派发一致：SubagentRunner 收到压缩配置。"""
+    import langcode.workflow.engine as engine_mod
+    from langcode.permission.broker import SerializedApprovalBroker
+
+    captured: dict = {}
+
+    class FakeRunner:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+
+        async def run(self, profile, task, ctx):
+            return "done"
+
+    monkeypatch.setattr(engine_mod, "SubagentRunner", FakeRunner)
+    config, registry, profiles, tmp_path, ctx = engine_env
+    engine = WorkflowEngine(config, registry, profiles, tmp_path, approval_broker=AllowAllBroker())
+    wf = WorkflowDef.model_validate(_wf_dict([{"id": "a", "type": "agent", "prompt": "p"}]))
+    result = await engine.run(wf, {}, ctx)
+    assert result.get("a") == "done"
+    assert captured["compaction_config"] is config.compaction
+    assert isinstance(captured["approval_broker"], SerializedApprovalBroker)

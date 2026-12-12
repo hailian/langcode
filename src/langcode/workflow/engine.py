@@ -104,6 +104,8 @@ class WorkflowEngine:
             approval_broker=self.approval_broker,
             parent_mode=self.parent_mode,
             model_factory=self.model_factory,
+            # 与 REPL task 派发一致：workflow 子代理同样接入压缩配置，长任务不撑爆子上下文
+            compaction_config=self.config.compaction,
         )
         ctx = ToolContext(
             working_dir=parent_ctx.working_dir,
