@@ -93,6 +93,7 @@ class WorkflowEngine:
         parent_mode: str = "build",
         model_factory: Any = None,
         on_step_event: StepEventCallback | None = None,
+        permission_service: Any | None = None,
     ) -> None:
         self.config = config
         self.registry = registry
@@ -106,8 +107,13 @@ class WorkflowEngine:
         # broker 包串行壳——fan-out 并发项同时需要确认时逐个弹层，避免交互提示互踩
         raw_broker = approval_broker or DenyAllBroker()
         self.approval_broker = SerializedApprovalBroker(raw_broker)
-        service = PermissionService(config=config.permission, mode=parent_mode)
-        self.gate = PermissionGate(service, self.approval_broker).check
+        # 权限服务优先复用调用方（REPL）的活动实例：会话级「总是允许」对 workflow
+        # 生效，workflow 内新批准的 always 也写回主服务而非随一次性服务丢弃；
+        # headless（CLI 子命令等）无注入时退化为一次性服务
+        self.permission_service = permission_service or PermissionService(
+            config=config.permission, mode=parent_mode
+        )
+        self.gate = PermissionGate(self.permission_service, self.approval_broker).check
 
     async def _emit(self, kind: str, payload: dict[str, Any]) -> None:
         if self.on_step_event:

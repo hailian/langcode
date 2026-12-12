@@ -277,6 +277,44 @@ async def test_engine_skipped_output_step_writes_note_not_crash(engine_env):
     assert "被条件跳过" in written
 
 
+async def test_engine_reuses_injected_permission_service(engine_env):
+    """注入的权限服务被复用：会话级「总是允许」对 command 步骤生效（不再一次性隔离）。"""
+    config, registry, profiles, tmp_path, ctx = engine_env
+    from langcode.permission.service import PermissionService
+
+    service = PermissionService(config=config.permission, mode="build")
+    service.session_rules.grant("bash", {"command": "echo done > via_session.txt"})
+    engine = WorkflowEngine(
+        config, registry, profiles, tmp_path,
+        model_factory=lambda p: MockModel.reply("x"),
+        approval_broker=DenyAllBroker(),  # broker 全拒：只有注入服务的会话规则能放行
+        permission_service=service,
+    )
+    wf = WorkflowDef.model_validate(
+        _wf_dict([{"id": "save", "type": "command", "command": "echo done > via_session.txt"}])
+    )
+    result = await engine.run(wf, {}, ctx)
+    assert (tmp_path / "via_session.txt").exists()
+    assert "权限拒绝" not in result.get("save")
+
+    # workflow 内的 always 批准写回注入的主服务（而非随一次性服务丢弃）
+    class AlwaysBroker:
+        async def request_approval(self, tool_name, args, reason):
+            return "always"
+
+    engine2 = WorkflowEngine(
+        config, registry, profiles, tmp_path,
+        model_factory=lambda p: MockModel.reply("x"),
+        approval_broker=AlwaysBroker(),
+        permission_service=service,
+    )
+    wf2 = WorkflowDef.model_validate(
+        _wf_dict([{"id": "again", "type": "command", "command": "echo again > second.txt"}])
+    )
+    await engine2.run(wf2, {}, ctx)
+    assert any("echo again" in entry[1] for entry in service.session_rules.list_entries())
+
+
 async def test_engine_command_step_requires_permission(engine_env):
     """command 步骤必须过权限闸门：build+全拒 broker 拒绝执行；yolo 放行。"""
     config, registry, profiles, tmp_path, ctx = engine_env

@@ -582,6 +582,7 @@ class REPLApp:
             parent_mode=self.permission_service.mode,
             on_step_event=self._render_step_event,
             model_factory=model_factory,
+            permission_service=self.permission_service,
         )
         return await engine.run(wf, inputs, self.ctx)
 
