@@ -55,21 +55,25 @@ def _ensure_shim_installed() -> None:
         _shim_installed = True
 
 
-_UNPINNED = object()  # 哨兵：区分"未 pin（锁外走真实解析）"与命中结果
-
-
+# 说明：shim 安装后常驻——请求可能并发在途，无法安全卸载；对未 pin 的
+# host 是无锁透明转发（见 _registry_getaddrinfo），常驻开销为一次 dict 查找。
 def _registry_getaddrinfo(host: str, port, *args, **kwargs):
-    """查表 shim：命中 pin 的 host 直接返回已校验结果，其余透传真实解析。"""
-    result = _UNPINNED
-    with _PINS_LOCK:
-        entries = _PIN_REGISTRY.get(host)
-        if entries:
-            infos = next(iter(entries.values()))[0]
+    """查表 shim：命中 pin 的 host 直接返回已校验结果，其余透传真实解析。
+
+    读路径无锁：注册表的增删在写入方持锁完成，读侧 `dict.get` 与
+    `list(dict.values())` 在 CPython（GIL）下是原子操作——未 pin 的 host
+    （LLM API、MCP、会话存储等进程内全部 DNS）不再为每次解析付出锁竞争。
+    并发 pop 的竞态由「取值后再判空」兜底：极端情况下可能短暂返回一个
+    刚注销但已通过校验的 pin，安全性不变。
+    """
+    entries = _PIN_REGISTRY.get(host)
+    if entries:
+        values = list(entries.values())
+        if values:
+            infos = values[0][0]
             # 原始 infos 端口为 0，按实际请求端口重建 sockaddr（兼容 IPv6 四元组）
-            result = [(f, t, p, cn, (sa[0], port, *sa[2:])) for f, t, p, cn, sa in infos]
-    if result is _UNPINNED:
-        return _real_getaddrinfo(host, port, *args, **kwargs)
-    return result
+            return [(f, t, p, cn, (sa[0], port, *sa[2:])) for f, t, p, cn, sa in infos]
+    return _real_getaddrinfo(host, port, *args, **kwargs)
 
 
 class WebFetchArgs(pydantic.BaseModel):

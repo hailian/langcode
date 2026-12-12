@@ -12,6 +12,7 @@
 
 ### Fixed
 
+- `socket.getaddrinfo` shim 的全局锁竞争：DNS pin shim 常驻后，进程内所有 DNS（LLM API、MCP、会话存储）每次解析都要抢 `_PINS_LOCK` 查表——读路径改为无锁（CPython/GIL 下 `dict.get` 与 `list(dict.values())` 原子；写入方仍持锁），并发 pop 竞态由「取值后再判空」兜底（极端时短暂返回已注销但已校验的 pin，安全性不变）。shim 常驻不卸载的原因补注释说明（请求可能在途无法安全卸载，未 pin 路径是无锁透明转发）（`tools/webfetch.py`）。
 - glob 不过滤噪音目录，与 grep 口径不一：`node_modules`/`.git` 内海量匹配可顶掉真实结果占满 200 条上限。现在 glob 同样按 SKIP_DIRS 过滤相对路径段（grep 两条路径本就跳过）。补回归测试（`tools/search.py`、`tests/test_tools.py`）。
 - Python 3.10 下 bash 超时错误走错分支：bash 工具 raise 内建 `TimeoutError`，`run_tool` 只捕 `asyncio.TimeoutError`——3.11+ 两者同类，3.10 不是（requires-python >=3.10），内建超时落入通用 except，错误文案不一致。现在 `except (asyncio.TimeoutError, TimeoutError)` 双捕并统一归入超时文案。补回归测试（handler raise 内建 TimeoutError → 超时文案）（`tools/base.py`、`tests/test_tools.py`）。
 - README「Shift+Tab 随时切换」措辞过强：实际仅在 REPL 等待输入时生效（prompt_toolkit 读输入阶段）；agent 回合运行期间终端被 Esc 监听器接管，按键序列被读走丢弃、不切换模式。已改为如实描述（回合结束后可用）（`README.md`，纯文档修正）。
