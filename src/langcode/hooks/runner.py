@@ -138,7 +138,10 @@ class HookRunner:
             outcome.failures.append(f"hook 启动失败: {hook.command} ({event}): {exc}")
             return outcome
 
-        stdout_bytes = stdout[: self.config.max_output_bytes]
+        # stdout 完整解析后再考虑长度：此前按字节先截断再 json.loads，
+        # 超限的合法 JSON 必被切成残串记「非 JSON」。communicate 已把输出
+        # 读进内存，字节截断并不省内存；超限的失败原因单独标注。
+        stdout_text = stdout.decode("utf-8", errors="replace").strip()
         if proc.returncode == 2:
             # 显式阻断：stderr 作为原因
             outcome.blocked = True
@@ -147,12 +150,15 @@ class HookRunner:
         if proc.returncode != 0:
             outcome.failures.append(f"hook 退出码 {proc.returncode}: {hook.command} ({event})")
             return outcome
-
-        text = stdout_bytes.decode("utf-8", errors="replace").strip()
-        if not text:
+        if not stdout_text:
+            return outcome
+        if len(stdout_text.encode("utf-8")) > self.config.max_output_bytes:
+            outcome.failures.append(
+                f"hook 输出超过 {self.config.max_output_bytes} 字节: {hook.command} ({event})"
+            )
             return outcome
         try:
-            data = json.loads(text)
+            data = json.loads(stdout_text)
         except json.JSONDecodeError:
             outcome.failures.append(f"hook stdout 非 JSON: {hook.command} ({event})")
             return outcome

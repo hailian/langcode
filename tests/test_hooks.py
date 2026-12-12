@@ -15,8 +15,11 @@ from langcode.tools.registry import create_default_registry
 PY = sys.executable
 
 
-def _runner(tmp_path: Path, events: dict, enabled: bool = True) -> HookRunner:
-    config = HooksConfig(enabled=enabled, timeout_ms=10_000, events=events)
+def _runner(tmp_path: Path, events: dict, enabled: bool = True, max_output_bytes: int | None = None) -> HookRunner:
+    config = HooksConfig(
+        enabled=enabled, timeout_ms=10_000, events=events,
+        max_output_bytes=max_output_bytes if max_output_bytes is not None else 32_768,
+    )
     return HookRunner(config, tmp_path)
 
 
@@ -61,6 +64,34 @@ async def test_hook_additional_context(tmp_path):
     outcome = await runner.run_event("UserPromptSubmit", {"prompt": "hi"})
     assert not outcome.blocked
     assert outcome.additional_context == ["请使用内部规范"]
+
+
+async def test_hook_over_size_limit_reported_not_misparsed(tmp_path):
+    """超限的 stdout 报「超过 N 字节」而非被字节截断后误判「非 JSON」。"""
+    import json as _json
+
+    payload = _json.dumps({"hookSpecificOutput": {"additionalContext": "x" * 200}})
+    script = f"print({payload!r})\n"
+    hook = _echo_hook(tmp_path, script, "big")
+    runner = _runner(tmp_path, {"PreToolUse": [_group(None, [hook])]}, enabled=True, max_output_bytes=128)
+    outcome = await runner.run_event("PreToolUse", {"tool_name": "bash", "args": {}})
+    assert not outcome.blocked
+    assert outcome.additional_context == []
+    assert any("超过 128 字节" in f for f in outcome.failures)  # 独立提示
+    assert not any("非 JSON" in f for f in outcome.failures)  # 不再误判
+
+
+async def test_hook_json_under_size_limit_still_parsed(tmp_path):
+    """未超限的合法 JSON 照常解析（回归保护：超限路径不影响正常路径）。"""
+    import json as _json
+
+    payload = _json.dumps({"hookSpecificOutput": {"additionalContext": "足够的上下文"}})
+    script = f"print({payload!r})\n"
+    hook = _echo_hook(tmp_path, script, "ctx")
+    runner = _runner(tmp_path, {"PreToolUse": [_group(None, [hook])]}, enabled=True)
+    outcome = await runner.run_event("PreToolUse", {"tool_name": "bash", "args": {}})
+    assert outcome.additional_context == ["足够的上下文"]
+    assert outcome.failures == []
 
 
 async def test_hook_matcher_filters(tmp_path):
