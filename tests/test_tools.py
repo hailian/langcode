@@ -456,7 +456,6 @@ def test_pin_registry_same_host_concurrent_never_prematurely_popped():
     from langcode.tools import webfetch as wf
 
     infos = [("< family >", "< type >", "< proto >", "< canonname >", ("< sockaddr >", 0))]
-    infos_other = [("< family >", "< type >", "< proto >", "< canonname >", ("< other >", 0))]
 
     class FakeClient:
         async def send(self, request, follow_redirects=False):

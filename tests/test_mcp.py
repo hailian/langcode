@@ -6,7 +6,7 @@ import pytest
 from langchain_core.messages import AIMessage
 
 from langcode.agent.runner import AgentCallbacks, AgentRunner
-from langcode.config.models import langcodeConfig, McpConfig, McpServerConfig
+from langcode.config.models import McpConfig, McpServerConfig, langcodeConfig
 from langcode.llm.mock import MockModel
 from langcode.mcp_client import McpManager
 from langcode.tools.base import ToolContext, run_tool

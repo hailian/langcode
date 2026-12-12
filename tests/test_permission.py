@@ -351,7 +351,7 @@ def test_plan_mode_critical_bash_denied():
     import pydantic
 
     from langcode.permission.service import PermissionService, SessionPermissionRules
-    from langcode.tools.base import RiskLevel, ToolSpec
+    from langcode.tools.base import ToolSpec
 
     class BashArgs(pydantic.BaseModel):
         command: str = ""
