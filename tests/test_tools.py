@@ -94,6 +94,44 @@ async def test_edit_mismatch_hint_shows_real_content(ctx, tmp_path):
     assert "def foo():" in outcome.output and "return 42" in outcome.output
 
 
+async def test_read_state_is_session_scoped(tmp_path):
+    """已读快照不跨会话残留：新会话未读过直接 edit 必须被拒绝。"""
+    (tmp_path / "s.txt").write_text("内容\n", encoding="utf-8")
+    registry = create_default_registry()
+    ctx_a = ToolContext(working_dir=tmp_path, session_id="A")
+    await run("read_file", registry, {"file_path": "s.txt"}, ctx_a)
+    ctx_b = ToolContext(working_dir=tmp_path, session_id="B")  # 全新会话
+    outcome = await run(
+        "edit_file", registry, {"file_path": "s.txt", "old_string": "内容", "new_string": "改"}, ctx_b,
+    )
+    assert not outcome.ok and "必须先 read_file" in outcome.output
+
+
+async def test_edit_rejected_after_external_modification(tmp_path):
+    """文件在 read_file 之后被外部（如 bash）修改：编辑/覆盖前必须重读。"""
+    registry = create_default_registry()
+    ctx = ToolContext(working_dir=tmp_path, session_id="A")
+    (tmp_path / "m.txt").write_text("第一版\n", encoding="utf-8")
+    await run("read_file", registry, {"file_path": "m.txt"}, ctx)
+    # 模拟外部修改（写入不同内容）
+    (tmp_path / "m.txt").write_text("外部修改后的完全不同内容\n", encoding="utf-8")
+    edit = await run(
+        "edit_file", registry,
+        {"file_path": "m.txt", "old_string": "外部修改后的完全不同内容", "new_string": "x"}, ctx,
+    )
+    assert not edit.ok and "被外部修改" in edit.output
+    # write_file 覆盖同样拦截
+    overwrite = await run("write_file", registry, {"file_path": "m.txt", "content": "y"}, ctx)
+    assert not overwrite.ok and "被外部修改" in overwrite.output
+    # 重新读取后放行
+    await run("read_file", registry, {"file_path": "m.txt"}, ctx)
+    edit2 = await run(
+        "edit_file", registry,
+        {"file_path": "m.txt", "old_string": "外部修改后的完全不同内容", "new_string": "x"}, ctx,
+    )
+    assert edit2.ok
+
+
 async def test_bash_runs_and_reports_exit(ctx):
     outcome = await run("bash", create_default_registry(), {"command": "echo hello && echo err >&2"}, ctx)
     assert outcome.ok and "hello" in outcome.output and "err" in outcome.output and "exit code: 0" in outcome.output

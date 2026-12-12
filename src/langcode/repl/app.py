@@ -233,6 +233,8 @@ class REPLApp:
         self.ctx.session_id = session_id
         self.history = []
         self._fresh_session = True
+        # 已读快照是会话级状态：换会话即作废，编辑需重新 read_file
+        self.ctx.extra.pop("read_state", None)
         if self._runner is not None:
             self._runner.switch_thread(session_id)
             self._runner.last_values = {}
@@ -248,6 +250,7 @@ class REPLApp:
         self.ctx.session_id = record.id
         self.history = []  # 历史由 checkpointer 提供
         self._fresh_session = False
+        self.ctx.extra.pop("read_state", None)  # 已读快照不跨会话残留
         if self._runner is not None:
             self._runner.switch_thread(record.id)
             self._runner.last_values = {}

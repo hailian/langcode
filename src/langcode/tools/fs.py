@@ -1,15 +1,25 @@
-"""文件工具：read_file / write_file / edit_file（带先读后改校验）。"""
+"""文件工具：read_file / write_file / edit_file（带先读后改校验）。
+
+"已读"状态保存在 ToolContext.extra["read_state"]（会话级），记录读取时的
+mtime_ns/size/行数快照；write/edit 前校验：
+1) 文件在本会话读过（新会话必须重新读，状态不跨会话残留）
+2) 文件自读取后未被外部修改（mtime/size 不一致则拒绝，防基于过期内容编辑）
+"""
 
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 import pydantic
 
 from langcode.tools.base import RiskLevel, SideEffectScope, ToolContext, ToolSpec
 
-# 会话内"已读"记录：Edit/Write 校验先读后改
-_read_state: dict[str, int] = {}  # 绝对路径 -> 已读时的行数快照
+READ_STATE_KEY = "read_state"
+
+
+def _read_state_of(ctx: ToolContext) -> dict[str, dict[str, Any]]:
+    return ctx.extra.setdefault(READ_STATE_KEY, {})
 
 
 def _resolve(ctx: ToolContext, raw: str) -> Path:
@@ -17,6 +27,28 @@ def _resolve(ctx: ToolContext, raw: str) -> Path:
     if not path.is_absolute():
         path = ctx.working_dir / path
     return path.resolve()
+
+
+def _stat_of(path: Path) -> tuple[int, int]:
+    stat = path.stat()
+    return stat.st_mtime_ns, stat.st_size
+
+
+def _check_stale(ctx: ToolContext, path: Path) -> str | None:
+    """文件自读取后被外部修改返回提示；未读过返回 None（由调用方另行处理）。"""
+    record = _read_state_of(ctx).get(str(path))
+    if record is None:
+        return None
+    try:
+        mtime_ns, size = _stat_of(path)
+    except OSError:
+        return None
+    if (record["mtime_ns"], record["size"]) != (mtime_ns, size):
+        return (
+            f"文件在 read_file 之后被外部修改过（记录 {record['size']}B/{record['mtime_ns']}，"
+            f"当前 {size}B/{mtime_ns}），内容快照已过期；请重新 read_file 获取最新内容后再操作: {path}"
+        )
+    return None
 
 
 def _check_outside_workspace(ctx: ToolContext, path: Path) -> str | None:
@@ -42,7 +74,8 @@ async def _run_read(args: dict, ctx: ToolContext) -> str:
         lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError as exc:
         raise ValueError(f"读取失败: {exc}") from exc
-    _read_state[str(path)] = len(lines)
+    mtime_ns, size = _stat_of(path)
+    _read_state_of(ctx)[str(path)] = {"mtime_ns": mtime_ns, "size": size, "lines": len(lines)}
     offset, limit = args["offset"] - 1, args["limit"]
     window = lines[offset : offset + limit]
     numbered = "\n".join(f"{offset + i + 1}\t{line}" for i, line in enumerate(window))
@@ -61,11 +94,17 @@ async def _run_write(args: dict, ctx: ToolContext) -> str:
     path = _resolve(ctx, args["file_path"])
     outside = _check_outside_workspace(ctx, path)
     exists = path.exists()
-    if exists and str(path) not in _read_state:
-        raise ValueError(f"文件已存在但未读过，拒绝盲目覆盖（先 read_file 再 write_file）: {path}")
+    if exists:
+        record = _read_state_of(ctx).get(str(path))
+        if record is None:
+            raise ValueError(f"文件已存在但未读过，拒绝盲目覆盖（先 read_file 再 write_file）: {path}")
+        stale = _check_stale(ctx, path)
+        if stale:
+            raise ValueError(stale)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(args["content"], encoding="utf-8")
-    _read_state[str(path)] = len(args["content"].splitlines())
+    mtime_ns, size = _stat_of(path)
+    _read_state_of(ctx)[str(path)] = {"mtime_ns": mtime_ns, "size": size, "lines": len(args["content"].splitlines())}
     note = outside or ""
     action = "覆盖" if exists else "创建"
     return f"已{action} {path}（{len(args['content'])} 字符）{note}"
@@ -109,8 +148,12 @@ async def _run_edit(args: dict, ctx: ToolContext) -> str:
     path = _resolve(ctx, args["file_path"])
     if not path.is_file():
         raise ValueError(f"文件不存在: {path}")
-    if str(path) not in _read_state:
+    record = _read_state_of(ctx).get(str(path))
+    if record is None:
         raise ValueError(f"编辑前必须先 read_file（先读后改）: {path}")
+    stale = _check_stale(ctx, path)
+    if stale:
+        raise ValueError(stale)
     content = path.read_text(encoding="utf-8", errors="replace")
     old, new = args["old_string"], args["new_string"]
     if old == new:
@@ -126,7 +169,8 @@ async def _run_edit(args: dict, ctx: ToolContext) -> str:
     else:
         content = content.replace(old, new, 1)
     path.write_text(content, encoding="utf-8")
-    _read_state[str(path)] = len(content.splitlines())
+    mtime_ns, size = _stat_of(path)
+    _read_state_of(ctx)[str(path)] = {"mtime_ns": mtime_ns, "size": size, "lines": len(content.splitlines())}
     return f"已编辑 {path}（{count if args['replace_all'] else 1} 处替换）"
 
 
