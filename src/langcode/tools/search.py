@@ -81,6 +81,11 @@ async def _run_glob(args: dict, ctx: ToolContext) -> str:
     def _glob_sync() -> list[str]:
         matches: list[str] = []
         for path in sorted(root.glob(pattern)):
+            # 与 grep 同口径：跳过常见噪音目录（node_modules/.git 等），
+            # 避免海量依赖文件顶掉真实结果占满上限
+            rel_parts = path.relative_to(root).parts if path != root else ()
+            if any(part in SKIP_DIRS for part in rel_parts):
+                continue
             rel = path.relative_to(working_dir) if path.is_relative_to(working_dir) else path
             matches.append(f"{rel}/" if path.is_dir() else str(rel))
             if len(matches) >= GLOB_MAX_RESULTS:

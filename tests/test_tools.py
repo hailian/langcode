@@ -220,6 +220,16 @@ async def test_glob_matches_recursively(ctx, tmp_path):
     assert outcome.ok and "src/mod.py" in outcome.output and "top.py" in outcome.output
 
 
+async def test_glob_skips_noise_dirs(ctx, tmp_path):
+    """glob 与 grep 同口径跳过噪音目录：node_modules 依赖文件不顶掉真实结果。"""
+    (tmp_path / "node_modules" / "pkg").mkdir(parents=True)
+    (tmp_path / "node_modules" / "pkg" / "dep.py").write_text("z = 3\n", encoding="utf-8")
+    (tmp_path / "app.py").write_text("a = 0\n", encoding="utf-8")
+    outcome = await run("glob", create_default_registry(), {"pattern": "**/*.py"}, ctx)
+    assert outcome.ok and "app.py" in outcome.output
+    assert "node_modules" not in outcome.output
+
+
 async def test_grep_finds_with_lineno_and_skips_noise_dirs(ctx, tmp_path):
     (tmp_path / ".git").mkdir()
     (tmp_path / ".git" / "config").write_text("secret_in_git = 1\n", encoding="utf-8")
