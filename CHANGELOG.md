@@ -12,6 +12,7 @@
 
 ### Fixed
 
+- todo 清单实际跨会话残留，与 docstring 相反：`/new`、`/resume` 只 pop `read_state`，`todo_store` 从不清空——旧会话清单串台误导新会话的模型，`tools/todo.py` 声称「重启/换会话即清空」不成立。现在两处会话切换一并重置 `todo_store`。补回归测试锁定 `/new` 与 `/resume` 后清单为空（`repl/app.py`、`tests/test_session.py`）。
 - CLI `sessions` 子命令硬编码默认库路径：`SessionStore()` 与 `delete_thread_data(None, …)` 均无视 `session.store_path` 配置——自定义存储时 CLI 列表/删除与 REPL 操作两套库，`sessions rm` 可能删错目标。现在与 REPL 同源：配置的 store_path 透传给元数据存储与检查点清理（缺省仍回落 `~/.langcode/state/`）。补回归测试：配置路径同时透传两处（`cli.py`、`tests/test_session.py`）。
 - MCP JSON schema → pydantic 转换过浅：只映射顶层原始类型——嵌套 object 塌缩成 dict、array 丢元素类型；「required 但带 default」被降级为 `类型 | None`，下发模型的参数 schema 失真（模型可合法传 null）。现在 `_annotation_of` 递归展开：嵌套 object 生成嵌套 pydantic 模型（内部必填/类型语义保留）、array 递归取元素类型；required+default 保留真实类型与默认值；无 properties 的 object 与无法表达的组合类型（anyOf 等）仍回退 dict/str 保守处理。补嵌套/数组/必填默认值回归测试（`mcp_client.py`、`tests/test_mcp.py`）。
 - Esc 监听实现两处瑕疵：① `_esc_watch` 函数内 `import termios/tty` 在 Windows（无 termios）抛 ImportError，且 watcher task 从未被 await——异常悬空，每回合刷「Task exception was never retrieved」、Esc 静默失效无降级提示；现在捕获 ImportError 静默降级为不监听。② 回合结束时 watcher 只被置 None、不 cancel/await——其 finally 的终端规范模式恢复（TCSADRAIN）可与下一轮 prompt_toolkit 的 raw 模式设置竞争，回合开始时的旧 attrs 覆盖 prompt_toolkit 终端状态，行编辑可能错乱；现在 `_run_turn` 收场时 cancel+await 监听器，确保终端恢复先于下一次 prompt（轮询间隔 50ms，等待上限约一个周期）。主循环 finally 的重复清理随之简化。补无 termios 降级回归测试（`repl/app.py`、`tests/test_repl.py`）。

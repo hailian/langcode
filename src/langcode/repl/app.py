@@ -411,8 +411,10 @@ class REPLApp:
         self.ctx.session_id = session_id
         self.history = []
         self._fresh_session = True
-        # 已读快照是会话级状态：换会话即作废，编辑需重新 read_file
+        # 会话级状态随换会话作废：已读快照（编辑需重新 read_file）与
+        # todo 清单（todo.py 声称「换会话即清空」，此前实际残留）
         self.ctx.extra.pop("read_state", None)
+        self.ctx.extra["todo_store"] = []
         if self._runner is not None:
             self._runner.switch_thread(session_id)
             self._runner.last_values = {}
@@ -431,6 +433,7 @@ class REPLApp:
         self.history = []  # 历史由 checkpointer 提供
         self._fresh_session = False
         self.ctx.extra.pop("read_state", None)  # 已读快照不跨会话残留
+        self.ctx.extra["todo_store"] = []  # todo 清单同样不跨会话（与 todo.py 声明一致）
         if self._runner is not None:
             self._runner.switch_thread(record.id)
             self._runner.last_values = {}

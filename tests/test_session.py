@@ -164,6 +164,27 @@ async def test_repl_new_and_resume(repl_config, tmp_path):
         await app.aclose()
 
 
+async def test_repl_todo_store_resets_on_session_switch(repl_config, tmp_path):
+    """todo 清单不跨会话残留：/new 与 /resume 后必须清空（与 todo.py 声明一致，
+    此前只清 read_state，旧会话清单串台误导新会话的模型）。"""
+    from rich.console import Console
+
+    from langcode.repl.app import REPLApp
+
+    app = REPLApp(repl_config, working_dir=tmp_path, console=Console(record=True, width=100))
+    try:
+        await app._ensure_session()
+        first_id = app.ctx.session_id
+        app.ctx.extra["todo_store"] = [{"content": "旧会话遗留", "status": "pending"}]
+        app.handle_command("/new")
+        assert app.ctx.extra["todo_store"] == []
+        app.ctx.extra["todo_store"] = [{"content": "再次遗留", "status": "pending"}]
+        assert app.resume_session(first_id[:8])
+        assert app.ctx.extra["todo_store"] == []
+    finally:
+        await app.aclose()
+
+
 async def test_repl_delete_session_removes_metadata_and_checkpoint(repl_config, tmp_path):
     """删除会话：元数据行与 checkpointer thread 数据一并清理，删当前会话自动开新会话。"""
     from rich.console import Console
