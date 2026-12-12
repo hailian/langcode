@@ -12,6 +12,7 @@ mtime_ns/size/行数快照；write/edit 前校验：
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 from typing import Any
 
@@ -45,6 +46,8 @@ def _decode_file_bytes(path: Path) -> tuple[str, bool]:
     并在 read_state 里记 utf8=False——edit 据此拒绝：replace 产生的
     U+FFFD 一旦写回，原字节永久丢失。解码从字节进行（不走 text mode
     的通用换行翻译），\r\n 原样保留，配合 write_bytes 写回实现行尾保真。
+
+    同步阻塞 I/O：调用方经 asyncio.to_thread 执行，避免大文件卡住事件循环。
     """
     data = path.read_bytes()
     try:
@@ -90,11 +93,11 @@ async def _run_read(args: dict, ctx: ToolContext) -> str:
     if not path.is_file():
         raise ValueError(f"文件不存在: {path}")
     try:
-        content, strict_utf8 = _decode_file_bytes(path)
+        content, strict_utf8 = await asyncio.to_thread(_decode_file_bytes, path)
+        mtime_ns, size = _stat_of(path)
     except OSError as exc:
         raise ValueError(f"读取失败: {exc}") from exc
     lines = content.splitlines()
-    mtime_ns, size = _stat_of(path)
     _read_state_of(ctx)[str(path)] = {
         "mtime_ns": mtime_ns, "size": size, "lines": len(lines), "utf8": strict_utf8,
     }
@@ -126,7 +129,7 @@ async def _run_write(args: dict, ctx: ToolContext) -> str:
         if stale:
             raise ValueError(stale)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(args["content"].encode("utf-8"))
+    await asyncio.to_thread(path.write_bytes, args["content"].encode("utf-8"))
     mtime_ns, size = _stat_of(path)
     _read_state_of(ctx)[str(path)] = {"mtime_ns": mtime_ns, "size": size, "lines": len(args["content"].splitlines()), "utf8": True}
     note = outside or ""
@@ -183,7 +186,7 @@ async def _run_edit(args: dict, ctx: ToolContext) -> str:
             f"文件不是有效 UTF-8 编码（read_file 时已按替换字符显示），拒绝编辑："
             f"部分替换会把 U+FFFD 写回、原字节永久丢失；请先转码（如 iconv -f gbk -t utf-8）或用 write_file 整体重写: {path}"
         )
-    content, _ = _decode_file_bytes(path)
+    content, _ = await asyncio.to_thread(_decode_file_bytes, path)
     old, new = args["old_string"], args["new_string"]
     if old == new:
         raise ValueError("old_string 与 new_string 相同")
@@ -204,7 +207,7 @@ async def _run_edit(args: dict, ctx: ToolContext) -> str:
     else:
         content = content.replace(old, new, 1)
     # write_bytes 保真：不做编码转换，不翻译换行（\r\n 原样保留）
-    path.write_bytes(content.encode("utf-8"))
+    await asyncio.to_thread(path.write_bytes, content.encode("utf-8"))
     mtime_ns, size = _stat_of(path)
     _read_state_of(ctx)[str(path)] = {"mtime_ns": mtime_ns, "size": size, "lines": len(content.splitlines()), "utf8": True}
     return f"已编辑 {path}（{count if args['replace_all'] else 1} 处替换）"

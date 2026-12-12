@@ -12,6 +12,7 @@
 
 ### Fixed
 
+- 工具管线超时对同步阻塞 handler 形同虚设 + rg 子进程无超时无回收：① grep 的 rg 子进程此前无任何时限，rg 卡死（巨型仓库/NFS）时工具无限等待，且早停读取后只在有结果时 kill；rg 可用性探测同步 `subprocess.run(timeout=5)` 直接阻塞事件循环最长 5 秒、失败后永久缓存。② glob 遍历、纯 Python grep、fs 读写在事件循环内做同步阻塞 I/O——`run_tool` 的 `asyncio.wait_for` 计时依赖循环空转，大文件/大目录期间连超时回调都被卡住。现在：rg 探测改异步子进程（超时 kill+wait，仍进程级缓存）；rg 读循环受 `RG_TIMEOUT_S`（默认 30s）约束，超时/取消路径一律 kill+wait 回收；glob 与纯 Python grep 移入 `asyncio.to_thread`；fs 三个工具的读写也经 to_thread。补 rg 卡死回归测试（杀进程 + 回退纯 Python 出结果）（`tools/search.py`、`tools/fs.py`、`tests/test_tools.py`）。
 - workflow agent 步骤无任何超时：`timeout_ms` 字段此前只接线到 command 步骤（传给 bash 工具），agent 步骤完全不读取——模型卡死/单 turn 无限挂起时只有 max_turns 兜底，单 turn 内无时限，workflow 可无限挂起。现在 `_run_agent_step` 用 `asyncio.wait_for` 包住子代理回合，超时取消（SubagentRunner 的 finally 清理子线程、bash 工具按进程组回收），步骤产出「agent 步骤 X 超时（>Nms）」错误文本、流程继续；schema 字段注释同步说明两种类型的语义。补回归测试：挂起子代理 50ms 超时、后续步骤不受影响（`workflow/engine.py`、`workflow/schema.py`、`tests/test_workflow.py`）。
 - .env 解析：闭引号后跟行内注释被误判为多行未闭合引号，吞掉后续所有行（实测 `A="hello" # c\nB=world\n` 解析为空——A、B 全丢）；与「兼容 python-dotenv 风格」的声明不符（python-dotenv 对该组合处理正确）。现在引号值按位置找闭引号：同行闭合且其后只有空白/注释 → 去引号取值；多行值的闭合行带注释同样支持；闭引号后跟非注释内容视为非法行整行忽略（不吞后续）。补三组回归测试（同行闭引号+注释、多行闭合行+注释、非法闭合行隔离）（`config/loader.py`、`tests/test_config.py`）。
 - MCP 连接失败的 client 泄漏：`connect()` 在 `get_tools()` 成功后才把 client 存入 `_clients`，get_tools 抛异常时 client 对象被直接丢弃——`aclose` 永远关不到它，stdio 会话/子进程可能残留，与 0.2.0「防进程残留」的修复目标相悖。现在 get_tools 失败路径先 `_close_client`（从 aclose 抽出的单 client 关闭助手）再进入错误状态。补回归测试：FakeClient get_tools 抛错后必须收到 aclose（`mcp_client.py`、`tests/test_mcp.py`）。

@@ -279,6 +279,46 @@ async def test_grep_falls_back_to_python(ctx, tmp_path, monkeypatch):
         search_mod._RG_INFO = None
 
 
+async def test_grep_rg_timeout_kills_process_and_falls_back(ctx, tmp_path, monkeypatch):
+    """rg 卡死：读循环超时 → 杀 rg 进程（不留孤儿）→ 回退纯 Python 出结果。"""
+    import asyncio as _asyncio
+
+    from langcode.tools import search as search_mod
+
+    killed: list[bool] = []
+
+    class FakeStdout:
+        async def readline(self):
+            await _asyncio.sleep(3600)  # 模拟 rg 永不输出
+            return b""
+
+    class FakeProc:
+        def __init__(self):
+            self.stdout = FakeStdout()
+            self.returncode = None
+
+        def kill(self):
+            killed.append(True)
+            self.returncode = -9
+
+        async def wait(self):
+            return 0
+
+    async def fake_exec(*_a, **_k):
+        return FakeProc()
+
+    (tmp_path / "code.py").write_text("return 42\n", encoding="utf-8")
+    monkeypatch.setattr(search_mod.asyncio, "create_subprocess_exec", fake_exec)
+    monkeypatch.setattr(search_mod, "RG_TIMEOUT_S", 0.05)
+    search_mod._RG_INFO = (True, "fake ripgrep")  # 强制走 rg 快路径
+    try:
+        outcome = await run("grep", create_default_registry(), {"pattern": "42"}, ctx)
+        assert outcome.ok and "code.py:1: return 42" in outcome.output  # 已回退纯 Python
+        assert killed == [True]  # 卡死的 rg 被回收
+    finally:
+        search_mod._RG_INFO = None
+
+
 async def test_todo_write_and_read_roundtrip(ctx):
     todo_write = ToolRegistry()
     todo_write.register(todo_write_tool())

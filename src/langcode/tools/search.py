@@ -22,12 +22,22 @@ from langcode.tools.base import RiskLevel, SideEffectScope, ToolContext, ToolSpe
 SKIP_DIRS = {".git", "__pycache__", "node_modules", ".venv", "venv", ".ruff_cache", ".pytest_cache", "dist", "build", ".zcode"}
 SKIP_FILES = {".DS_Store"}
 
-# rg 可用性探测结果缓存（进程内一次；同步 subprocess.run，探测仅一次、耗时可忽略）
+# glob 结果条数上限
+GLOB_MAX_RESULTS = 200
+# grep 单行输出截断长度
+_LINE_CLIP = 300
+# rg 子进程超时（秒）：快路径也应有时限，超时杀进程并回退纯 Python
+RG_TIMEOUT_S = 30.0
+
+# rg 可用性探测结果缓存（进程内一次）
 _RG_INFO: tuple[bool, str] | None = None
 
 
-def _rg_available() -> tuple[bool, str]:
-    """探测 ripgrep：存在且 --version 可解析。返回 (可用, 版本或原因)。"""
+async def _rg_available() -> tuple[bool, str]:
+    """探测 ripgrep：存在且 --version 可解析。返回 (可用, 版本或原因)。
+
+    异步探测（带超时与进程回收），不阻塞事件循环；失败一律回退纯 Python。
+    """
     global _RG_INFO
     if _RG_INFO is not None:
         return _RG_INFO
@@ -36,13 +46,20 @@ def _rg_available() -> tuple[bool, str]:
         _RG_INFO = (False, "系统未安装 ripgrep（rg）")
         return _RG_INFO
     try:
-        import subprocess
-
-        proc = subprocess.run(
-            [exe, "--version"], capture_output=True, text=True, timeout=5, check=False,
+        proc = await asyncio.create_subprocess_exec(
+            exe, "--version",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
         )
-        version = proc.stdout.splitlines()[0] if proc.stdout else ""
-    except Exception:  # noqa: BLE001 —— 探测失败一律回退纯 Python
+        try:
+            stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=5)
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.wait()
+            _RG_INFO = (False, "ripgrep 探测超时")
+            return _RG_INFO
+        version = stdout.decode(errors="replace").splitlines()[0] if stdout else ""
+    except OSError:
         _RG_INFO = (False, "ripgrep 探测失败")
         return _RG_INFO
     _RG_INFO = (bool(version), version or "ripgrep 探测失败")
@@ -58,19 +75,26 @@ async def _run_glob(args: dict, ctx: ToolContext) -> str:
     root = Path(args["path"]) if args.get("path") else ctx.working_dir
     if not root.is_absolute():
         root = ctx.working_dir / root
-    matches: list[str] = []
-    truncated = False
-    for path in sorted(root.glob(args["pattern"])):
-        rel = path.relative_to(ctx.working_dir) if path.is_relative_to(ctx.working_dir) else path
-        matches.append(f"{rel}/" if path.is_dir() else str(rel))
-        if len(matches) >= 200:
-            truncated = True
-            break
+    pattern = args["pattern"]
+    working_dir = ctx.working_dir
+
+    def _glob_sync() -> list[str]:
+        matches: list[str] = []
+        for path in sorted(root.glob(pattern)):
+            rel = path.relative_to(working_dir) if path.is_relative_to(working_dir) else path
+            matches.append(f"{rel}/" if path.is_dir() else str(rel))
+            if len(matches) >= GLOB_MAX_RESULTS:
+                break
+        return matches
+
+    # 目录遍历是同步阻塞 I/O：放线程池执行，避免大目录树卡住事件循环
+    matches = await asyncio.to_thread(_glob_sync)
+    truncated = len(matches) >= GLOB_MAX_RESULTS
     if not matches:
-        return f"无匹配: {args['pattern']}（根目录 {root}）"
+        return f"无匹配: {pattern}（根目录 {root}）"
     out = "\n".join(matches)
     if truncated:
-        out += "\n…[匹配已达 200 条上限，已截断；请缩小 pattern 或指定更深的 path]"
+        out += f"\n…[匹配已达 {GLOB_MAX_RESULTS} 条上限，已截断；请缩小 pattern 或指定更深的 path]"
     return out
 
 
@@ -121,22 +145,38 @@ async def _grep_with_ripgrep(
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
-        # 流式读行：达到 max_results 即停并杀进程——--max-count 是每文件
-        # 上限，大仓库整段读入内存再截断会白白读海量结果
-        lines: list[str] = []
+    except OSError as exc:
+        raise RuntimeError(f"ripgrep 启动失败: {exc}") from exc
+
+    # 流式读行：达到 max_results 即停；整个读循环受 RG_TIMEOUT_S 约束——
+    # rg 卡死（NFS/巨型仓库等）时杀掉进程并回退纯 Python，而不是无限等待
+    lines: list[str] = []
+
+    async def _read_lines() -> None:
         while len(lines) < max_results:
             line = await proc.stdout.readline()
             if not line:
                 break
-            lines.append(line.decode(errors="replace").strip()[:300])
-        if lines:
-            proc.kill()  # 已取够结果，剩余输出直接丢弃
+            lines.append(line.decode(errors="replace").strip()[:_LINE_CLIP])
+
+    try:
+        await asyncio.wait_for(_read_lines(), timeout=RG_TIMEOUT_S)
+    except asyncio.TimeoutError:
+        proc.kill()
         await proc.wait()
-        if proc.returncode == 2:
-            # rg 对非法正则等错误返回 2：回退纯 Python 走统一错误通道
-            raise RuntimeError("ripgrep 解析失败")
-    except (asyncio.TimeoutError, OSError) as exc:
-        raise RuntimeError(f"ripgrep 执行失败: {exc}") from exc
+        raise RuntimeError(f"ripgrep 超时（>{RG_TIMEOUT_S}s）") from None
+    except BaseException:
+        # 读取路径取消/异常也回收进程，不留孤儿 rg
+        if proc.returncode is None:
+            proc.kill()
+            await proc.wait()
+        raise
+    if proc.returncode is None:
+        proc.kill()  # 已取够结果，剩余输出直接丢弃
+    await proc.wait()
+    if proc.returncode == 2:
+        # rg 对非法正则等错误返回 2：回退纯 Python 走统一错误通道
+        raise RuntimeError("ripgrep 解析失败")
     if not lines:
         return f"无匹配: {pattern}"
     if len(lines) == max_results:
@@ -144,14 +184,14 @@ async def _grep_with_ripgrep(
     return "\n".join(lines)
 
 
-async def _grep_python(args: dict, root: Path, ctx: ToolContext) -> str:
-    """纯 Python 回退：无 ripgrep 依赖，整文件读入、单文件 2MB 上限。"""
+def _grep_python_sync(args: dict, root: Path, ctx: ToolContext) -> str:
+    """纯 Python 回退（同步实现）：无 ripgrep 依赖，整文件读入、单文件 2MB 上限。
+
+    由调用方放线程池执行——os.walk + 逐文件读入是阻塞 I/O，直接跑在事件
+    循环里会让整个 REPL 卡住。
+    """
     flags = re.IGNORECASE if args["case_insensitive"] else 0
-    try:
-        regex = re.compile(args["pattern"], flags)
-    except re.error as exc:
-        # 抛出走 run_tool 统一错误通道（ok=False），模型可据此自纠错
-        raise ValueError(f"非法正则: {exc}") from exc
+    regex = re.compile(args["pattern"], flags)
     lines_out: list[str] = []
     for file in _iter_files(root, args.get("glob")):
         try:
@@ -163,25 +203,33 @@ async def _grep_python(args: dict, root: Path, ctx: ToolContext) -> str:
         rel = file.relative_to(ctx.working_dir) if file.is_relative_to(ctx.working_dir) else file
         for lineno, line in enumerate(text.splitlines(), start=1):
             if regex.search(line):
-                lines_out.append(f"{rel}:{lineno}: {line.strip()[:300]}")
+                lines_out.append(f"{rel}:{lineno}: {line.strip()[:_LINE_CLIP]}")
                 if len(lines_out) >= args["max_results"]:
                     lines_out.append("…[结果已达上限，请缩小搜索范围]")
                     return "\n".join(lines_out)
     return "\n".join(lines_out) if lines_out else f"无匹配: {args['pattern']}"
 
 
+async def _grep_python(args: dict, root: Path, ctx: ToolContext) -> str:
+    try:
+        return await asyncio.to_thread(_grep_python_sync, args, root, ctx)
+    except re.error as exc:
+        # 抛出走 run_tool 统一错误通道（ok=False），模型可据此自纠错
+        raise ValueError(f"非法正则: {exc}") from exc
+
+
 async def _run_grep(args: dict, ctx: ToolContext) -> str:
     root = Path(args["path"]) if args.get("path") else ctx.working_dir
     if not root.is_absolute():
         root = ctx.working_dir / root
-    rg_ok, _reason = _rg_available()
+    rg_ok, _reason = await _rg_available()
     if rg_ok:
         try:
             return await _grep_with_ripgrep(
                 root, args["pattern"], args.get("glob"), args["case_insensitive"], args["max_results"]
             )
         except (RuntimeError, OSError):
-            pass  # rg 失败（非法正则/执行错误）回退纯 Python，错误走统一通道
+            pass  # rg 失败（非法正则/执行错误/超时）回退纯 Python，错误走统一通道
     return await _grep_python(args, root, ctx)
 
 
