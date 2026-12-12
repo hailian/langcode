@@ -61,32 +61,41 @@ class MockModel(BaseChatModel):
         run_manager: CallbackManagerForLLMRun | None = None,
         **kwargs: Any,
     ) -> Iterator[ChatGenerationChunk]:
-        """把文本按字符切片产出，模拟流式输出；tool_calls 在最后一个分片携带。"""
+        """模拟真实 API 的流式产出：文本按字分片，tool_call 分片携带**分段 args**。
+
+        与真实 API 对齐的关键点：
+        - 多个 tool_call 各带独立 index（并行调用的聚合键）
+        - 同一调用的 args 以字符串片段跨分片下发（基类按 index 拼接后解析 JSON），
+          覆盖生产路径上"多分片批量聚合"的代码，否则该路径无测试锁定
+        """
         message = self._next_message()
         pieces = list(message.content) if isinstance(message.content, str) else [message.content]
         # 空内容也必须产出至少一个分片，否则基类判为无生成结果
         chunks = pieces if pieces else [""]
-        total = len(chunks)
-        for i, piece in enumerate(chunks):
-            kwargs_chunk: dict[str, Any] = {}
-            if message.tool_calls and i == total - 1:
-                # AIMessageChunk 通过 tool_call_chunks（args 为字符串）聚合 tool_calls
-                kwargs_chunk["tool_call_chunks"] = [
-                    {
-                        "name": tc["name"],
-                        "args": json.dumps(tc["args"], ensure_ascii=False),
-                        "id": tc.get("id") or f"call_{i}",
-                        "index": 0,
-                    }
-                    for tc in message.tool_calls
-                ]
-            if message.additional_kwargs.get("reasoning_content") and i == total - 1:
-                kwargs_chunk["additional_kwargs"] = {
-                    "reasoning_content": message.additional_kwargs["reasoning_content"]
-                }
-            yield ChatGenerationChunk(
-                message=AIMessageChunk(content=piece, id=message.id or "mock", **kwargs_chunk)
-            )
+        for piece in chunks:
+            yield ChatGenerationChunk(message=AIMessageChunk(content=piece, id=message.id or "mock"))
+        if not message.tool_calls:
+            return
+        for idx, tc in enumerate(message.tool_calls):
+            args_str = json.dumps(tc["args"], ensure_ascii=False)
+            half = max(1, len(args_str) // 2)
+            # 同一 index 的两段 args 在聚合时拼接为完整 JSON——锁定跨分片聚合路径；
+            # name/id 只在首段携带（基类按 index 聚合时拼接 name，全段携带会重复）
+            for frag_idx, frag in enumerate((args_str[:half], args_str[half:])):
+                yield ChatGenerationChunk(
+                    message=AIMessageChunk(
+                        content="",
+                        id=message.id or "mock",
+                        tool_call_chunks=[
+                            {
+                                "name": tc["name"] if frag_idx == 0 else "",
+                                "args": frag,
+                                "id": tc.get("id") or f"call_{idx}" if frag_idx == 0 else "",
+                                "index": idx,
+                            }
+                        ],
+                    )
+                )
 
     def _next_message(self) -> AIMessage:
         if self._cursor < len(self.steps):

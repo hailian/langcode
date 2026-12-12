@@ -79,6 +79,30 @@ def test_mock_model_stream_emits_chunks_and_tool_calls_at_tail():
     assert merged.tool_calls[0]["args"] == {"command": "pwd"}
 
 
+def test_mock_model_stream_parallel_tool_calls_aggregated_by_index():
+    """模拟真实 API 的并行调用流式下发：多个 tool_call 各带独立 index，
+    同一调用的 args 跨分片分段下发，聚合后还原为完整 args。"""
+    model = MockModel.from_steps([AIMessage(content="并行执行两件事", tool_calls=[
+        {"name": "bash", "args": {"command": "ls"}, "id": "c1"},
+        {"name": "read_file", "args": {"file_path": "a.txt"}, "id": "c2"},
+    ])])
+    merged = None
+    tool_chunks = []
+    for chunk in model.stream([]):
+        merged = chunk if merged is None else merged + chunk
+        if chunk.tool_call_chunks:
+            tool_chunks.append(chunk)
+    assert merged is not None
+    assert merged.content == "并行执行两件事"
+    calls = {tc["name"]: tc["args"] for tc in merged.tool_calls}
+    assert calls == {
+        "bash": {"command": "ls"},
+        "read_file": {"file_path": "a.txt"},
+    }
+    # args 确实跨分片下发（每个调用 2 段，合计 ≥2 个 tool 分片），锁定跨分片聚合被真实执行
+    assert len(tool_chunks) >= 2
+
+
 def test_mock_model_supports_bind_tools():
     model = MockModel.reply("ok")
     bound = model.bind_tools([{"type": "function", "function": {"name": "noop"}}])
