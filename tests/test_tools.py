@@ -295,9 +295,10 @@ async def test_output_truncation(ctx):
     tmp_big = Path(ctx.working_dir) / "big.txt"
     tmp_big.write_text("x" * 100_000 + "\n", encoding="utf-8")
     spec = reg.get("read_file")
-    spec.max_output_bytes = 100
+    spec.max_chars = 100
     outcome = await run_tool(spec, {"file_path": str(tmp_big)}, ctx)
     assert "输出已截断" in outcome.output
+    assert "offset" in outcome.output  # 截断附续读引导
 
 
 async def test_tool_timeout(ctx):

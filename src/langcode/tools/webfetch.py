@@ -181,4 +181,5 @@ def webfetch_tool() -> ToolSpec:
         risk_level=RiskLevel.MEDIUM,
         side_effect_scope=SideEffectScope.NETWORK,
         timeout_ms=45_000,
+        resume_hint="页面过长时可改用 bash curl + 管道过滤，或要求抓取更具体的子路径。",
     )

@@ -184,6 +184,7 @@ def read_file_tool() -> ToolSpec:
         concurrent_safe=True,
         risk_level=RiskLevel.LOW,
         side_effect_scope=SideEffectScope.NONE,
+        resume_hint="文件过大时用 offset/limit 分页读取后续内容。",
     )
 
 

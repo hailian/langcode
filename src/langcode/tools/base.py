@@ -15,8 +15,8 @@ from typing import Any
 
 import pydantic
 
-# 输出默认截断 64KB，防止工具结果撑爆上下文
-DEFAULT_MAX_OUTPUT_BYTES = 64 * 1024
+# 输出默认截断 64K 字符，防止工具结果撑爆上下文
+DEFAULT_MAX_OUTPUT_CHARS = 64_000
 
 
 class EmptyToolArgs(pydantic.BaseModel):
@@ -82,7 +82,9 @@ class ToolSpec:
     risk_level: RiskLevel = RiskLevel.MEDIUM
     side_effect_scope: SideEffectScope = SideEffectScope.NONE
     timeout_ms: int = 60_000
-    max_output_bytes: int = DEFAULT_MAX_OUTPUT_BYTES
+    max_chars: int = DEFAULT_MAX_OUTPUT_CHARS
+    # 截断时附给模型的续读引导（工具名差异化：如 read_file 的 offset/limit）
+    resume_hint: str = ""
     # 计划模式（只读探索）下是否可用；默认与 read_only 一致
     allowed_in_plan_mode: bool | None = None
 
@@ -91,13 +93,16 @@ class ToolSpec:
         return self.read_only if self.allowed_in_plan_mode is None else self.allowed_in_plan_mode
 
 
-def _truncate(text: str, max_bytes: int) -> str:
-    """按字节截断输出，并附加截断说明（模型需要知道结果不完整）。"""
-    encoded = text.encode("utf-8")
-    if len(encoded) <= max_bytes:
+def _truncate(text: str, max_chars: int, resume_hint: str = "") -> str:
+    """按字符截断（字节截断会把中文腰斩成乱码），附截断说明与分段获取引导。
+
+    resume_hint 按工具给出恢复路径（如 read_file 的 offset/limit），
+    让模型知道如何续读，而不是面对无引导的半截输出。
+    """
+    if len(text) <= max_chars:
         return text
-    cut = encoded[:max_bytes].decode("utf-8", errors="ignore")
-    return f"{cut}\n…[输出已截断，原始 {len(encoded)} 字节 > {max_bytes} 字节上限]"
+    hint = f"\n{resume_hint}" if resume_hint else ""
+    return f"{text[:max_chars]}\n…[输出已截断：原始 {len(text)} 字符 > {max_chars} 上限。{hint}]"
 
 
 async def run_tool(
@@ -121,4 +126,4 @@ async def run_tool(
         )
     except Exception as exc:  # noqa: BLE001 —— 工具错误应回灌模型自纠错，不向上抛
         return ToolOutcome(ok=False, output=f"工具 {spec.name} 执行失败: {type(exc).__name__}: {exc}")
-    return ToolOutcome(ok=True, output=_truncate(output, spec.max_output_bytes))
+    return ToolOutcome(ok=True, output=_truncate(output, spec.max_chars, spec.resume_hint))

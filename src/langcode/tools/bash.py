@@ -94,5 +94,6 @@ def bash_tool() -> ToolSpec:
         risk_level=RiskLevel.HIGH,
         side_effect_scope=SideEffectScope.SYSTEM,
         timeout_ms=600_000,
-        max_output_bytes=64 * 1024,
+        max_chars=64_000,
+        resume_hint="可改用更精确的命令（如 grep/tail -n）缩小输出，或用 bash 的 timeout_ms 与管道分段查看。",
     )
