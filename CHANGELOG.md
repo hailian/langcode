@@ -3,7 +3,7 @@
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 格式，
 每个功能一次提交，提交前先更新本文件。
 
-## [Unreleased]
+## [0.2.0] - 2026-12-12
 
 ### Added
 
@@ -60,6 +60,8 @@
 - `/workflow run` 运行期异常击穿 REPL 主循环：slash 命令的挂起协程现在被捕获渲染为错误，REPL 存活可继续输入；`langcode workflow` 子命令同样改为可读错误 + 非零退出码，不再打印裸 traceback；`output_step` 引用不存在的步骤从运行期提前到加载期校验（`repl/app.py`、`cli.py`、`workflow/schema.py`）。
 - `/clear` 在 checkpointer（默认交互模式）下不清上下文：只清了内存 `history` 而持久化状态原样保留，下一轮消息仍从检查点恢复；现在直接删除整个 thread 的检查点数据，下一轮从全新状态开始（`repl/app.py`、`repl/commands.py`）。
 - workflow `command` 步骤绕过权限系统：bash 命令步骤现与交互式 bash 走同一权限闸门（deny > critical > yolo > … > 模式默认），无审批 broker 时退化为全拒（宁拒勿放）；headless 下运行含 command 步骤的 workflow 需 yolo、allow 规则或交互确认（`workflow/engine.py`、`scripts/smoke.sh`）。
+
+## [0.1.0] - 2026-12-11
 
 ### Added
 
