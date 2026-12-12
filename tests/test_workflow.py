@@ -315,6 +315,25 @@ async def test_engine_reuses_injected_permission_service(engine_env):
     assert any("echo again" in entry[1] for entry in service.session_rules.list_entries())
 
 
+async def test_engine_final_report_only_from_agent_steps(engine_env):
+    """final_report 只由 agent 步骤产出：command 收尾不再覆盖报告
+    （此前 CLI 打印的是命令输出而非报告）。"""
+    config, registry, profiles, tmp_path, ctx = engine_env
+    engine = WorkflowEngine(
+        config, registry, profiles, tmp_path,
+        model_factory=lambda p: MockModel.reply("这是报告"),
+        approval_broker=AllowAllBroker(),
+    )
+    wf = WorkflowDef.model_validate(
+        _wf_dict([
+            {"id": "gen", "type": "agent", "prompt": "生成"},
+            {"id": "finish", "type": "command", "command": "echo step-done"},
+        ])
+    )
+    result = await engine.run(wf, {}, ctx)
+    assert result.final_report == "这是报告"  # 不被 command 输出覆盖
+
+
 async def test_engine_command_step_requires_permission(engine_env):
     """command 步骤必须过权限闸门：build+全拒 broker 拒绝执行；yolo 放行。"""
     config, registry, profiles, tmp_path, ctx = engine_env

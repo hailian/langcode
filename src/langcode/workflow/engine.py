@@ -230,7 +230,10 @@ class WorkflowEngine:
                 step_output = strip_exit_code(step_output)
 
             result.outputs[step.id] = step_output
-            result.final_report = step_output
+            if step.type == "agent":
+                # final_report 只由 agent 步骤产出（command 的输出是副作用回执，
+                # 不是报告；与「默认最后 agent 步骤产出」的落盘语义一致）
+                result.final_report = step_output
             await self._emit("step_done", {"step": step.id, "output": step_output})
 
         # 汇总报告写文件：优先 output_step 指定，否则最后一个 agent 步骤
