@@ -67,6 +67,10 @@ class SubagentRunner:
         if not profile.allow_subagents:
             disallowed.add("task")
         child_registry = self.registry.filter_names(profile.tools, disallowed)
+        if "skill" in child_registry.names() and "skill_loader" in parent_ctx.extra:
+            # skill 工具按需读 SKILL.md：子代理保留该工具就必须接线 loader，
+            # 否则是必然失败的死路径（skill_loader 无状态，跨 ctx 共享安全）
+            child_ctx.extra["skill_loader"] = parent_ctx.extra["skill_loader"]
 
         mode = "plan" if profile.permission_mode == "plan" else self.parent_mode
         service = PermissionService(config=self.config.permission, mode=mode)

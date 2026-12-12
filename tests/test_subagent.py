@@ -83,6 +83,46 @@ async def test_subagent_runner_isolated_run(parent_ctx, tmp_path):
     assert "子代理结论：general-purpose" in result
 
 
+async def test_subagent_skill_tool_gets_loader(parent_ctx, tmp_path, monkeypatch):
+    """子代理保留 skill 工具时 child_ctx 必须接线 skill_loader（此前必然报
+    「未配置 skill_loader」的死路径）；父 ctx 无 loader 时不注入。"""
+    import langcode.subagent.runner as runner_mod
+
+    config = langcodeConfig(provider={"mock": True})
+
+    def fake_loader(name: str) -> str:
+        return f"技能正文:{name}"
+
+    registry = create_default_registry()  # 默认注册表已含 skill 工具
+    runner = SubagentRunner(
+        config=config,
+        registry=registry,
+        approval_broker=None,
+        parent_mode="yolo",
+        model_factory=lambda profile: MockModel.reply("done"),
+    )
+    profile = builtin_profiles()[0]
+
+    captured: dict = {}
+    real_build_graph = runner_mod.build_agent_graph
+
+    def spy_build_graph(model, registry_arg, ctx, **kwargs):
+        captured["ctx"] = ctx
+        captured["registry"] = registry_arg
+        return real_build_graph(model, registry_arg, ctx, **kwargs)
+
+    monkeypatch.setattr(runner_mod, "build_agent_graph", spy_build_graph)
+    parent_ctx.extra["skill_loader"] = fake_loader
+    await runner.run(profile, "用技能", parent_ctx)
+    assert "skill" in captured["registry"].names()
+    assert captured["ctx"].extra["skill_loader"] is fake_loader  # 已接线
+
+    # 父 ctx 无 loader：不注入
+    parent_ctx.extra.pop("skill_loader")
+    await runner.run(profile, "再跑", parent_ctx)
+    assert "skill_loader" not in captured["ctx"].extra
+
+
 async def test_subagent_cleanup_checks_thread_checkpoint(parent_ctx):
     """子代理运行完成后清理其临时检查点线程（防子线程数据只增不减）。"""
     from langgraph.checkpoint.memory import InMemorySaver
