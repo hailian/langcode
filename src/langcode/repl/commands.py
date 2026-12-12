@@ -1,7 +1,6 @@
 """slash 命令解析与内置命令表。
 
-返回 (handled, should_quit)；handled=False 表示按普通输入交给 agent。
-后续功能提交（permission/session/workflow/mcp）会向此表注册新命令。
+handler 签名统一为 (app, args)；命令由 REPL 主循环经 handle_command 分发。
 """
 
 from __future__ import annotations

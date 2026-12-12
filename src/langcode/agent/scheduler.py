@@ -39,17 +39,19 @@ async def execute_tool_calls(
     specs: dict[str, ToolSpec],
     ctx: ToolContext,
 ) -> list[dict[str, Any]]:
-    """执行全部工具调用，返回 [{call, outcome}]（保持输入顺序）。"""
-    results: dict[int, dict[str, Any]] = {}
+    """执行全部工具调用，返回 [{call, outcome}]（保持输入顺序）。
+
+    按索引映射结果（gather 保序；此前用 id(call) 当字典键，依赖对象
+    存活期，属脆弱写法）。
+    """
+    results: list[dict[str, Any]] = []
     for batch in schedule_batches(tool_calls, specs):
         outcomes = await asyncio.gather(
             *[_run_one(call, specs, ctx) for call in batch],
             return_exceptions=False,
         )
-        for call, outcome in zip(batch, outcomes, strict=True):
-            results[id(call)] = {"call": call, "outcome": outcome}
-    # asyncio.gather 保序，id 映射只为防御性兜底
-    return [results[id(call)] for call in tool_calls]
+        results.extend({"call": call, "outcome": outcome} for call, outcome in zip(batch, outcomes, strict=True))
+    return results
 
 
 async def _run_one(

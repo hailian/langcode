@@ -12,6 +12,7 @@
 
 ### Fixed
 
+- 杂项坏味道清理（#39）：① 删除零消费者的死元数据 `destructive`（字段定义+两处声明）；② `EmptyToolArgs`/`EmptyArgs` 两处重复 → 统一为 `base.EmptyArgs`；③ scheduler 以 `id(call)` 当字典键（依赖对象存活期的脆弱写法）→ 改索引映射；④ bash 命令超时上限与 ToolSpec 兜底同为 600s 致双计时器同时到期、错误来源不确定 → 兜底提至 660s；⑤ 凭据剥离的 `_KEY` 模式过粗误伤 GPG_KEY/KEYSTORE → 改为具体密钥名（API_KEY/ACCESS_KEY/…）；⑥ `_db` 未在 `__init__` 初始化致早抛错时 aclose 触发 AttributeError 掩盖原始异常 → 先置 None；⑦ 会话标题截断不去换行 → 取首行+省略号；⑧ commands.py 过时 docstring（「返回 (handled, should_quit)」早已不符）→ 改写；⑨ registry 方法内 import run_tool → 上提模块级；⑩ search 两处重复的根目录相对路径解析 → 抽 `_resolve_root`（`tools/*`、`agent/scheduler.py`、`repl/app.py`、`repl/commands.py`）。
 - 会话前缀查找两处精度问题：① `find()` 用 LIKE，前缀含 `%`/`_` 被当通配符放大匹配（`ab_12` 会命中 `abX12`）；② `updated_at` 精确到秒，同秒两条会话在 ORDER BY 下顺序不定，前缀「不唯一」判定可能误判。现在 LIKE 前缀先转义（ESCAPE `\`），`updated_at` 改毫秒精度（timespec="milliseconds"）。补两例回归测试（`session/store.py`、`tests/test_session.py`）。
 - `langcode -p ""` 空串静默落入交互模式：`-p` 为 falsy 时直接走交互分支，用户预期单轮却进了 REPL。现在 `args.prompt is not None` 判空显式，`-p ""` 报错退出码 2。补回归测试（`cli.py`、`tests/test_session.py`）。
 - `/` 开头的输入一律进命令通道：未知命令提示后直接丢弃，模型无法处理「/etc/hosts 怎么配」这类以路径开头的提问。现在先查命令表，未命中的 `/` 开头输入交给 agent（附「未匹配命令，交给模型处理」提示），已知命令行为不变。补回归测试（`repl/app.py`、`tests/test_repl.py`）。

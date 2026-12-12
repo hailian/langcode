@@ -70,6 +70,7 @@ class REPLApp:
         )
         self.store = session_store or SessionStore(meta_path)
         self.checkpointer: Any | None = None
+        self._db: Any = None  # aiosqlite 连接（_ensure_session 打开；先初始化防早抛错时 finally 访问 AttributeError）
         self._session_ready = False
         self._fresh_session = True
         self._pending_async: Any | None = None  # slash 命令挂起的异步任务（如 /compact）
@@ -347,7 +348,7 @@ class REPLApp:
         import pydantic
 
         from langcode.mcp_client import json_schema_to_model
-        from langcode.tools.base import EmptyToolArgs, RiskLevel, SideEffectScope, ToolSpec
+        from langcode.tools.base import EmptyArgs, RiskLevel, SideEffectScope, ToolSpec
 
         for server, tool in self.mcp.all_tools():
             spec_name = f"mcp__{server}__{tool.name}"
@@ -361,7 +362,7 @@ class REPLApp:
             elif args_schema is None or not (
                 isinstance(args_schema, type) and issubclass(args_schema, pydantic.BaseModel)
             ):
-                args_schema = pydantic.create_model(f"{spec_name}_Args", __base__=EmptyToolArgs)
+                args_schema = pydantic.create_model(f"{spec_name}_Args", __base__=EmptyArgs)
 
             def _make_handler(t):
                 async def _handler(args: dict, ctx: ToolContext) -> str:
@@ -390,7 +391,8 @@ class REPLApp:
             self._fresh_session
             and await asyncio.to_thread(self.store.get, self.ctx.session_id) is not None
         ):
-            title = prompt[:40]
+            # 标题去换行并加省略号：多行输入截断到 40 字时保留首行语义
+            title = prompt.splitlines()[0][:40] + ("…" if len(prompt.splitlines()[0]) > 40 else "")
             await asyncio.to_thread(self.store.touch, self.ctx.session_id, title)
             self._fresh_session = False
 

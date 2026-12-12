@@ -27,9 +27,12 @@ class BashArgs(pydantic.BaseModel):
 # 按名包含这些片段的环境变量不传给 bash：防 LLM 生成的命令在
 # yolo/已批准场景下外泄 API key 等凭据（README 已声明非安全沙箱，此为纵深防御）。
 # 只按名匹配：值过滤会误伤正常变量（如说明文字恰好含 token 的配置项）。
+# 密钥类用具体名（API_KEY/ACCESS_KEY/…）而非泛化的 "_KEY"：后者会误剥
+# GPG_KEY、KEYSTORE 等非凭据变量。宁可漏剥不可误伤，按需追加具体名。
 _SENSITIVE_ENV_NAME_PATTERNS = (
-    "API_KEY", "_KEY", "_TOKEN", "_SECRET", "_PASSWORD", "_PASSWD",
-    "_CREDENTIAL", "SESSION_KEY",
+    "API_KEY", "ACCESS_KEY", "SECRET_KEY", "PRIVATE_KEY", "MASTER_KEY", "SESSION_KEY",
+    "API_TOKEN", "ACCESS_TOKEN", "REFRESH_TOKEN", "AUTH_TOKEN", "BEARER_TOKEN",
+    "_TOKEN", "_SECRET", "_PASSWORD", "_PASSWD", "_CREDENTIAL", "_CREDENTIALS",
 )
 
 
@@ -100,11 +103,12 @@ def bash_tool() -> ToolSpec:
         handler=_run_bash,
         args_model=BashArgs,
         read_only=False,
-        destructive=False,
         concurrent_safe=False,
         risk_level=RiskLevel.HIGH,
         side_effect_scope=SideEffectScope.SYSTEM,
-        timeout_ms=600_000,
+        # 工具级兜底必须大于命令级上限（600s）：否则用户传满上限时两层
+        # 计时同时到期，"工具超时"与"命令超时"的错误来源不确定
+        timeout_ms=660_000,
         max_chars=64_000,
         resume_hint="可改用更精确的命令（如 grep/tail -n）缩小输出，或用 bash 的 timeout_ms 与管道分段查看。",
     )

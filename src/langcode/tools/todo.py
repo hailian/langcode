@@ -11,17 +11,19 @@ from typing import Any
 
 import pydantic
 
-from langcode.tools.base import RiskLevel, SideEffectScope, ToolContext, ToolSpec
+from langcode.tools.base import (
+    EmptyArgs,
+    RiskLevel,
+    SideEffectScope,
+    ToolContext,
+    ToolSpec,
+)
 
 
 class TodoItem(pydantic.BaseModel):
     content: str
     status: str = pydantic.Field(default="pending", description="pending | in_progress | completed")
     priority: str = pydantic.Field(default="medium", description="high | medium | low")
-
-
-class EmptyArgs(pydantic.BaseModel):
-    """无参工具的入参模型（pydantic 不允许直接实例化 BaseModel）。"""
 
 
 

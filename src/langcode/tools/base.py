@@ -15,12 +15,12 @@ from typing import Any
 
 import pydantic
 
-# 输出默认截断 64K 字符，防止工具结果撑爆上下文
+# 输出默认截断 64K 字符（64,000），防止工具结果撑爆上下文
 DEFAULT_MAX_OUTPUT_CHARS = 64_000
 
 
-class EmptyToolArgs(pydantic.BaseModel):
-    """无参工具的入参模型（pydantic 不允许直接实例化 BaseModel）。"""
+class EmptyArgs(pydantic.BaseModel):
+    """无参工具的入参模型（pydantic 不允许直接实例化 BaseModel）。所有工具共用。"""
 
 
 
@@ -76,7 +76,6 @@ class ToolSpec:
     handler: Callable[[dict[str, Any], ToolContext], Awaitable[str]]
     args_model: type[pydantic.BaseModel]
     read_only: bool = False
-    destructive: bool = False
     # 能否与其他工具并行执行；写文件/执行命令等按批串行
     concurrent_safe: bool = False
     risk_level: RiskLevel = RiskLevel.MEDIUM

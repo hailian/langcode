@@ -6,7 +6,7 @@ from typing import Any
 
 from langchain_core.tools import StructuredTool
 
-from langcode.tools.base import ToolContext, ToolSpec
+from langcode.tools.base import ToolContext, ToolSpec, run_tool
 
 
 class ToolRegistry:
@@ -50,7 +50,6 @@ class ToolRegistry:
         每个 Spec 包一层把 kwargs dict 转给统一执行入口 run_tool，
         保证校验/超时/截断对所有工具一致。
         """
-        from langcode.tools.base import run_tool
 
         tools: list[StructuredTool] = []
         for spec in self.all():

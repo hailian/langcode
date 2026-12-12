@@ -71,10 +71,16 @@ class GlobArgs(pydantic.BaseModel):
     path: str | None = pydantic.Field(default=None, description="搜索根目录（默认工作目录）")
 
 
-async def _run_glob(args: dict, ctx: ToolContext) -> str:
+def _resolve_root(ctx: ToolContext, args: dict) -> Path:
+    """解析搜索根目录：相对路径拼 working_dir，默认工作目录。"""
     root = Path(args["path"]) if args.get("path") else ctx.working_dir
     if not root.is_absolute():
         root = ctx.working_dir / root
+    return root
+
+
+async def _run_glob(args: dict, ctx: ToolContext) -> str:
+    root = _resolve_root(ctx, args)
     pattern = args["pattern"]
     working_dir = ctx.working_dir
 
@@ -224,9 +230,7 @@ async def _grep_python(args: dict, root: Path, ctx: ToolContext) -> str:
 
 
 async def _run_grep(args: dict, ctx: ToolContext) -> str:
-    root = Path(args["path"]) if args.get("path") else ctx.working_dir
-    if not root.is_absolute():
-        root = ctx.working_dir / root
+    root = _resolve_root(ctx, args)
     rg_ok, _reason = await _rg_available()
     if rg_ok:
         try:
