@@ -82,7 +82,9 @@ def _parse_dotenv(content: str) -> dict[str, str]:
     兼容其他工具（python-dotenv 风格）的常见写法：
     - `export KEY=value` 前缀剥除
     - 未加引号的值允许行内注释（`KEY=value # 注释`）
-    - 单/双引号包裹的值可含换行（多行）、引号内的 # 不视为注释
+    - 单/双引号包裹的值可含换行（多行）、引号内的 # 不视为注释；
+      闭引号后允许空白/行内注释（`KEY="v" # 注释`，python-dotenv 兼容），
+      闭引号后跟其他内容视为非法行忽略
     - `KEY=`（空值）保留为空串；`KEY`（无 =）忽略
     """
     values: dict[str, str] = {}
@@ -103,18 +105,19 @@ def _parse_dotenv(content: str) -> dict[str, str]:
             if not key:
                 continue
             value = value.strip()
-            if len(value) >= 2 and value[0] in ("'", '"') and value[-1] == value[0]:
-                # 同行闭合的成对引号：去引号
-                values[key] = value[1:-1]
-                continue
             quote_char = value[0] if value[:1] in ("'", '"') else ""
             if quote_char:
-                body = value[1:]
-                if body.endswith(quote_char) and len(body) >= 1:
-                    # 引号在此行闭合（含引号内换行已处理）
-                    values[key] = body[:-1]
+                closing = value.find(quote_char, 1)
+                if closing != -1:
+                    # 同行闭合：闭引号之后只允许空白/行内注释（python-dotenv 风格
+                    # `KEY="v" # 注释`）；出现其他内容视为非法行，整行忽略
+                    tail = value[closing + 1 :].strip()
+                    if tail and not tail.startswith("#"):
+                        continue
+                    values[key] = value[1:closing]
                     continue
-                pending_key, pending_value = key, [body]
+                # 引号跨行未闭合
+                pending_key, pending_value = key, [value[1:]]
             else:
                 # 未加引号：允许行内注释（必须空格+# 开头，避免误伤 URL 值）
                 cut = value.find(" #")
@@ -123,14 +126,17 @@ def _parse_dotenv(content: str) -> dict[str, str]:
                 values[key] = value
         else:
             # 累积引号多行值
-            body = raw_line
-            if body.endswith(quote_char):
-                body = body[:-1]
-                pending_value.append(body)
-                values[pending_key] = "\n".join(pending_value)
-                pending_key, pending_value, quote_char = None, [], ""
+            closing = raw_line.find(quote_char)
+            if closing != -1:
+                tail = raw_line[closing + 1 :].strip()
+                if tail and not tail.startswith("#"):
+                    pending_value.append(raw_line)  # 非法闭合行：保守继续累积
+                else:
+                    pending_value.append(raw_line[:closing])
+                    values[pending_key] = "\n".join(pending_value)
+                    pending_key, pending_value, quote_char = None, [], ""
             else:
-                pending_value.append(body)
+                pending_value.append(raw_line)
     return values
 
 

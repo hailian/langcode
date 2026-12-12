@@ -196,6 +196,21 @@ def test_dotenv_parser_multiline_quoted_values():
     assert values["SINGLE"] == "多行单引号\n第二行"
 
 
+def test_dotenv_parser_quoted_value_with_trailing_comment():
+    """闭引号后跟行内注释（python-dotenv 风格）：此前被误判为未闭合引号、
+    吞掉后续所有行（实测 A、B 全丢）。"""
+    from langcode.config.loader import _parse_dotenv
+
+    values = _parse_dotenv('A="hello" # trailing comment\nB=world\n')
+    assert values == {"A": "hello", "B": "world"}
+    # 多行值闭合行带注释
+    values2 = _parse_dotenv('MSG="第一行\n第二行" # note\nC=3\n')
+    assert values2 == {"MSG": "第一行\n第二行", "C": "3"}
+    # 闭引号后跟非注释内容：非法行整行忽略，不影响后续
+    values3 = _parse_dotenv('KEY="a" junk\nD=4\n')
+    assert values3 == {"D": "4"}
+
+
 def test_dotenv_parser_empty_and_malformed_lines():
     """KEY= 空值保留；无 = 的行忽略；KEY（只有键）不崩。"""
     from langcode.config.loader import _parse_dotenv
