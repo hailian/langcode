@@ -703,6 +703,17 @@ class REPLApp:
         if self.checkpointer is not None:
             if hasattr(self.checkpointer, "adelete_thread"):
                 await self.checkpointer.adelete_thread(self._thread_id)
+            else:
+                # 旧版 langgraph-checkpoint-sqlite 无 adelete_thread：按同一 db
+                # 路径开独立连接删检查点数据，而非静默不清持久状态
+                db_path = (
+                    Path(self.config.session.store_path)
+                    if self.config.session.store_path
+                    else default_store_path()
+                )
+                from langcode.session.store import delete_thread_data
+
+                await delete_thread_data(db_path, self._thread_id)
 
     def handle_command(self, text: str) -> bool:
         """执行 slash 命令；返回 False 表示命令未识别。"""
