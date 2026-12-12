@@ -713,3 +713,43 @@ async def test_oversized_image_rejected_at_input(app, tmp_path):
     assert content is not None
     assert content[0]["text"].count("small.png") == 1
     assert content[1]["image_url"]["url"].startswith("data:image/png;base64,")
+
+
+async def test_stop_hook_multi_round_continues_then_caps(tmp_path, monkeypatch):
+    """Stop hook 可多轮续跑（持续守护语义），上限 3 轮防死循环。"""
+    from langchain_core.messages import AIMessage
+    from rich.console import Console
+
+    from langcode.config.models import langcodeConfig
+    from langcode.hooks.runner import HookOutcome
+    from langcode.repl.app import REPLApp
+
+    config = langcodeConfig(provider={"mock": True}, session={"store_path": str(tmp_path / "m.db")})
+    app = REPLApp(config, working_dir=tmp_path, console=Console(record=True, width=100))
+    try:
+        await app._ensure_session()
+        calls: list[str] = []
+        real_run = app.runner.run
+
+        async def recording_run(text, callbacks=None, history=None, multimodal_content=None):
+            calls.append(text)
+            return await real_run(text, callbacks, history=history, multimodal_content=multimodal_content)
+
+        monkeypatch.setattr(app.runner, "run", recording_run)
+
+        async def always_continue(event, payload):
+            return HookOutcome(continue_turn=True)
+
+        monkeypatch.setattr(app.hooks, "run_event", always_continue)
+        monkeypatch.setattr(app.hooks, "is_enabled", lambda: True)
+
+        final = await app.process_input("做点事")
+        assert isinstance(final, AIMessage)
+        # 原始 1 轮 + 补充 3 轮（上限），Stop 事件被触发 3 次均续跑
+        assert len(calls) == 4
+        text = app.console.export_text()
+        assert "已达上限（3 轮）" in text
+        assert text.count("补充一轮（1/3）") == 1
+        assert text.count("补充一轮（3/3）") == 1
+    finally:
+        await app.aclose()

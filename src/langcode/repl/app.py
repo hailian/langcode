@@ -30,6 +30,10 @@ _MODE_PROMPT_STYLES = {
     "yolo": "ansired",
 }
 
+# Stop hook 补充轮上限：每轮补充轮结束重新触发 Stop，hook 可多轮续跑
+# （持续守护类场景），但不可无限续——防 hook 死循环
+MAX_STOP_HOOK_CONTINUES = 3
+
 
 class REPLApp:
     """一个应用实例对应一个会话；交互循环与 -p 单轮模式共用。"""
@@ -896,19 +900,22 @@ class REPLApp:
         await asyncio.to_thread(self.store.touch, self.ctx.session_id)
         self.history = list(self.runner.last_values.get("messages", self.history))
         self.streamed_last_turn = self.renderer.end_stream()
-        # Stop hook：可要求带附加上下文再跑一轮（限一次，防循环）
+        # Stop hook：continue:true 即触发补充轮；有 additionalContext 用之，
+        # 没有则给通用续跑指令（continue 与 context 不再隐式绑定）。
+        # 每轮补充轮结束重新触发 Stop——hook 可表达「持续守护」语义
+        # （如连续多轮 lint 守门），上限 MAX_STOP_HOOK_CONTINUES 防死循环。
         if self.hooks.is_enabled() and final is not None:
-            stop = await self.hooks.run_event(
-                "Stop", {"reason": "turn_completed", "final": str(final.content)[:400]}
-            )
-            self._log_hook_failures(stop)
-            if stop.continue_turn:
-                # continue: true 即触发补充轮；有 additionalContext 用之，
-                # 没有则给通用续跑指令（continue 与 context 不再隐式绑定）
+            for _ in range(MAX_STOP_HOOK_CONTINUES):
+                stop = await self.hooks.run_event(
+                    "Stop", {"reason": "turn_completed", "final": str(final.content)[:400]}
+                )
+                self._log_hook_failures(stop)
+                if not stop.continue_turn:
+                    break
                 extra = "\n\n".join(stop.additional_context) if stop.additional_context else (
                     "（Stop hook 请求补充一轮：请继续完成剩余工作，若任务已完成请说明状态）"
                 )
-                self.renderer.info("Stop hook 请求补充一轮")
+                self.renderer.info(f"Stop hook 请求补充一轮（{_ + 1}/{MAX_STOP_HOOK_CONTINUES}）")
                 final = await self._run_turn(
                     self.runner.run(extra, self.build_callbacks(), history=self.history)
                 )
@@ -916,6 +923,8 @@ class REPLApp:
                     return None
                 self.history = list(self.runner.last_values.get("messages", self.history))
                 self.streamed_last_turn = self.renderer.end_stream()
+            else:
+                self.renderer.info(f"Stop hook 续跑已达上限（{MAX_STOP_HOOK_CONTINUES} 轮），不再续跑")
         return final
 
     async def run_once(self, prompt: str) -> str | None:
