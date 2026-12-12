@@ -12,6 +12,7 @@
 
 ### Fixed
 
+- 系统提示词平台信息硬编码"linux"：在 macOS/Windows 上会向模型报告错误的平台、影响命令建议；改为 `platform.system()`/`platform.machine()` 实时取值（`agent/prompts.py`；bash 工具的 `LC_ALL` 平台限定已在 bash 隔离提交中处理）。
 - aiosqlite 直接 import 但未声明依赖：`repl/app.py` 依赖 langgraph-checkpoint-sqlite 的传递依赖，上游变动即断；pyproject 显式声明 `aiosqlite>=0.19`。
 - explore 内置子代理白名单与 plan 权限冲突：白名单含 `todo_write`，但子代理 `permission_mode="plan"` 时 `todo_write`（read_only=False）必被闸门拒绝——白名单给了也用不了。`todo_write` 只写会话内内存清单、无文件/命令副作用，标记 `allowed_in_plan_mode=True`，plan 只读探索模式放行（与主流编码 agent 的 plan 模式允许 TodoWrite 一致）；真正的文件写操作在 plan 下仍被拒绝（`tools/todo.py`）。
 - 死配置与静默降级：`workflow.step_timeout_ms`、`workflow.allow_nested_task` 从未被执行引擎读取（引擎用步骤自身 `timeout_ms`，嵌套由 profile 的 `allow_subagents` 控制），已移除（pydantic 默认忽略未知键，旧配置文件不受影响）；hooks `PermissionRequest` 是死分支（不在支持事件表）已删；`hooks.events` 事件名拼错此前静默不执行，现在加载期报错；agent frontmatter `permission_mode` 写非法值此前静默降级为 auto，现在该文件被跳过并在会话就绪时提示原因；删除从未被调用的 `AgentProfile.merged()`（`config/models.py`、`hooks/runner.py`、`subagent/profile.py`、`repl/app.py`）。

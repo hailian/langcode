@@ -155,3 +155,14 @@ async def test_parallel_safe_tools_execute_in_batch(registry, ctx, tmp_path):
     final = await runner.run("读两个文件", AgentCallbacks(on_tool_result=on_tool_result))
     assert final.content == "两个都读了"
     assert any("one" in r for r in results) and any("two" in r for r in results)
+
+
+def test_system_prompt_reports_real_platform(tmp_path):
+    """环境信息里的平台取自 platform.system()，不再硬编码 linux。"""
+    import platform
+
+    from langcode.agent.prompts import build_system_prompt
+
+    prompt = build_system_prompt(tmp_path, "test-model")
+    assert f"平台: {platform.system()}" in prompt
+    assert "平台: linux" not in prompt or platform.system() == "Linux"

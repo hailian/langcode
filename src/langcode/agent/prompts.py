@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime
+import platform
 import subprocess
 from pathlib import Path
 
@@ -51,7 +52,7 @@ def build_system_prompt(
     env_lines = [f"- 工作目录: {cwd}", f"- 日期: {today}", f"- 模型: {model_name}"]
     if branch:
         env_lines.append(f"- git 分支: {branch}")
-    env_lines.append("- 平台: linux")
+    env_lines.append(f"- 平台: {platform.system()}（{platform.machine()}）")
     identity = (
         system_prefix
         if system_prefix
