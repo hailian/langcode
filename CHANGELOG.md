@@ -12,6 +12,7 @@
 
 ### Fixed
 
+- MCP 连接失败的 client 泄漏：`connect()` 在 `get_tools()` 成功后才把 client 存入 `_clients`，get_tools 抛异常时 client 对象被直接丢弃——`aclose` 永远关不到它，stdio 会话/子进程可能残留，与 0.2.0「防进程残留」的修复目标相悖。现在 get_tools 失败路径先 `_close_client`（从 aclose 抽出的单 client 关闭助手）再进入错误状态。补回归测试：FakeClient get_tools 抛错后必须收到 aclose（`mcp_client.py`、`tests/test_mcp.py`）。
 - README 安全边界说明夸大元字符防护能力：只说「非安全沙箱」但未点破元字符防护的具体盲区——它只挡 shell 操作符拼接，挡不住工具自身的命令执行向量（`git clone ext::sh -c …`、`find -exec`、`python -c`、`awk system()` 等，实测 `bash:git *` allow 规则 + build 模式免确认放行 ext:: 向量）。现补充具体向量示例与「宽前缀 allow 规则可被借道执行任意命令，授权范围按需收紧」的指引（`README.md`，纯文档修正）。
 - HEAD 提交 lint 不干净致 CI 必红：`ruff check .` 报 3 处（tests/test_mcp.py import 排序 I001、tests/test_permission.py 未用导入 F401、tests/test_tools.py 未用变量 F841），CI 在 push/PR 时跑同一命令。已全部清零（ruff --fix + 手工删除死变量），master 恢复 lint 全绿。
 - workflow 使用一次性 PermissionService，会话级「总是允许」不互通：引擎此前自建 `PermissionService`，REPL 交互会话里用户批准的「总是允许」对 workflow command 步骤不生效（重复弹确认），workflow 内新批准的 always 也写进一次性服务、run 结束即丢。现在 `WorkflowEngine` 新增 `permission_service` 注入参数，REPL `run_workflow` 传入主服务——会话规则双向互通；headless（CLI 子命令）无注入时保持一次性服务行为。补两例回归测试：预置会话规则放行 command、workflow 内 always 写回主服务（`workflow/engine.py`、`repl/app.py`、`tests/test_workflow.py`）。

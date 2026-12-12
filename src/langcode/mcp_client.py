@@ -114,7 +114,13 @@ class McpManager:
                 continue
             try:
                 client = MultiServerMCPClient({name: connection})
-                tools = await client.get_tools()
+                try:
+                    tools = await client.get_tools()
+                except BaseException:
+                    # 连接失败也必须关闭已构造的 client：stdio 会话/子进程可能已启动，
+                    # 不入 _clients 意味着 aclose 永远关不到它（进程/连接泄漏）
+                    await self._close_client(client)
+                    raise
                 self._clients[name] = client
                 self._tools[name] = tools
                 self._status[name] = McpServerStatus(name, server.type, True, tool_count=len(tools))
@@ -139,6 +145,23 @@ class McpManager:
                 ordered.append(self._status[name])
         return ordered
 
+    @staticmethod
+    async def _close_client(client: Any) -> None:
+        """尽力关闭单个 client（aclose/close 依次尝试，同步/异步兼容）。"""
+        import inspect
+
+        for closer_name in ("aclose", "close"):
+            closer = getattr(client, closer_name, None)
+            if closer is None:
+                continue
+            try:
+                result = closer()
+                if inspect.isawaitable(result):
+                    await result
+            except Exception:  # noqa: BLE001 —— 清理尽力而为
+                pass
+            break
+
     async def aclose(self) -> None:
         """释放 client 引用并尽力关闭底层连接。
 
@@ -146,19 +169,7 @@ class McpManager:
         stdio/http 连接，client 本身不持有持久会话；对旧版可能持有持久
         session/子进程的实现，尽力调用其 aclose/close，避免进程残留。
         """
-        import inspect
-
         for client in self._clients.values():
-            for closer_name in ("aclose", "close"):
-                closer = getattr(client, closer_name, None)
-                if closer is None:
-                    continue
-                try:
-                    result = closer()
-                    if inspect.isawaitable(result):
-                        await result
-                except Exception:  # noqa: BLE001 —— 退出清理尽力而为
-                    pass
-                break
+            await self._close_client(client)
         self._clients = {}
         self._tools = {}

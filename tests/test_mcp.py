@@ -85,6 +85,34 @@ async def test_failed_server_isolated(tmp_path):
     await manager.aclose()
 
 
+async def test_failed_connect_closes_client(tmp_path, monkeypatch):
+    """get_tools 失败时已构造的 client 必须被关闭（否则 stdio 子进程/会话泄漏，
+    aclose 永远关不到未入册的 client）。"""
+    import langchain_mcp_adapters.client as adapters_client
+
+    closed: list[object] = []
+
+    class FakeClient:
+        def __init__(self, connections) -> None:
+            self.connections = connections
+
+        async def get_tools(self):
+            raise RuntimeError("boom")
+
+        async def aclose(self):
+            closed.append(self)
+
+    monkeypatch.setattr(adapters_client, "MultiServerMCPClient", FakeClient)
+    config = McpConfig(
+        enabled=True, servers={"boom": McpServerConfig(type="http", url="http://127.0.0.1:1/mcp")}
+    )
+    manager = McpManager(config, tmp_path)
+    statuses = await manager.connect()
+    assert not statuses[0].connected and "RuntimeError" in statuses[0].error
+    assert len(closed) == 1  # 泄漏路径：此前失败 client 不被关闭
+    assert manager._clients == {}
+
+
 async def test_mcp_tool_spec_registered_and_callable(tmp_path, server_cfg):
     """MCP 工具桥接为 ToolSpec（mcp__math__add）并可通过 run_tool 调用。"""
     config = McpConfig(enabled=True, servers={"math": server_cfg})
