@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from pathlib import Path
 from typing import Any
@@ -531,12 +532,25 @@ class REPLApp:
             provider = self.config.provider
             model_label = f"{provider.model}（mock）" if provider.mock else provider.model
             self.renderer.info(f"langcode 已就绪 · {model_label} · 会话 {self.ctx.session_id[:8]} · /help 查看命令 · /quit 退出")
+            interrupted = 0
             while not self.request_quit:
                 try:
                     user_text = self.console.input("[bold green]human >[/bold green] ")
                 except (KeyboardInterrupt, EOFError):
                     break
-                await self.process_input(user_text)
+                try:
+                    await self.process_input(user_text)
+                    interrupted = 0  # 完整跑完一轮后重置：只有连续两次取消才升级为退出
+                except (asyncio.CancelledError, KeyboardInterrupt):
+                    # asyncio.run（py3.11+）把首次 SIGINT 转成主任务取消；
+                    # 捕获后中断本轮、REPL 继续存活。输入提示符处的 Ctrl+C 仍走
+                    # 上面的 KeyboardInterrupt 分支退出。连续两次取消则向上传播，
+                    # 保留"再按一次强制退出"的语义。
+                    interrupted += 1
+                    if interrupted >= 2:
+                        raise
+                    self.renderer.end_stream()
+                    self.renderer.info("已中断本轮（Ctrl+C），可继续输入")
                 if self.request_quit:
                     break
             self.renderer.info("再见")

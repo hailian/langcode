@@ -209,3 +209,50 @@ def test_command_mode_switch_headless(tmp_path):
         assert isinstance(app.approval_broker, DenyAllBroker)
     finally:
         app.store.close()
+
+
+async def test_ctrl_c_interrupts_turn_without_crashing(tmp_path, monkeypatch):
+    """agent 运行中 Ctrl+C：中断本轮、REPL 存活；连续两次取消向上传播退出。"""
+    import asyncio
+
+    from langcode.config.models import langcodeConfig
+
+    config = langcodeConfig(provider={"mock": True}, session={"store_path": str(tmp_path / "int.db")})
+    console = Console(record=True, width=100)
+    app = REPLApp(config, working_dir=tmp_path, console=console)
+
+    inputs = iter(["第一轮", "第二轮", "/quit"])
+    monkeypatch.setattr("builtins.input", lambda *a, **k: next(inputs))
+
+    real_process_input = app.process_input
+    state = {"calls": 0}
+
+    async def flaky_process_input(text):
+        state["calls"] += 1
+        if state["calls"] == 1:
+            raise asyncio.CancelledError()  # 模拟 SIGINT → 主任务取消
+        return await real_process_input(text)
+
+    monkeypatch.setattr(app, "process_input", flaky_process_input)
+    code = await app.run_interactive()
+    assert code == 0
+    out = console.export_text()
+    assert "已中断本轮" in out and "再见" in out
+    assert state["calls"] == 3  # 中断 1 次 + 第二轮 + /quit，中断后继续接收输入
+
+
+async def test_ctrl_c_twice_in_a_row_exits(tmp_path, monkeypatch):
+    from langcode.config.models import langcodeConfig
+
+    config = langcodeConfig(provider={"mock": True}, session={"store_path": str(tmp_path / "int2.db")})
+    app = REPLApp(config, working_dir=tmp_path, console=Console(record=True, width=100))
+
+    inputs = iter(["一", "二", "/quit"])
+    monkeypatch.setattr("builtins.input", lambda *a, **k: next(inputs))
+
+    async def always_interrupt(_text):
+        raise KeyboardInterrupt()
+
+    monkeypatch.setattr(app, "process_input", always_interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        await app.run_interactive()

@@ -11,6 +11,7 @@
 
 ### Fixed
 
+- agent 运行中 Ctrl+C 无处理：异常直接穿透 REPL 主循环带 traceback 崩退。现在运行期取消/中断被捕获为"中断本轮"，REPL 存活可继续输入；连续两次 Ctrl+C 仍保留强制退出语义，输入提示符处的 Ctrl+C 行为不变（`repl/app.py`）。
 - auto compact 触发时机不可靠：token 估算降级实现 `len//2` 对中文低估约 2~3 倍（中文实际约 1 token/字），且预算不含系统提示词——两者叠加可能让压缩触发过晚、直接撞上下文窗口上限。启发式改为 CJK 约 1 token/字 + 其他字符约 0.25 token/字，`call_model` 把系统提示词作为固定开销计入预算判断，注释与实现对齐（`agent/compaction.py`、`agent/graph.py`）。
 
 - 权限规则前缀匹配可被 shell 元字符借道绕过：`bash:git *` 之类的 allow 规则（以及会话级"总是允许"）此前会放行 `git status; rm -rf /` 这类拼接命令；现在前缀匹配的剩余部分出现 `;` `&&` `||` `|` `&` 反引号 `$(` 换行 重定向等操作符即视为不命中（精确匹配不受影响），配置规则与会话放行共用同一防线（`permission/rules.py`、`permission/service.py`、README 安全边界说明）。
