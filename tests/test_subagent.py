@@ -272,3 +272,19 @@ def test_discover_agents_reports_invalid_permission_mode(tmp_path):
     assert "bad" not in profiles and "good" in profiles
     assert profiles["good"].permission_mode == "plan"
     assert any("permission_mode" in e and "bad.md" in e for e in errors)
+
+
+def test_discover_agents_reports_invalid_max_turns(tmp_path):
+    """frontmatter max_turns 非法（0/负数/非整数）：文件被跳过并上报原因，
+    而非 0 被 falsy 陷阱静默换 30、负数透传令图第 0 轮即停。"""
+    base = tmp_path / ".langcode" / "agents"
+    base.mkdir(parents=True)
+    (base / "zero.md").write_text("---\nname: zero\nmax_turns: 0\n---\np", encoding="utf-8")
+    (base / "neg.md").write_text("---\nname: neg\nmax_turns: -5\n---\np", encoding="utf-8")
+    (base / "str.md").write_text("---\nname: str\nmax_turns: many\n---\np", encoding="utf-8")
+    (base / "ok.md").write_text("---\nname: ok\nmax_turns: 5\n---\np", encoding="utf-8")
+    errors: list[str] = []
+    profiles = discover_agents(tmp_path, errors=errors)
+    assert {"zero", "neg", "str"}.isdisjoint(profiles) and "ok" in profiles
+    assert profiles["ok"].max_turns == 5
+    assert len([e for e in errors if "max_turns" in e]) == 3

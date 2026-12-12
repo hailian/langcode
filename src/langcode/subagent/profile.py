@@ -27,6 +27,23 @@ class AgentProfile:
     source: str = "builtin"  # builtin | project | user
 
 
+def _validate_max_turns(value: object, path: Path) -> int:
+    """frontmatter max_turns 必须是正整数；非法值明确报错而非静默换默认。
+
+    （旧实现 `int(meta.get("max_turns") or 30)`：显式 0 被 falsy 陷阱静默
+    换成 30，负数直接透传使图在第 0 轮即停。）
+    """
+    if value is None:
+        return 30
+    try:
+        turns = int(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{path}: max_turns 必须是整数，得到 {value!r}（该文件将被跳过）") from exc
+    if turns < 1:
+        raise ValueError(f"{path}: max_turns 必须 >= 1，得到 {turns}（该文件将被跳过）")
+    return turns
+
+
 def parse_agent_md(path: Path, source: str) -> AgentProfile:
     """解析 `.langcode/agents/<name>.md`：YAML frontmatter + 正文系统提示词。"""
     text = path.read_text(encoding="utf-8")
@@ -47,7 +64,7 @@ def parse_agent_md(path: Path, source: str) -> AgentProfile:
         tools=set(meta["tools"]) if meta.get("tools") else None,
         disallowed_tools=set(meta.get("disallowed_tools") or []),
         model=meta.get("model"),
-        max_turns=int(meta.get("max_turns") or 30),
+        max_turns=_validate_max_turns(meta.get("max_turns"), path),
         permission_mode=_validate_permission_mode(meta.get("permission_mode"), path),
         allow_subagents=bool(meta.get("allow_subagents", False)),
         source=source,

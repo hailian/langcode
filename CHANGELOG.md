@@ -12,6 +12,7 @@
 
 ### Fixed
 
+- agent frontmatter `max_turns` falsy 陷阱且无范围校验：`int(meta.get("max_turns") or 30)` 使显式 `max_turns: 0` 被静默换成 30，负数直接透传给图（第 0 轮即停），非整数抛裸异常。现在 `_validate_max_turns` 显式校验：非 None 必须可转 int 且 >= 1，否则该文件被跳过并上报原因（与 permission_mode 同一处理口径）。补回归测试（0/负数/非整数/合法值四例）（`subagent/profile.py`、`tests/test_subagent.py`）。
 - `/clear` 依赖 `hasattr(adelete_thread)` 静默不清：旧版 langgraph-checkpoint-sqlite 无该方法时持久状态原样保留，`/clear` 只清内存。现在按同一 db 路径开独立连接走 `delete_thread_data` 兜底删除检查点数据（`repl/app.py`）。
 - 工具错误路径输出不截断：校验错误含完整入参 dump、异常消息可能极长，错误结果此前原样进上下文。现在 `run_tool` 三条错误路径（校验失败/超时/执行异常）同样过 `_truncate`（按字符，附截断说明）。补回归测试（`tools/base.py`、`tests/test_tools.py`）。
 - `socket.getaddrinfo` shim 的全局锁竞争：DNS pin shim 常驻后，进程内所有 DNS（LLM API、MCP、会话存储）每次解析都要抢 `_PINS_LOCK` 查表——读路径改为无锁（CPython/GIL 下 `dict.get` 与 `list(dict.values())` 原子；写入方仍持锁），并发 pop 竞态由「取值后再判空」兜底（极端时短暂返回已注销但已校验的 pin，安全性不变）。shim 常驻不卸载的原因补注释说明（请求可能在途无法安全卸载，未 pin 路径是无锁透明转发）（`tools/webfetch.py`）。
