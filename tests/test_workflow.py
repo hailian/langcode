@@ -521,3 +521,34 @@ async def test_engine_clips_oversized_interpolation(engine_env):
     injected = prompts[-1]
     assert "已截断" in injected
     assert len(injected) < 25000  # 原文 3 万字符被裁到上限内
+
+
+def test_validate_rejects_forward_ref_conflicting_with_topology():
+    """skip_if_empty/parallel_for 引用的步骤因 depends_on 被推向后时加载期报错：
+    拓扑序必然晚于引用方，运行时输出为空 → 静默跳过。"""
+    # A depends_on B（B 后声明）→ 执行序 [B, A]；B.skip_if_empty 引用 A → B 会被静默跳过
+    wf = WorkflowDef.model_validate(
+        _wf_dict([
+            {"id": "A", "type": "agent", "prompt": "p", "depends_on": ["B"]},
+            {"id": "B", "type": "agent", "prompt": "q", "skip_if_empty": "A"},
+        ])
+    )
+    with pytest.raises(ValueError, match="拓扑序"):
+        wf.validate_graph()
+    # parallel_for 同样受限
+    wf2 = WorkflowDef.model_validate(
+        _wf_dict([
+            {"id": "A", "type": "agent", "prompt": "p", "depends_on": ["B"]},
+            {"id": "B", "type": "agent", "prompt": "q", "parallel_for": "A"},
+        ])
+    )
+    with pytest.raises(ValueError, match="拓扑序"):
+        wf2.validate_graph()
+    # depends_on 不足以翻转时仍合法（声明在前且不被推向后）
+    wf_ok = WorkflowDef.model_validate(
+        _wf_dict([
+            {"id": "A", "type": "agent", "prompt": "p"},
+            {"id": "B", "type": "agent", "prompt": "{a}", "skip_if_empty": "A"},
+        ])
+    )
+    wf_ok.validate_graph()  # 不抛

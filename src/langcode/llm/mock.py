@@ -90,7 +90,7 @@ class MockModel(BaseChatModel):
                             {
                                 "name": tc["name"] if frag_idx == 0 else "",
                                 "args": frag,
-                                "id": tc.get("id") or f"call_{idx}" if frag_idx == 0 else "",
+                                "id": (tc.get("id") or f"call_{idx}") if frag_idx == 0 else "",
                                 "index": idx,
                             }
                         ],

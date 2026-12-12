@@ -2,9 +2,10 @@
 
 判定顺序：
 1. 配置 deny 规则 → deny（最高优先，任何模式都无法放行）
-2. critical 风险工具 / bash 危险命令模式 → ask（always-ask 门，压过 yolo）
-3. yolo 模式 → allow
-4. plan 模式：非只读 → deny；只读 → allow（不进入后续规则）
+2. plan 模式只放只读：非只读一律 deny——包括 critical bash（rm -rf /），
+   plan 是只读模式，绝不能因"危险命令需确认"而弹出批准入口
+3. critical 风险工具 / bash 危险命令模式 → ask（always-ask 门，压过 yolo）
+4. yolo 模式 → allow
 5. 配置 ask 规则 → ask
 6. 配置 allow 规则 → allow
 7. 会话级"总是允许"规则（用户批准"总是放行"后写入）→ allow
@@ -108,7 +109,13 @@ class PermissionService:
         deny_rule = self.rules.match_deny(spec.name, args)
         if deny_rule:
             return DecisionResult(PermissionDecision.DENY, f"命中 deny 规则: {deny_rule}", deny_rule)
-        # 2. critical：工具声明 critical，或 bash 命中危险命令模式（都压过 yolo）
+        # 2. plan 模式只放只读，必须先于 critical 判断：critical bash 如
+        # rm -rf / 在 plan 下不得退化为"需要确认"，必须直接 deny
+        if mode == "plan":
+            if spec.plan_allowed:
+                return DecisionResult(PermissionDecision.ALLOW, "plan 模式放行只读工具")
+            return DecisionResult(PermissionDecision.DENY, f"plan 模式禁止 {spec.name}（非只读）")
+        # 3. critical：工具声明 critical，或 bash 命中危险命令模式（都压过 yolo）
         if spec.risk_level == RiskLevel.CRITICAL:
             return DecisionResult(PermissionDecision.ASK, f"{spec.name} 属 critical 风险，需要确认")
         critical_hit = self._critical_bash_hit(spec.name, args)
@@ -117,14 +124,9 @@ class PermissionService:
                 PermissionDecision.ASK,
                 f"bash 命令命中危险操作模式「{critical_hit}」，即使 yolo 也需要确认",
             )
-        # 3. yolo 直通
+        # 4. yolo 直通
         if mode == "yolo":
             return DecisionResult(PermissionDecision.ALLOW, "yolo 模式放行")
-        # 4. plan 模式只放只读
-        if mode == "plan":
-            if spec.plan_allowed:
-                return DecisionResult(PermissionDecision.ALLOW, "plan 模式放行只读工具")
-            return DecisionResult(PermissionDecision.DENY, f"plan 模式禁止 {spec.name}（非只读）")
         # 5. ask 规则
         ask_rule = self.rules.match_ask(spec.name, args)
         if ask_rule:

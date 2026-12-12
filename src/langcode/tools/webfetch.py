@@ -30,10 +30,14 @@ USER_AGENT = "langcode-agent/0.1 (+https://github.com/langcode)"
 # 手动跟随的重定向跳数上限（每跳都做内网校验）
 MAX_REDIRECTS = 5
 
-# 进程级 DNS pin 注册表：host -> 已校验的解析结果。
+# 进程级 DNS pin 注册表：host -> {token: (已校验解析结果, 在用引用数)}。
 # shim installed 一次后常驻；并发请求对不同 host 各自登记 pin、互不阻塞，
 # 锁只保护注册表读写这个瞬间，不覆盖请求全程。
-_PIN_REGISTRY: dict[str, list[tuple]] = {}
+# 引用计数：同 host 并发时各自持有独立 token 的 pin，互不覆盖；
+# 请求结束只注销自己的 token，全部 token 归零才清理 host——防止
+# 先完成者的 pop 摘掉后发请求仍在用的 pin，导致其回退真实 DNS
+#（DNS rebinding TOCTOU）。
+_PIN_REGISTRY: dict[str, dict[int, tuple[list[tuple], int]]] = {}
 _PINS_LOCK = threading.Lock()
 _real_getaddrinfo = socket.getaddrinfo
 _shim_installed = False
@@ -51,14 +55,21 @@ def _ensure_shim_installed() -> None:
         _shim_installed = True
 
 
+_UNPINNED = object()  # 哨兵：区分"未 pin（锁外走真实解析）"与命中结果
+
+
 def _registry_getaddrinfo(host: str, port, *args, **kwargs):
     """查表 shim：命中 pin 的 host 直接返回已校验结果，其余透传真实解析。"""
+    result = _UNPINNED
     with _PINS_LOCK:
-        infos = _PIN_REGISTRY.get(host)
-    if infos is None:
+        entries = _PIN_REGISTRY.get(host)
+        if entries:
+            infos = next(iter(entries.values()))[0]
+            # 原始 infos 端口为 0，按实际请求端口重建 sockaddr（兼容 IPv6 四元组）
+            result = [(f, t, p, cn, (sa[0], port, *sa[2:])) for f, t, p, cn, sa in infos]
+    if result is _UNPINNED:
         return _real_getaddrinfo(host, port, *args, **kwargs)
-    # 原始 infos 端口为 0，按实际请求端口重建 sockaddr（兼容 IPv6 四元组）
-    return [(f, t, p, cn, (sa[0], port, *sa[2:])) for f, t, p, cn, sa in infos]
+    return result
 
 
 class WebFetchArgs(pydantic.BaseModel):
@@ -121,21 +132,27 @@ async def resolve_public_host(url: str) -> list[tuple]:
 
 
 async def _send_with_pinned_dns(client: httpx.AsyncClient, request: httpx.Request, url: str) -> httpx.Response:
-    """校验并连接使用同一次解析结果：登记 pin 后发送，请求结束即注销。
+    """校验并连接使用同一次解析结果：登记 pin 后发送，请求结束精确注销自己的 pin。
 
-    注册表方案下不同主机的并发请求互不阻塞；同主机并发时后者的 pin
-    同样来自已校验结果，语义安全。
+    注册表方案下不同主机的并发请求互不阻塞；同主机并发时各自 pin 独立
+    存放（token 隔离，互不覆盖），先完成者只注销自己的 token——不会
+    出现"pin 被提前 pop、后发请求回退真实 DNS"的 TOCTOU 窗口。
     """
     host = _host_of(url)
     infos = await resolve_public_host(url)
     _ensure_shim_installed()
+    token = id(infos)  # infos 由本请求持有且登记在册，id 唯一
     with _PINS_LOCK:
-        _PIN_REGISTRY[host] = infos
+        _PIN_REGISTRY.setdefault(host, {})[token] = (infos, 1)
     try:
         return await client.send(request, follow_redirects=False)
     finally:
         with _PINS_LOCK:
-            _PIN_REGISTRY.pop(host, None)
+            entries = _PIN_REGISTRY.get(host)
+            if entries is not None:
+                entries.pop(token, None)
+                if not entries:
+                    _PIN_REGISTRY.pop(host, None)
 
 
 async def _run_webfetch(args: dict, ctx: ToolContext) -> str:

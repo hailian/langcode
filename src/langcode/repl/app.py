@@ -643,6 +643,16 @@ class REPLApp:
     # ---- 输入处理 ----
 
     _IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"}
+    # 标准 MIME：.jpg 的正确类型是 image/jpeg（image/jpg 非标准，
+    # 主流模型 API 会拒绝）；未列扩展名回退 image/{ext}
+    _IMAGE_MIME = {
+        ".png": "image/png",
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+        ".gif": "image/gif",
+        ".webp": "image/webp",
+        ".bmp": "image/bmp",
+    }
 
     def _image_content(self, user_text: str) -> list[dict] | None:
         """用户输入指向图片文件时构造多模态内容块（text + image_url data URL）。
@@ -658,7 +668,8 @@ class REPLApp:
             import base64
 
             data = base64.b64encode(candidate.read_bytes()).decode("ascii")
-            mime = f"image/{candidate.suffix[1:]}"
+            suffix = candidate.suffix.lower()
+            mime = self._IMAGE_MIME.get(suffix, f"image/{suffix[1:]}")
             return [
                 {"type": "text", "text": f"用户附上了图片 {candidate}，请分析其中的内容。"},
                 {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{data}"}},

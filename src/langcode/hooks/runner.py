@@ -57,8 +57,12 @@ class HookRunner:
 
         事件内各 hook 并发执行（受 max_concurrent_hooks 信号量背压）：
         每个 hook 都是独立子进程、默认超时 60s，串行时钩子多时事件循环
-        延迟明显；并发把总延迟压到最慢的单个 hook，阻断语义保持（任一
-        hook 阻断即整体 blocked，后续 hook 结果不再采信）。
+        延迟明显；并发把总延迟压到最慢的单个 hook。
+        合并语义（与配置顺序一致、确定性）：
+        - 任一 hook 阻断 → 整体 blocked，reason 取按配置序第一个阻断者；
+          additional_context 全部丢弃——被阻断的工具调用不会消费上下文，
+          且阻断后其余 hook 的结果不再采信
+        - 无阻断时 additional_context 按 hook 配置序拼接，顺序确定
         """
         outcome = HookOutcome()
         if event not in SUPPORTED_EVENTS:
@@ -79,11 +83,26 @@ class HookRunner:
             return outcome
         sem = asyncio.Semaphore(self.config.max_concurrent_hooks)
 
-        async def _run(hook: HookDefinition) -> None:
+        async def _run(hook: HookDefinition) -> HookOutcome:
             async with sem:
-                await self._run_one(event, hook, stdin_data, outcome, subject)
+                return await self._run_one(event, hook, stdin_data, subject)
 
-        await asyncio.gather(*[_run(hook) for hook in matched])
+        # gather 保持 matched 的配置顺序，合并结果顺序因此确定
+        partials = await asyncio.gather(*[_run(hook) for hook in matched])
+        blocked_reason = ""
+        for partial in partials:
+            outcome.failures.extend(partial.failures)
+            if partial.blocked and not blocked_reason:
+                # 按配置序第一个阻断者作为原因
+                blocked_reason = partial.reason
+        if blocked_reason:
+            outcome.blocked = True
+            outcome.reason = blocked_reason
+            return outcome
+        for partial in partials:
+            outcome.additional_context.extend(partial.additional_context)
+            if partial.continue_turn:
+                outcome.continue_turn = True
         return outcome
 
     async def _run_one(
@@ -91,9 +110,10 @@ class HookRunner:
         event: str,
         hook: HookDefinition,
         stdin_data: str,
-        outcome: HookOutcome,
         subject: str,
-    ) -> None:
+    ) -> HookOutcome:
+        """执行单个 hook，返回该 hook 自己的结果（由 run_event 按序合并）。"""
+        outcome = HookOutcome()
         timeout_ms = hook.timeout_ms or self.config.timeout_ms
         try:
             proc = await asyncio.create_subprocess_exec(
@@ -110,32 +130,32 @@ class HookRunner:
                 proc.kill()
                 await proc.wait()
                 outcome.failures.append(f"hook 超时（>{timeout_ms}ms）: {hook.command} ({event})")
-                return
+                return outcome
         except (OSError, FileNotFoundError) as exc:
             outcome.failures.append(f"hook 启动失败: {hook.command} ({event}): {exc}")
-            return
+            return outcome
 
         stdout_bytes = stdout[: self.config.max_output_bytes]
         if proc.returncode == 2:
             # 显式阻断：stderr 作为原因
             outcome.blocked = True
             outcome.reason = stderr.decode("utf-8", errors="replace").strip()[:500] or "hook 阻断"
-            return
+            return outcome
         if proc.returncode != 0:
             outcome.failures.append(f"hook 退出码 {proc.returncode}: {hook.command} ({event})")
-            return
+            return outcome
 
         text = stdout_bytes.decode("utf-8", errors="replace").strip()
         if not text:
-            return
+            return outcome
         try:
             data = json.loads(text)
         except json.JSONDecodeError:
             outcome.failures.append(f"hook stdout 非 JSON: {hook.command} ({event})")
-            return
+            return outcome
         if not isinstance(data, dict):
             outcome.failures.append(f"hook stdout 必须是 JSON 对象: {hook.command} ({event})")
-            return
+            return outcome
         specific = data.get("hookSpecificOutput") or {}
         if not isinstance(specific, dict):
             specific = {}
@@ -151,3 +171,4 @@ class HookRunner:
         elif event == "PreToolUse" and data.get("continue") is False:
             outcome.blocked = True
             outcome.reason = str(data.get("reason") or "hook 阻断")
+        return outcome

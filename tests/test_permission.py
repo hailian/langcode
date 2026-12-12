@@ -318,3 +318,38 @@ def test_subject_extraction_search_tools_prefer_pattern():
     assert subject_of("glob", {"path": "src"}) == "src"
     # 其他工具键序不变
     assert subject_of("read_file", {"file_path": "/a/b.txt"}) == "/a/b.txt"
+
+
+def test_plan_mode_critical_bash_denied():
+    """plan 是只读模式：critical bash（rm -rf /）必须直接 deny，
+    不得退化为 ask（用户误点批准即在只读模式执行不可逆操作）。"""
+    import pydantic
+
+    from langcode.permission.service import PermissionService, SessionPermissionRules
+    from langcode.tools.base import RiskLevel, ToolSpec
+
+    class BashArgs(pydantic.BaseModel):
+        command: str = ""
+
+    class WebFetchArgs(pydantic.BaseModel):
+        url: str = ""
+
+    def _handler(args, ctx):
+        return ""
+
+    service = PermissionService(mode="plan", session_rules=SessionPermissionRules())
+    bash_spec = ToolSpec(
+        name="bash", description="d", handler=_handler,
+        args_model=BashArgs, read_only=False,
+    )
+    result = service.check(bash_spec, {"command": "rm -rf /"})
+    assert result.decision == "deny"
+    # yolo 下 critical bash 仍是 ask（always-ask 门语义不变）
+    service_yolo = PermissionService(mode="yolo")
+    assert service_yolo.check(bash_spec, {"command": "rm -rf /"}).decision == "ask"
+    # plan 只读工具仍放行
+    read_spec = ToolSpec(
+        name="webfetch", description="d", handler=_handler,
+        args_model=WebFetchArgs, read_only=True,
+    )
+    assert service.check(read_spec, {"url": "https://example.com"}).decision == "allow"

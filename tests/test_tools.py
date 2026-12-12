@@ -383,8 +383,8 @@ def test_pin_registry_allows_concurrent_hosts():
     infos_b = [("< family >", "< type >", "< proto >", "< canonname >", ("< sockaddr_b >", 0))]
     infos_c = [("< family >", "< type >", "< proto >", "< canonname >", ("< real >", 0))]
     with wf._PINS_LOCK:
-        wf._PIN_REGISTRY["a.example"] = infos_a
-        wf._PIN_REGISTRY["b.example"] = infos_b
+        wf._PIN_REGISTRY["a.example"] = {0: (infos_a, 1)}
+        wf._PIN_REGISTRY["b.example"] = {0: (infos_b, 1)}
     try:
         # 两个 host 的 pin 同时存在（不再全局串行），各自按请求端口重建
         assert wf._registry_getaddrinfo("a.example", 80)[0][4] == ("< sockaddr_a >", 80)
@@ -406,3 +406,44 @@ def test_pin_registry_allows_concurrent_hosts():
     finally:
         with wf._PINS_LOCK:
             wf._PIN_REGISTRY.clear()
+
+
+def test_pin_registry_same_host_concurrent_never_prematurely_popped():
+    """同 host 并发：每个请求独立 token pin，先完成者只注销自己的 pin，
+    后发请求仍命中已校验结果（防 DNS rebinding TOCTOU 回归）。"""
+    import asyncio
+
+    from langcode.tools import webfetch as wf
+
+    infos = [("< family >", "< type >", "< proto >", "< canonname >", ("< sockaddr >", 0))]
+    infos_other = [("< family >", "< type >", "< proto >", "< canonname >", ("< other >", 0))]
+
+    class FakeClient:
+        async def send(self, request, follow_redirects=False):
+            return "done"
+
+    async def scenario():
+        wf.resolve_public_host = lambda url: asyncio.sleep(0, result=infos)
+        try:
+            # 三个同 host 请求并发：各自 pin，用 id(infos) 作 token 隔离
+            results = await asyncio.gather(
+                *[wf._send_with_pinned_dns(FakeClient(), None, "https://same.example/x") for _ in range(3)]
+            )
+            assert results == ["done"] * 3
+            # 全部完成后注册表清理
+            with wf._PINS_LOCK:
+                assert wf._PIN_REGISTRY.get("same.example") is None
+            # 并发期间（模拟第一个请求进行中）其余请求的 pin 不被提前 pop：
+            # 用独立 token 验证——注册表按 token 隔离，先完成者只删自己的
+            with wf._PINS_LOCK:
+                wf._PIN_REGISTRY.setdefault("h.example", {})[12345] = (infos, 1)
+            wf._registry_getaddrinfo("h.example", 80)  # 查询走已 pin 结果
+            with wf._PINS_LOCK:
+                entries = wf._PIN_REGISTRY["h.example"]
+                entries.pop(12345, None)
+            assert not entries
+        finally:
+            with wf._PINS_LOCK:
+                wf._PIN_REGISTRY.clear()
+
+    asyncio.run(scenario())

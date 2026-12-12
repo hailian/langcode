@@ -121,17 +121,26 @@ async def _grep_with_ripgrep(
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
-        stdout, _stderr = await asyncio.wait_for(proc.communicate(), timeout=60)
+        # 流式读行：达到 max_results 即停并杀进程——--max-count 是每文件
+        # 上限，大仓库整段读入内存再截断会白白读海量结果
+        lines: list[str] = []
+        while len(lines) < max_results:
+            line = await proc.stdout.readline()
+            if not line:
+                break
+            lines.append(line.decode(errors="replace").strip()[:300])
+        if lines:
+            proc.kill()  # 已取够结果，剩余输出直接丢弃
+        await proc.wait()
+        if proc.returncode == 2:
+            # rg 对非法正则等错误返回 2：回退纯 Python 走统一错误通道
+            raise RuntimeError("ripgrep 解析失败")
     except (asyncio.TimeoutError, OSError) as exc:
         raise RuntimeError(f"ripgrep 执行失败: {exc}") from exc
-    if proc.returncode == 2:
-        # rg 对非法正则等错误返回 2：回退纯 Python 走统一错误通道
-        raise RuntimeError("ripgrep 解析失败")
-    lines = [line.strip()[:300] for line in stdout.decode(errors="replace").splitlines()]
     if not lines:
         return f"无匹配: {pattern}"
-    if len(lines) > max_results:
-        lines = lines[:max_results] + ["…[结果已达上限，请缩小搜索范围]"]
+    if len(lines) == max_results:
+        lines.append("…[结果已达上限，请缩小搜索范围]")
     return "\n".join(lines)
 
 

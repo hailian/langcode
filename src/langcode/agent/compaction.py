@@ -166,7 +166,7 @@ async def summarize_messages_chunked(
     old_messages: list[BaseMessage],
     chunk_budget_tokens: int = 24_000,
     scale: float = 1.0,
-) -> AIMessage:
+) -> HumanMessage:
     """分块摘要 + 合并：旧段超过单次预算时逐块摘要，再让模型把块摘要合成一份。
 
     单次请求始终携带不超过 chunk_budget_tokens（已按 scale 校准）的转写文本，

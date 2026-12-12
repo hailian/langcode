@@ -27,7 +27,10 @@ class BashArgs(pydantic.BaseModel):
 # 按名包含这些片段的环境变量不传给 bash：防 LLM 生成的命令在
 # yolo/已批准场景下外泄 API key 等凭据（README 已声明非安全沙箱，此为纵深防御）。
 # 只按名匹配：值过滤会误伤正常变量（如说明文字恰好含 token 的配置项）。
-_SENSITIVE_ENV_NAME_PATTERNS = ("API_KEY", "_TOKEN", "_SECRET", "_PASSWORD", "_PASSWD", "_CREDENTIAL", "SESSION_KEY")
+_SENSITIVE_ENV_NAME_PATTERNS = (
+    "API_KEY", "_KEY", "_TOKEN", "_SECRET", "_PASSWORD", "_PASSWD",
+    "_CREDENTIAL", "SESSION_KEY",
+)
 
 
 def _sanitized_env() -> dict[str, str]:

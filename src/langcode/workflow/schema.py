@@ -74,6 +74,10 @@ class WorkflowDef(pydantic.BaseModel):
     def validate_graph(self) -> None:
         """结构校验：id 唯一、依赖无环、parallel_for/skip_if_empty 只向前、引用合法。"""
         seen: set[str] = set()
+        # depends_on 的"必须先跑"边（dep -> step），用于判断引用步骤是否
+        # 保证在引用方之前执行：声明序在前 ≠ 执行序在前（拓扑排序可因
+        # depends_on 翻转声明序），仅声明序校验会放行"执行时尚未产出"的引用
+        must_run_before: dict[str, set[str]] = {}
         for step in self.steps:
             if step.id in seen:
                 raise ValueError(f"步骤 id 重复: {step.id}")
@@ -94,10 +98,38 @@ class WorkflowDef(pydantic.BaseModel):
                     raise ValueError(f"步骤 {step.id} 的 depends_on 引用了自身")
                 if dep not in step_ids:
                     raise ValueError(f"步骤 {step.id} 的 depends_on 引用了不存在的步骤: {dep}")
+                must_run_before.setdefault(dep, set()).add(step.id)
         self._check_dependency_cycles()
+        # parallel_for/skip_if_empty 引用的步骤必须保证在引用方之前执行：
+        # 若存在 dep 链使引用方先于被引用方跑步（引用方在拓扑序中被推向后），
+        # 运行时被引用方输出为空 → 步骤被静默跳过，加载期直接拒绝
+        for step in self.steps:
+            for ref in (step.parallel_for, step.skip_if_empty):
+                if ref and self._forced_after(step.id, ref, must_run_before):
+                    raise ValueError(
+                        f"步骤 {step.id} 的引用 {ref} 因 depends_on 拓扑序必然晚于本步骤执行，"
+                        f"引用其输出会静默跳过；请调整 depends_on 或引用更早产的步骤"
+                    )
         # output_step 引用合法性：加载期报错，而不是运行到落盘才炸
         if self.output_step and self.output_step not in step_ids:
             raise ValueError(f"output_step 引用了不存在的步骤: {self.output_step}（可用: {', '.join(step_ids)}）")
+
+    @staticmethod
+    def _forced_after(
+        step_id: str, ref: str, must_run_before: dict[str, set[str]]
+    ) -> bool:
+        """step_id 是否因 depends_on 链必然先于 ref 执行（BFS 沿 dep 边）。"""
+        queue = [step_id]
+        visited: set[str] = set()
+        while queue:
+            node = queue.pop(0)
+            if node == ref:
+                return True
+            if node in visited:
+                continue
+            visited.add(node)
+            queue.extend(must_run_before.get(node, ()))
+        return False
 
     def _check_dependency_cycles(self) -> None:
         """Kahn 拓扑遍历检测 depends_on 成环；返回值即拓扑序（供引擎复用）。"""
