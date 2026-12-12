@@ -2,7 +2,12 @@
 
 前缀匹配带 shell 元字符防护：规则 ``bash:git *`` 不再命中
 ``git status; rm -rf /`` 这类在前缀之外拼接 shell 操作符的命令，
-防止 allow/会话放行被借道放大（deny 规则同样受此约束，精确匹配不受影响）。
+防止 allow/会话放行被借道放大。
+
+deny 规则不受该防护约束：deny 是最严判定，前缀命中即拒绝——元字符
+尾部的拼接命令若逃出 deny，会在 yolo 下直通放行，等于绕过用户显式
+禁止（正确方向是宁可多拒）。allow/ask 保持保守不命中（落入更低优先
+级判定，如 ask），精确匹配不受影响。
 """
 
 from __future__ import annotations
@@ -36,15 +41,19 @@ def subject_of(tool_name: str, args: dict[str, Any]) -> str:
     return ""
 
 
-def match_rule(rule: str, tool_name: str, args: dict[str, Any]) -> bool:
+def match_rule(rule: str, tool_name: str, args: dict[str, Any], *, meta_tail_matches: bool = False) -> bool:
     """判断一条规则是否命中当前工具调用。
 
     规则形态：
     - ``bash``           —— 工具级：命中该工具任意调用
     - ``bash:git status`` —— 精确内容匹配
     - ``bash:git *``      —— 前缀匹配（尾随 * 表示任意后缀；剩余部分含 shell
-      操作符时不命中，见模块 docstring）
+      操作符时默认不命中，见模块 docstring）
     - ``bash:*``          —— 等价工具级
+
+    meta_tail_matches：前缀之外含 shell 元字符的尾部是否仍算命中。
+    deny 表传 True（前缀命中即拒绝，防拼接逃逸）；allow/ask/会话放行
+    保持默认 False（不命中，落入更低优先级判定）。
     """
     rule = rule.strip()
     if ":" in rule:
@@ -62,6 +71,8 @@ def match_rule(rule: str, tool_name: str, args: dict[str, Any]) -> bool:
         prefix = content[:-1]
         if not subject.startswith(prefix):
             return False
+        if meta_tail_matches:
+            return True
         return not prefix_tail_has_shell_meta(subject[len(prefix):])
     return subject == content
 
@@ -74,9 +85,9 @@ class PermissionRules:
         self.ask = list(ask or [])
         self.deny = list(deny or [])
 
-    def first_match(self, rules: list[str], tool_name: str, args: dict[str, Any]) -> str | None:
+    def first_match(self, rules: list[str], tool_name: str, args: dict[str, Any], *, meta_tail_matches: bool = False) -> str | None:
         for rule in rules:
-            if match_rule(rule, tool_name, args):
+            if match_rule(rule, tool_name, args, meta_tail_matches=meta_tail_matches):
                 return rule
         return None
 
@@ -87,4 +98,5 @@ class PermissionRules:
         return self.first_match(self.ask, tool_name, args)
 
     def match_deny(self, tool_name: str, args: dict[str, Any]) -> str | None:
-        return self.first_match(self.deny, tool_name, args)
+        # deny 不受元字符防护约束：前缀命中即拒绝，防止拼接命令逃过显式禁止
+        return self.first_match(self.deny, tool_name, args, meta_tail_matches=True)

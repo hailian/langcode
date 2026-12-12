@@ -48,7 +48,7 @@ def test_rule_matching_forms():
 
 
 def test_prefix_rule_blocks_shell_metachar_tail():
-    """前缀规则防借道：前缀之外拼 shell 操作符的命令不命中（allow/deny/会话放行同源）。"""
+    """前缀规则防借道：allow/ask/会话放行在前缀之外拼 shell 操作符的命令不命中。"""
     args = {"command": "git status; rm -rf /"}
     assert match_rule("bash:git *", "bash", args) is False
     for command in (
@@ -67,6 +67,18 @@ def test_prefix_rule_blocks_shell_metachar_tail():
     assert match_rule("bash:git *", "bash", {"command": "git push origin main"}) is True
     # 精确匹配不受元字符影响
     assert match_rule("bash:echo a>b", "bash", {"command": "echo a>b"}) is True
+
+
+def test_deny_prefix_matches_metachar_tail():
+    """deny 不受元字符防护约束：前缀命中即拒绝，防拼接命令逃过显式禁止。"""
+    for command in (
+        "git push origin main && echo done",
+        "git push origin main; echo done",
+        "git push origin main | tee log",
+    ):
+        assert match_rule("bash:git push *", "bash", {"command": command}, meta_tail_matches=True) is True, command
+    # 前缀不命中仍不命中
+    assert match_rule("bash:git push *", "bash", {"command": "git status"}, meta_tail_matches=True) is False
 
 
 # ---- 判定顺序 ----
@@ -131,6 +143,19 @@ def test_deny_rule_beats_critical_bash(registry):
     service = PermissionService(PermissionConfig(deny=["bash:*"]), mode="yolo")
     result = service.check(_spec_of(registry, "bash"), {"command": "rm -rf /"})
     assert result.decision == PermissionDecision.DENY
+
+
+def test_deny_rule_not_escaped_by_shell_meta(registry):
+    """deny 前缀规则不被元字符拼接逃逸：yolo 下拼接命令仍 DENY（此前会 ALLOW）。"""
+    push_deny = PermissionService(PermissionConfig(deny=["bash:git push *"]), mode="yolo")
+    for command in ("git push origin main && echo done", "git push origin main; echo done"):
+        result = push_deny.check(_spec_of(registry, "bash"), {"command": command})
+        assert result.decision == PermissionDecision.DENY, command
+    # 未命中的命令不受影响：yolo 照常直通
+    assert push_deny.check(_spec_of(registry, "bash"), {"command": "git status"}).decision == PermissionDecision.ALLOW
+    # allow 规则方向不变：拼接命令仍不命中（build 下落回 ask）
+    allow_git = PermissionService(PermissionConfig(allow=["bash:git *"]), mode="build")
+    assert allow_git.check(_spec_of(registry, "bash"), {"command": "git status && echo x"}).decision == PermissionDecision.ASK
 
 
 def test_plan_mode_blocks_write_allows_read(registry):

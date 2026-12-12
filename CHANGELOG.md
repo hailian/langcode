@@ -12,6 +12,7 @@
 
 ### Fixed
 
+- deny 规则可被 shell 元字符逃逸（yolo 下实测绕过）：元字符防护此前无条件作用于三张规则表，deny 前缀规则（如 `bash:git push *`）遇到 `git push origin main && echo done` 这类拼接命令按"不命中"处理，逃出 deny 后在 yolo 下直通 ALLOW——违反「deny 最高优先、任何模式都无法放行」的承诺。现在元字符防护只作用于 allow/ask/会话放行（不命中 → 落入更低优先级判定，方向是收紧）；deny 表改为前缀命中即拒绝（`match_rule` 新增 `meta_tail_matches` 参数，`match_deny` 传 True），拼接命令无法逃过显式禁止。README 安全边界段落同步修正（原「allow/ask/deny/会话放行一致」不再成立）；补两例回归测试锁定 deny 方向的判定后果（此前只测 `match_rule` 返回值，未测后果）（`permission/rules.py`、`tests/test_permission.py`、`README.md`）。
 - auto compact 触发后请求被 GLM 以 1214「messages 参数非法」拒绝：压缩摘要以 AIMessage 注入，而 `keep_recent_messages` 窗口可能恰好全落在纯工具循环里（最后一条 user 消息已在被摘要的旧段中），发出的请求 `[system, 摘要assistant, assistant(tool_calls), tool, …]` 不含任何 user 消息——GLM coding 端点要求 messages 至少含一条 user，实测以最小用例复现 code 1214。现在摘要改以 HumanMessage 注入（`compaction.summarize_messages` / `summarize_messages_chunked`，`graph.call_model` 取摘要的类型判断同步调整，`/compact` 手动压缩自动继承），补回归测试锁定「压缩后发送视图必含 user 消息」不变量（`agent/compaction.py`、`agent/graph.py`）。
 
 ## [0.2.0] - 2026-12-12
