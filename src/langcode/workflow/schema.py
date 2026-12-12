@@ -90,6 +90,8 @@ class WorkflowDef(pydantic.BaseModel):
         step_ids = {step.id for step in self.steps}
         for step in self.steps:
             for dep in step.depends_on:
+                if dep == step.id:
+                    raise ValueError(f"步骤 {step.id} 的 depends_on 引用了自身")
                 if dep not in step_ids:
                     raise ValueError(f"步骤 {step.id} 的 depends_on 引用了不存在的步骤: {dep}")
         self._check_dependency_cycles()

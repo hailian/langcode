@@ -477,3 +477,12 @@ async def test_engine_subagent_receives_compaction_config(engine_env, monkeypatc
     assert result.get("a") == "done"
     assert captured["compaction_config"] is config.compaction
     assert isinstance(captured["approval_broker"], SerializedApprovalBroker)
+
+
+def test_validate_graph_rejects_self_dependency():
+    """depends_on 引用自身在加载期报错，而非静默忽略。"""
+    wf = WorkflowDef.model_validate(
+        _wf_dict([{"id": "a", "type": "agent", "prompt": "p", "depends_on": ["a"]}])
+    )
+    with pytest.raises(ValueError, match="引用了自身"):
+        wf.validate_graph()
