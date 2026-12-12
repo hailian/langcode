@@ -109,7 +109,14 @@ def _render_session_list(app: REPLApp) -> None:
         app.console.print(f"  {record.id[:8]}  {record.updated_at}  {record.title}{current}")
 
 
-def _cmd_sessions(app: REPLApp, _args: str) -> None:
+def _cmd_sessions(app: REPLApp, args: str) -> None:
+    parts = args.split()
+    if parts and parts[0] in ("delete", "rm"):
+        if len(parts) < 2:
+            app.renderer.info("用法: /sessions delete <id 前缀>（检查点数据与元数据一并删除）")
+            return
+        app._pending_async = app.delete_session_async(parts[1])
+        return
     _render_session_list(app)
 
 
@@ -211,7 +218,7 @@ BUILTIN_COMMANDS: list[SlashCommand] = [
     SlashCommand("tools", "列出已注册工具", _cmd_tools),
     SlashCommand("permissions", "查看权限模式与规则", _cmd_permissions),
     SlashCommand("mode", "查看/切换权限模式: /mode <plan|build|edit|yolo>", _cmd_mode),
-    SlashCommand("sessions", "列出会话", _cmd_sessions),
+    SlashCommand("sessions", "列出会话；/sessions delete <id 前缀> 删除", _cmd_sessions),
     SlashCommand("resume", "恢复会话 /resume <id 前缀>", _cmd_resume),
     SlashCommand("new", "开启新会话", _cmd_new),
     SlashCommand("agents", "列出子代理类型", _cmd_agents),

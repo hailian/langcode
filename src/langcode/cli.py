@@ -81,6 +81,22 @@ def _run(args: argparse.Namespace) -> int:
 
     if args.command == "sessions":
         store = SessionStore()
+        # sessions rm <id 前缀>：删除会话（检查点数据 + 元数据）
+        if args.extra_args and args.extra_args[0] in ("rm", "delete"):
+            if len(args.extra_args) < 2:
+                print("错误: 用法 langcode sessions rm <id 前缀>", file=sys.stderr)
+                return 2
+            target = args.extra_args[1]
+            record = store.get(target) or store.find(target)
+            if record is None:
+                print(f"未找到会话（前缀不唯一或不存在）: {target}", file=sys.stderr)
+                return 2
+            from langcode.session.store import delete_thread_data
+
+            asyncio.run(delete_thread_data(None, record.id))
+            store.delete(record.id)
+            print(f"已删除会话 {record.id[:8]}: {record.title}")
+            return 0
         sessions = store.list_sessions()
         if not sessions:
             print("（暂无会话）")

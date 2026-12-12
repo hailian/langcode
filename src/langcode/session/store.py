@@ -97,3 +97,24 @@ class SessionStore:
 
     def close(self) -> None:
         self.conn.close()
+
+
+async def delete_thread_data(db_path: Path | None, thread_id: str) -> bool:
+    """删除 checkpointer 中某 thread 的全部检查点数据（与元数据删除配套，防孤儿数据）。
+
+    供 CLI / 脚本在事件循环中调用；REPL 内应优先用已打开连接的 saver.adelete_thread。
+    """
+    import aiosqlite
+    from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
+
+    path = Path(db_path) if db_path else default_store_path()
+    if not path.is_file():
+        return False
+    db = await aiosqlite.connect(path)
+    try:
+        saver = AsyncSqliteSaver(db)
+        await saver.setup()
+        await saver.adelete_thread(thread_id)
+    finally:
+        await db.close()
+    return True

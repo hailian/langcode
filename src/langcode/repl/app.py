@@ -257,6 +257,37 @@ class REPLApp:
             self._runner.last_values = {}
         return True
 
+    async def delete_session_async(self, id_prefix: str) -> bool:
+        """删除会话：检查点数据与元数据一并清理，避免孤儿 thread。
+
+        删除当前会话时自动开启新会话。
+        """
+        record = self.store.get(id_prefix) or self.store.find(id_prefix)
+        if record is None:
+            self.renderer.info(f"未找到会话（前缀不唯一或不存在）: {id_prefix}")
+            return False
+        # 优先复用已打开的 saver 连接（避免双连接 SQLite 锁）；REPL 未建库时走独立清理
+        saver = self.checkpointer
+        if saver is not None and hasattr(saver, "adelete_thread"):
+            try:
+                await saver.adelete_thread(record.id)
+            except Exception as exc:  # noqa: BLE001 —— 检查点清理失败不阻断元数据删除
+                self.renderer.info(f"检查点数据清理失败（元数据仍会删除）: {exc}")
+        else:
+            from langcode.session.store import delete_thread_data
+
+            db_path = Path(self.config.session.store_path) if self.config.session.store_path else default_store_path()
+            try:
+                await delete_thread_data(db_path, record.id)
+            except Exception as exc:  # noqa: BLE001
+                self.renderer.info(f"检查点数据清理失败（元数据仍会删除）: {exc}")
+        self.store.delete(record.id)
+        self.renderer.info(f"已删除会话 {record.id[:8]}: {record.title}")
+        if record.id == self.ctx.session_id:
+            self.new_session()
+            self.renderer.info("删除的是当前会话，已自动开启新会话")
+        return True
+
     @property
     def runner(self):
         if self._runner is None:

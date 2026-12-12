@@ -164,6 +164,59 @@ async def test_repl_new_and_resume(repl_config, tmp_path):
         await app.aclose()
 
 
+async def test_repl_delete_session_removes_metadata_and_checkpoint(repl_config, tmp_path):
+    """删除会话：元数据行与 checkpointer thread 数据一并清理，删当前会话自动开新会话。"""
+    from rich.console import Console
+
+    from langcode.agent.runner import AgentRunner
+    from langcode.llm.mock import MockModel
+    from langcode.repl.app import REPLApp
+    from langcode.tools.base import ToolContext
+    from langcode.tools.registry import create_default_registry
+
+    console = Console(record=True, width=100)
+    app = REPLApp(repl_config, working_dir=tmp_path, console=console)
+    try:
+        await app._ensure_session()
+        first_id = app.ctx.session_id
+        # 给首个会话写入检查点数据
+        ctx = ToolContext(working_dir=tmp_path, session_id=first_id, extra={"todo_store": []})
+        app._runner = AgentRunner(
+            MockModel.reply("一答"), create_default_registry(), ctx,
+            thread_id=first_id, checkpointer=app.checkpointer,
+        )
+        await app.process_input("第一问")
+        state = await app.runner.graph.aget_state(app.runner.config)
+        assert state.values.get("messages", [])  # 检查点确有数据
+
+        app.handle_command("/new")
+        second_id = app.ctx.session_id
+        assert second_id != first_id
+
+        app.handle_command(f"/sessions delete {first_id[:8]}")
+        assert app._pending_async is not None
+        await app._pending_async
+        app._pending_async = None
+
+        assert app.store.get(first_id) is None  # 元数据已删
+        assert app.store.get(second_id) is not None
+        # 检查点 thread 数据已清：切回该 thread 后无消息
+        app._runner.switch_thread(first_id)
+        state = await app.runner.graph.aget_state(app.runner.config)
+        assert state.values.get("messages", []) == []
+        # 删除非当前会话，不触发开新会话
+        assert app.ctx.session_id == second_id
+
+        # 删除当前会话 → 自动开新会话
+        app.handle_command(f"/sessions delete {second_id[:8]}")
+        await app._pending_async
+        app._pending_async = None
+        assert app.store.get(second_id) is None
+        assert app.ctx.session_id != second_id
+    finally:
+        await app.aclose()
+
+
 # ---- CLI 一次性模式恢复会话（回归）----
 
 def test_headless_mode_resumes_session(monkeypatch):
@@ -269,3 +322,34 @@ def test_repl_runner_uses_working_dir_as_cwd(monkeypatch, tmp_path):
         assert seen["cwd"] == tmp_path
     finally:
         app.store.close()
+
+
+def test_cli_sessions_rm_deletes_session(monkeypatch, tmp_path, capsys):
+    """langcode sessions rm <id>：调用检查点清理 + 元数据删除。"""
+    from langcode import cli
+    from langcode.session.store import SessionStore
+
+    store = SessionStore(tmp_path / "rm.sqlite3")
+    store.create_session("del12345", "待删", "/tmp", "glm-4.7")
+    store.create_session("keep9999", "保留", "/tmp", "glm-4.7")
+    monkeypatch.setattr("langcode.session.store.SessionStore", lambda: store)
+
+    deleted_threads: list[str] = []
+
+    async def fake_delete_thread(db_path, thread_id):
+        deleted_threads.append(thread_id)
+        return True
+
+    import langcode.session.store as session_store_mod
+    monkeypatch.setattr(session_store_mod, "delete_thread_data", fake_delete_thread)
+
+    args = cli.build_parser().parse_args(["sessions", "rm", "del12345"])
+    assert cli._run(args) == 0
+    assert deleted_threads == ["del12345"]
+    assert store.get("del12345") is None and store.get("keep9999") is not None
+    assert "已删除会话" in capsys.readouterr().out
+
+    # 前缀不存在的会话报错退出码 2
+    args_bad = cli.build_parser().parse_args(["sessions", "rm", "zzzz"])
+    assert cli._run(args_bad) == 2
+    store.close()
