@@ -216,8 +216,15 @@ class REPLApp:
         任务正常结束时（大多数回合不会按 Esc）立即恢复终端规范模式，窗口极短；
         期间即使吞掉个别按键也只是单回合内的输入丢失，不影响正确性。
         """
-        import termios
-        import tty
+        try:
+            import termios
+            import tty
+        except ImportError:
+            # Windows 等无 termios 平台：Esc 中断不可用，静默降级为不监听
+            # （不捕获会让 watcher task 带着未取回的异常悬空，每回合刷
+            # "Task exception was never retrieved"）
+            self._esc_interrupt.clear()
+            return
 
         if not self._esc_watch_enabled():
             self._esc_interrupt.clear()
@@ -757,7 +764,16 @@ class REPLApp:
                 self.renderer.error(f"回合收场异常: {type(exc).__name__}: {exc}")
             raise
         finally:
-            self._esc_watcher_task = None
+            # cancel + await 监听器：确保其 finally 的终端规范模式恢复（TCSADRAIN）
+            # 先于下一轮 prompt_toolkit 的 raw 模式设置完成，避免两者竞争导致行编辑错乱。
+            # watcher 轮询间隔 50ms，正常回合等待上限约一个轮询周期
+            watcher, self._esc_watcher_task = self._esc_watcher_task, None
+            if watcher is not None:
+                watcher.cancel()
+                try:
+                    await watcher
+                except (asyncio.CancelledError, Exception):  # noqa: BLE001 —— 监听器收场尽力而为
+                    pass
 
     async def process_input(self, user_text: str) -> AIMessage | None:
         """处理一条用户输入（命令或对话），返回最终 assistant 消息。"""
@@ -868,9 +884,7 @@ class REPLApp:
                     self.renderer.end_stream()
                     self.renderer.info("已中断本轮（Ctrl+C），可继续输入")
                 finally:
-                    # 单回合监听器残留清理（正常路径已在 process_input 中置空）
-                    if self._esc_watcher_task is not None and self._esc_watcher_task.done():
-                        self._esc_watcher_task = None
+                    # 监听器已在 _run_turn 的 finally 里 cancel+await 收场，这里只需复位事件
                     self._esc_interrupt.clear()
                 if self.request_quit:
                     break

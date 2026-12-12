@@ -406,6 +406,25 @@ def test_renderer_preserves_markup_like_output():
     assert "[stderr]" in out2 and "[exit code: 1]" in out2 and "boom" in out2
 
 
+async def test_esc_watch_degrades_without_termios(app, monkeypatch):
+    """无 termios 平台（Windows）：Esc 监听静默降级，watcher 不带未取回的异常。"""
+    import asyncio
+    import sys as _sys
+
+    # sys.modules 里的 None 会让 `import termios` 抛 ImportError，模拟 Windows
+    monkeypatch.setitem(_sys.modules, "termios", None)
+    monkeypatch.setitem(_sys.modules, "tty", None)
+
+    async def noop():
+        await asyncio.sleep(0.3)
+
+    target = asyncio.create_task(noop())
+    watcher = asyncio.create_task(app._esc_watch(target))
+    await asyncio.wait_for(watcher, timeout=2)  # 此前 ImportError 悬空未取回
+    assert not app._esc_interrupt.is_set()
+    target.cancel()
+
+
 def test_renderer_error_info_preserve_markup_like_text():
     """error/info 的消息文本含 [Errno 2] 等不被当 rich 标记吞掉（与工具输出同防线）。"""
     from langcode.repl.renderer import Renderer
