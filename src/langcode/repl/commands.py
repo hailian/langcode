@@ -42,7 +42,8 @@ def _cmd_quit(app: REPLApp, _args: str) -> None:
 
 
 def _cmd_clear(app: REPLApp, _args: str) -> None:
-    app.clear_history()
+    # 清理 checkpointer 持久状态是异步操作；挂到 pending 协程槽由 process_input 等待
+    app._pending_async = app.clear_history()
 
 
 def _cmd_model(app: REPLApp, _args: str) -> None:

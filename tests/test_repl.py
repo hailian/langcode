@@ -30,13 +30,40 @@ def test_command_help_and_unknown(app):
     assert not app.handle_command("普通输入")
 
 
-def test_command_quit_and_clear(app):
+async def test_command_quit_and_clear(app):
     app.handle_command("/quit")
     assert app.request_quit
     app.request_quit = False
     app.history = ["x"]
     app.handle_command("/clear")
+    assert app._pending_async is not None
+    await app._pending_async
+    app._pending_async = None
     assert app.history == []
+
+
+async def test_clear_empties_checkpointer_state(tmp_path):
+    """/clear 必须同时清空 checkpointer 持久状态（默认交互模式走 checkpointer）。"""
+    from langcode.config.models import langcodeConfig
+
+    config = langcodeConfig(provider={"mock": True}, session={"store_path": str(tmp_path / "clear.db")})
+    app = REPLApp(config, working_dir=tmp_path, console=Console(record=True, width=100))
+    try:
+        await app._ensure_session()
+        await app.process_input("第一轮问题")
+        await app.process_input("第二轮问题")
+        state = await app.runner.graph.aget_state(app.runner.config)
+        assert len(state.values.get("messages", [])) >= 4
+
+        app.handle_command("/clear")
+        await app._pending_async
+        app._pending_async = None
+
+        state = await app.runner.graph.aget_state(app.runner.config)
+        assert state.values.get("messages", []) == []
+        assert app.history == []
+    finally:
+        await app.aclose()
 
 
 async def test_run_once_returns_final_text(app):

@@ -407,11 +407,21 @@ class REPLApp:
 
     # ---- 输入处理 ----
 
-    def clear_history(self) -> None:
-        """清空对话上下文（todo 清单保留）。"""
+    async def clear_history(self) -> None:
+        """清空对话上下文（todo 清单保留）。
+
+        checkpointer 存在时必须同步清掉持久化状态，否则下一轮消息仍会
+        从检查点恢复，/clear 形同虚设（REPL 默认启用 checkpointer）。
+        注意：不能用 aupdate_state+RemoveMessage 清成空列表——langgraph 会
+        在空状态上重估条件边（should_continue 取 messages[-1] 越界）；
+        直接删除整个 thread 的检查点数据，下一轮从全新状态开始。
+        """
         self.history = []
         if self._runner is not None:
             self._runner.last_values = {}
+        if self.checkpointer is not None:
+            if hasattr(self.checkpointer, "adelete_thread"):
+                await self.checkpointer.adelete_thread(self._thread_id)
 
     def handle_command(self, text: str) -> bool:
         """执行 slash 命令；返回 False 表示命令未识别。"""
