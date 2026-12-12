@@ -486,3 +486,38 @@ def test_validate_graph_rejects_self_dependency():
     )
     with pytest.raises(ValueError, match="引用了自身"):
         wf.validate_graph()
+
+
+async def test_engine_clips_oversized_interpolation(engine_env):
+    """前序输出超长时，注入后续步骤 prompt 的值被裁剪并提示，防级联撑爆窗口。"""
+    config, registry, profiles, tmp_path, ctx = engine_env
+    prompts: list[str] = []
+
+    def factory(profile):
+        class Capturing(MockModel):
+            def _check(self, messages):
+                prompts.append(str(messages[-1].content))
+
+            def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+                self._check(messages)
+                return super()._generate(messages, stop, run_manager, **kwargs)
+
+            def _stream(self, messages, stop=None, run_manager=None, **kwargs):
+                self._check(messages)
+                yield from super()._stream(messages, stop, run_manager, **kwargs)
+
+        return Capturing.reply("收到")
+
+    engine = WorkflowEngine(config, registry, profiles, tmp_path,
+                            model_factory=factory, approval_broker=AllowAllBroker())
+    wf = WorkflowDef.model_validate(
+        _wf_dict([
+            {"id": "big", "type": "command", "command": "python3 -c \"print('x' * 30000)\""},
+            {"id": "use", "type": "agent", "prompt": "处理 {big}"},
+        ])
+    )
+    await engine.run(wf, {}, ctx)
+    assert len(prompts) == 1  # 只有 agent 步骤调模型；command 步骤不调
+    injected = prompts[-1]
+    assert "已截断" in injected
+    assert len(injected) < 25000  # 原文 3 万字符被裁到上限内

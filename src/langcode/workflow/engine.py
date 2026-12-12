@@ -45,6 +45,25 @@ def render_template(template: str, values: dict[str, str]) -> str:
     return re.sub(r"\{([a-zA-Z0-9_]+)\}", _replace, template)
 
 
+# 插值进后续步骤 prompt 的单值长度上限：前序输出全文注入会随步骤级联放大，
+# 可能撑爆模型窗口（压缩只作用于会话消息，不管 workflow prompt）
+MAX_INTERP_CHARS = 20_000
+
+
+def clip_value(value: str) -> str:
+    if len(value) <= MAX_INTERP_CHARS:
+        return value
+    return value[:MAX_INTERP_CHARS] + f"\n…[内容超过 {MAX_INTERP_CHARS} 字符，注入模板时已截断]"
+
+
+def build_interp_values(values: dict[str, str], extra: dict[str, str] | None = None) -> dict[str, str]:
+    """汇总模板插值来源（inputs + 前序输出 + fan-out item）并逐值裁剪。"""
+    merged = dict(values)
+    if extra:
+        merged.update(extra)
+    return {key: clip_value(v) if isinstance(v, str) else v for key, v in merged.items()}
+
+
 def split_fanout_items(output: str) -> list[str]:
     """把前序步骤输出按非空行拆分为 fan-out 项。"""
     return [line.strip() for line in output.splitlines() if line.strip()]
@@ -174,7 +193,7 @@ class WorkflowEngine:
                     _step: WorkflowStep = step,
                 ) -> str:
                     async with _sem:
-                        local_values = {**values, **result.outputs, "item": item, "item_index": str(idx)}
+                        local_values = build_interp_values(values, {**result.outputs, "item": item, "item_index": str(idx)})
                         task = render_template(_tpl, local_values)
                         return await self._execute_once(_step, task, parent_ctx)
 
@@ -193,7 +212,7 @@ class WorkflowEngine:
                     joined += f"\n{truncation_note}"
                 step_output = joined
             else:
-                local_values = {**values, **result.outputs}
+                local_values = build_interp_values(values, result.outputs)
                 task = render_template(template, local_values)
                 step_output = await self._execute_once(step, task, parent_ctx)
             if step.type == "command":
