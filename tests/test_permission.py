@@ -262,3 +262,11 @@ async def test_allowed_tool_executes_normally(registry, ctx):
     final = await runner.run("跑命令", AgentRunnerCallbacks())
     assert final.content == "done"
 
+
+
+def test_plan_mode_allows_todo_write(registry):
+    """todo_write 只写会话内清单，plan 只读模式放行（explore 子代理白名单因此可用）。"""
+    service = PermissionService(PermissionConfig(), mode="plan")
+    assert service.check(_spec_of(registry, "todo_write"), {"todos": []}).decision == PermissionDecision.ALLOW
+    # 真正的写操作仍被拒绝
+    assert service.check(_spec_of(registry, "write_file"), {"file_path": "a", "content": "b"}).decision == PermissionDecision.DENY

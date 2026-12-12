@@ -64,6 +64,8 @@ def todo_write_tool() -> ToolSpec:
         handler=_run_todo_write,
         args_model=TodoWriteArgs,
         read_only=False,
+        # 只写会话内 todo 内存（无文件/命令副作用），plan 只读探索模式同样放行
+        allowed_in_plan_mode=True,
         concurrent_safe=True,
         risk_level=RiskLevel.LOW,
         side_effect_scope=SideEffectScope.SESSION,
