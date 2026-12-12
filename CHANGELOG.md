@@ -12,6 +12,7 @@
 
 ### Fixed
 
+- bash 子进程管理粗糙：stdin 未重定向（交互式命令会吃掉 REPL 终端的用户输入而非只是"挂起"），超时 `kill` 只杀 shell、后台派生的子进程成孤儿继续跑。现在 stdin 接 `/dev/null`（`cat` 等立即 EOF 退出）、`start_new_session` 独立进程组启动，超时按进程组整体 SIGKILL；`LC_ALL=C.UTF-8` 只在 Linux 下设置（macOS 无此 locale），工具描述同步更新（`tools/bash.py`）。
 - webfetch 无 SSRF 防护：任意 URL 直接抓取且 plan/build 模式免确认放行，prompt 注入即可借道探测内网/云元数据端点。现在目标主机（含每一跳重定向，改为手动跟随、跳数上限 5）解析出的 IP 落在私网/回环/链路本地/保留/多播/CGNAT 段即拒绝，非 http/https scheme 改走统一错误通道；顺手修正复制粘贴遗留的 `_SCRIPT_RE` 变量名（实为空白折叠器）（`tools/webfetch.py`）。
 - `depends_on` 只校验不执行（伪 DAG）：引擎此前严格按声明顺序线性执行，depends_on 仅是静态检查。现改为按 depends_on 拓扑排序执行（Kahn 算法，同级保持声明顺序），允许乱序声明（如 report 写在最前、依赖 scan），成环与引用不存在的步骤在加载期报错；`parallel_for`/`skip_if_empty` 仍要求前向引用。README 能力表同步为"depends_on 拓扑 DAG"（`workflow/schema.py`、`workflow/engine.py`）。
 - workflow fan-out 健壮性差：`parallel_for` 并发子代理一项失败即整体崩（gather 不带 return_exceptions），且项数无上限——前序输出有多少非空行就派发多少子代理，一行异常输出可放大成上百次 LLM 调用。现在单项失败转为该项的错误文本（汇总步骤可见、流程继续），新增 `workflow.max_fanout_items`（默认 50）超出截断并提示（`workflow/engine.py`、`config/models.py`）。

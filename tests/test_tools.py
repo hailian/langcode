@@ -1,5 +1,6 @@
 """内置工具集测试（全部离线，bash/read/write/edit/glob/grep/todo/webfetch）。"""
 
+import sys
 from pathlib import Path
 
 import pytest
@@ -248,6 +249,30 @@ async def test_tool_timeout(ctx):
     spec = reg.get("bash")
     outcome = await run_tool(spec, {"command": "sleep 5", "timeout_ms": 200}, ctx)
     assert not outcome.ok and "超时" in outcome.output
+
+
+async def test_bash_stdin_is_devnull(ctx):
+    """stdin 接 /dev/null：等 stdin 的交互命令立即 EOF 退出，不再挂起吃终端输入。"""
+    reg = ToolRegistry()
+    reg.register(bash_tool())
+    outcome = await run_tool(reg.get("bash"), {"command": "cat", "timeout_ms": 2000}, ctx)
+    assert outcome.ok and "exit code: 0" in outcome.output
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="进程组隔离仅 POSIX")
+async def test_bash_timeout_kills_process_group(ctx, tmp_path):
+    """超时按进程组整体回收：后台派生的子进程一并终止，不留孤儿写文件。"""
+    import asyncio
+
+    reg = ToolRegistry()
+    reg.register(bash_tool())
+    marker = tmp_path / "orphan.txt"
+    # 后台子进程 1 秒后写 marker；外壳 sleep 30 触发 300ms 超时
+    command = f"(sleep 1; touch '{marker}') & sleep 30"
+    outcome = await run_tool(reg.get("bash"), {"command": command, "timeout_ms": 300}, ctx)
+    assert not outcome.ok and "超时" in outcome.output
+    await asyncio.sleep(2)  # 若子进程未被进程组回收，此时 marker 会出现
+    assert not marker.exists()
 
 
 def test_langchain_projection_and_json_schema(ctx):

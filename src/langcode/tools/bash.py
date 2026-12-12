@@ -1,9 +1,16 @@
-"""bash 工具：执行 shell 命令，超时控制 + 输出合并截断。"""
+"""bash 工具：执行 shell 命令，超时控制 + 输出合并截断。
+
+子进程隔离：stdin 接 /dev/null（交互式命令读到 EOF 立即退出，
+不会吃掉 REPL 终端的用户输入）；独立进程组启动，超时按进程组
+整体 SIGKILL（后台派生的子进程一并回收，不留孤儿）。
+"""
 
 from __future__ import annotations
 
 import asyncio
 import os
+import signal
+import sys
 
 import pydantic
 
@@ -17,18 +24,35 @@ class BashArgs(pydantic.BaseModel):
     )
 
 
+def _kill_process_tree(proc: asyncio.subprocess.Process) -> None:
+    """按进程组整体 SIGKILL；非 POSIX 平台退化为直接 kill。"""
+    if sys.platform == "win32" or not hasattr(os, "killpg"):
+        proc.kill()
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)  # start_new_session 下 pgid == pid
+    except (ProcessLookupError, PermissionError):
+        proc.kill()
+
+
 async def _run_bash(args: dict, ctx) -> str:
+    env = {**os.environ}
+    if sys.platform == "linux":
+        # C.UTF-8 在 macOS/Windows 上通常不存在，只在 Linux 下固定 locale
+        env.setdefault("LC_ALL", "C.UTF-8")
     proc = await asyncio.create_subprocess_shell(
         args["command"],
         cwd=str(ctx.working_dir),
+        stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
-        env={**os.environ, "LC_ALL": "C.UTF-8"},
+        env=env,
+        start_new_session=(sys.platform != "win32"),
     )
     try:
         stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=args["timeout_ms"] / 1000)
     except asyncio.TimeoutError:
-        proc.kill()
+        _kill_process_tree(proc)
         await proc.wait()
         raise TimeoutError(f"命令超时（>{args['timeout_ms']}ms）：{args['command']}") from None
     parts = []
@@ -45,7 +69,8 @@ def bash_tool() -> ToolSpec:
         name="bash",
         description=(
             "在工作目录执行 shell 命令并返回 stdout/stderr 与退出码。"
-            "适用于构建、测试、git 等任意命令；交互式命令会挂起直到超时，应避免。"
+            "适用于构建、测试、git 等任意命令；stdin 已接入 /dev/null，"
+            "交互式命令会立即收到 EOF 退出，应避免依赖交互输入的命令。"
         ),
         handler=_run_bash,
         args_model=BashArgs,
