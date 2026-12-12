@@ -10,7 +10,8 @@ from __future__ import annotations
 from typing import Any
 
 # 前缀匹配的剩余部分出现这些操作符即视为不匹配（命令拼接/替换/重定向借道）
-SHELL_META_CHARS = (";", "&&", "||", "|", "&", "`", "$(", "\n", ">", "<", "$IFS")
+# 含 `$(` 命令替换、`${` 参数展开（展开结果可携带任意命令片段）、`` ` `` 反引号
+SHELL_META_CHARS = (";", "&&", "||", "|", "&", "`", "$(", "${", "\n", ">", "<", "$IFS")
 
 
 def prefix_tail_has_shell_meta(tail: str) -> bool:
