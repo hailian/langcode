@@ -10,7 +10,7 @@
 from __future__ import annotations
 
 from langchain_core.language_models.chat_models import BaseChatModel
-from langchain_core.messages import AIMessage, BaseMessage, RemoveMessage, ToolMessage
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, RemoveMessage, ToolMessage
 
 from langcode.config.models import CompactionConfig
 
@@ -124,8 +124,13 @@ def split_for_compaction(messages: list[BaseMessage], keep_recent: int) -> tuple
     return list(messages[:cut]), list(messages[cut:])
 
 
-async def summarize_messages(model: BaseChatModel, old_messages: list[BaseMessage]) -> AIMessage:
-    """让模型生成旧段的结构化摘要（旧段过大时分块摘要后合并，见 summarize_messages_chunked）。"""
+async def summarize_messages(model: BaseChatModel, old_messages: list[BaseMessage]) -> HumanMessage:
+    """让模型生成旧段的结构化摘要（旧段过大时分块摘要后合并，见 summarize_messages_chunked）。
+
+    摘要以 HumanMessage 注入：GLM 等端点要求请求至少包含一条 user 消息；
+    若摘要为 assistant 且 recent 窗口恰为纯工具循环（无 user），压缩后的
+    请求不含任何 user 消息，会被以 1214 "messages 参数非法" 拒绝。
+    """
     transcript = []
     for message in old_messages:
         role = type(message).__name__.replace("Message", "").lower()
@@ -136,7 +141,7 @@ async def summarize_messages(model: BaseChatModel, old_messages: list[BaseMessag
         transcript.append(f"[{role}] {content}")
     response = await model.ainvoke([{"role": "user", "content": SUMMARY_PROMPT + "\n\n" + "\n".join(transcript)}])
     text = response.content if isinstance(response.content, str) else str(response.content)
-    return AIMessage(content=f"[上下文摘要，此前 {len(old_messages)} 条消息已压缩]\n{text}")
+    return HumanMessage(content=f"[上下文摘要，此前 {len(old_messages)} 条消息已压缩]\n{text}")
 
 
 def _split_into_chunks(messages: list[BaseMessage], budget_tokens: int, scale: float = 1.0) -> list[list[BaseMessage]]:
@@ -182,7 +187,7 @@ async def summarize_messages_chunked(
     )
     response = await model.ainvoke([{"role": "user", "content": merge_prompt}])
     text = response.content if isinstance(response.content, str) else str(response.content)
-    return AIMessage(content=f"[上下文摘要，此前 {len(old_messages)} 条消息已分块压缩]\n{text}")
+    return HumanMessage(content=f"[上下文摘要，此前 {len(old_messages)} 条消息已分块压缩]\n{text}")
 
 
 async def apply_auto_compact(

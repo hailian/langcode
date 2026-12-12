@@ -9,6 +9,10 @@
 
 - Shift+Tab 实时切换权限模式：REPL 输入栈从 rich `Console.input()`（builtins.input + readline，无按键绑定机制）迁移到 prompt_toolkit `PromptSession`，`Shift+Tab`（Keys.BackTab）在输入任何内容时即时按 `plan → build → edit → yolo → plan` 循环切换（无需回车，缓冲区文本保留），提示符右侧实时显示当前模式（plan 青/build 绿/edit 黄/yolo 红），启动横幅与 `/mode` 无参输出附带切换提示。`set_permission_mode` 入口补非法模式校验（ValueError），模式常量上移为 `config.models.PERMISSION_MODES` 供命令表/循环共用；输入调用抽象为可注入 `_input_fn` 供测试替换（Ctrl+C/Ctrl+D 异常契约与 input() 一致，REPL 主循环与中断语义不变）（`repl/app.py`、`repl/commands.py`、`config/models.py`、`pyproject.toml`）。
 
+### Fixed
+
+- auto compact 触发后请求被 GLM 以 1214「messages 参数非法」拒绝：压缩摘要以 AIMessage 注入，而 `keep_recent_messages` 窗口可能恰好全落在纯工具循环里（最后一条 user 消息已在被摘要的旧段中），发出的请求 `[system, 摘要assistant, assistant(tool_calls), tool, …]` 不含任何 user 消息——GLM coding 端点要求 messages 至少含一条 user，实测以最小用例复现 code 1214。现在摘要改以 HumanMessage 注入（`compaction.summarize_messages` / `summarize_messages_chunked`，`graph.call_model` 取摘要的类型判断同步调整，`/compact` 手动压缩自动继承），补回归测试锁定「压缩后发送视图必含 user 消息」不变量（`agent/compaction.py`、`agent/graph.py`）。
+
 ## [0.2.0] - 2026-12-12
 
 ### Added

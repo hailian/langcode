@@ -105,7 +105,7 @@ async def test_apply_auto_compact_removes_old_messages():
     delta = await apply_auto_compact(model, messages, config)
     assert delta is not None
     removals = [m for m in delta["messages"] if isinstance(m, RemoveMessage)]
-    summary = next(m for m in delta["messages"] if isinstance(m, AIMessage))
+    summary = next(m for m in delta["messages"] if isinstance(m, HumanMessage))
     assert removals and summary
     # 全部旧消息 id 都有对应 RemoveMessage
     old, _ = split_for_compaction(messages, config.keep_recent_messages)
@@ -116,6 +116,30 @@ async def test_apply_auto_compact_below_threshold_returns_none():
     config = CompactionConfig(context_window_tokens=10**9)
     delta = await apply_auto_compact(MockModel.reply("s"), [HumanMessage(content="hi")], config)
     assert delta is None
+
+
+async def test_compacted_request_view_contains_user_message():
+    """回归（GLM 1214 "messages 参数非法" 防线）：recent 窗口为纯工具循环时，
+    压缩后的请求视图仍必须含 user 消息——摘要须为 HumanMessage。
+
+    GLM coding 端点要求 messages 至少含一条 user 消息；摘要若为 assistant
+    且 recent 全是 AI(tool_calls)/tool 对，发出的请求没有任何 user，被端点
+    以 code 1214 拒绝（实测复现）。
+    """
+    config = CompactionConfig(
+        context_window_tokens=4000, buffer_tokens=100, reserve_output_tokens=100, keep_recent_messages=2
+    )
+    # 开头的 Human 在很早以前，recent 窗口全部落在工具循环里
+    messages = [HumanMessage(content="最初任务"), *_long_tool_msgs(5)]
+    model = MockModel.reply("摘要内容")
+    delta = await apply_auto_compact(model, messages, config)
+    assert delta is not None
+    summary = next(m for m in delta["messages"] if isinstance(m, HumanMessage))
+    assert "上下文摘要" in summary.content
+    # 复现 call_model 的发送视图：[system, summary, *recent] → 必须含 user
+    _, recent = split_for_compaction(messages, config.keep_recent_messages)
+    view = [summary, *recent]
+    assert any(isinstance(m, HumanMessage) for m in view), "压缩后请求缺少 user 消息（GLM 1214）"
 
 
 async def test_split_into_chunks_respects_budget():
@@ -224,7 +248,7 @@ async def test_graph_auto_compact_integration():
     assert final.content == "读完了"
     # 第二次 call_model 的输入里应包含摘要消息
     second = seen[1]
-    assert any(isinstance(m, AIMessage) and "上下文摘要" in str(m.content) for m in second)
+    assert any(isinstance(m, HumanMessage) and "上下文摘要" in str(m.content) for m in second)
 
 
 def test_repl_wires_configured_compaction_model(tmp_path, monkeypatch):

@@ -8,6 +8,7 @@ from typing import Any
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import (
     AIMessage,
+    HumanMessage,
     SystemMessage,
     ToolMessage,
 )
@@ -87,7 +88,8 @@ def build_agent_graph(
                 # 摘要消息在增量里；本轮发模型用压缩后的视图
                 from langcode.agent.compaction import split_for_compaction
 
-                summary = next(m for m in compact_delta["messages"] if isinstance(m, AIMessage))
+                # 摘要是 HumanMessage（请求必须含 user 消息，见 compaction.summarize_messages）
+                summary = next(m for m in compact_delta["messages"] if isinstance(m, HumanMessage))
                 _, recent = split_for_compaction(messages, compaction_config.keep_recent_messages)
                 messages = [summary, *recent]
         # microcompact：视图级裁剪旧工具结果（不改持久状态）
