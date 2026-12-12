@@ -1,7 +1,8 @@
 """todo 工具：会话内任务清单。
 
 状态保存在 ToolContext.extra["todo_store"]（会话生命周期内共享），
-REPL 层负责渲染；跨会话持久化由 session 存储承担。
+仅存在于内存：不跨会话持久化（重启/换会话即清空），模型可通过
+todo_read 重新读取清单内容。
 """
 
 from __future__ import annotations

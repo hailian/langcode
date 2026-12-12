@@ -60,7 +60,7 @@ bash scripts/smoke.sh   # 离线端到端冒烟
     "allow": ["bash:pytest *"],
     "deny": ["bash:rm -rf *"]
   },
-  "compaction": { "context_window_tokens": 131072 },
+  "compaction": { "context_window_tokens": 131072, "model": "glm-4.7-air" },
   "hooks": { "enabled": false },
   "mcp": { "enabled": true, "servers": {} }
 }
@@ -121,7 +121,7 @@ REPL 内 `/workflow list`、`/workflow run code-review target=src/`。
 
 ## REPL 命令
 
-`/help` `/model` `/tools` `/permissions` `/agents` `/skills` `/hooks` `/mcp` `/sessions` `/resume <id>` `/new` `/compact` `/clear` `/version` `/quit`
+`/help` `/model` `/mode <plan|build|edit|yolo>` `/tools` `/permissions` `/agents` `/skills` `/hooks` `/mcp` `/sessions`（`/sessions delete <id 前缀>` 删除）`/resume <id>` `/new` `/workflow list|run` `/compact` `/clear` `/version` `/quit`（`/exit` 同义）
 
 CLI：
 

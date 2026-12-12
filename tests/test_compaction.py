@@ -164,6 +164,47 @@ async def test_graph_auto_compact_integration():
     assert any(isinstance(m, AIMessage) and "上下文摘要" in str(m.content) for m in second)
 
 
+def test_repl_wires_configured_compaction_model(tmp_path, monkeypatch):
+    """配置 compaction.model 时，REPL 用独立模型做压缩摘要；未配置则随主模型。"""
+    import langcode.repl.app as repl_app
+    from langcode.config.models import langcodeConfig
+    from langcode.repl.app import REPLApp
+
+    built = []
+
+    def fake_build(config, cwd=None):
+        built.append(config.provider.model)
+        from langcode.llm.mock import MockModel
+
+        return MockModel.reply("ok")
+
+    monkeypatch.setattr(repl_app, "build_model", fake_build)
+
+    config = langcodeConfig(
+        provider={"mock": True},
+        session={"store_path": str(tmp_path / "s1.sqlite3")},
+        compaction={"model": "cheap-model"},
+    )
+    app = REPLApp(config, working_dir=tmp_path, headless=True)
+    try:
+        _ = app.runner
+        assert built == ["glm-4.7", "cheap-model"]  # 主模型 + 压缩模型
+    finally:
+        app.store.close()
+
+    built.clear()
+    config_default = langcodeConfig(
+        provider={"mock": True},
+        session={"store_path": str(tmp_path / "s2.sqlite3")},
+    )
+    app2 = REPLApp(config_default, working_dir=tmp_path, headless=True)
+    try:
+        _ = app2.runner
+        assert built == ["glm-4.7"]  # 未配置时只构建主模型
+    finally:
+        app2.store.close()
+
+
 async def test_repl_compact_command(tmp_path):
     from rich.console import Console
 

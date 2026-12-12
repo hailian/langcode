@@ -310,12 +310,22 @@ class REPLApp:
                 approval_broker=self.approval_broker,
                 checkpointer=self.checkpointer,
                 compaction_config=self.config.compaction,
+                compaction_model=self._build_compaction_model(),
                 agent_catalog=self._agent_catalog,
                 skill_catalog=self._skill_catalog,
                 pre_tool_hook=self._pre_tool_hook,
                 post_tool_hook=self._post_tool_hook,
             )
         return self._runner
+
+    def _build_compaction_model(self):
+        """压缩摘要模型：配置了 compaction.model 时用独立（可更便宜的）模型，否则随主模型。"""
+        model_name = self.config.compaction.model
+        if not model_name:
+            return None
+        sub_config = self.config.model_copy(deep=True)
+        sub_config.provider.model = model_name
+        return build_model(sub_config, cwd=self.working_dir)
 
     def _log_hook_failures(self, outcome) -> None:
         for failure in getattr(outcome, "failures", []):

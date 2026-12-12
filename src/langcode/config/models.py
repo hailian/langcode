@@ -66,6 +66,8 @@ class CompactionConfig(BaseModel):
     buffer_tokens: int = 13000
     reserve_output_tokens: int = 8192
     keep_recent_messages: int = 6
+    # 压缩摘要独立模型名（生产可配更便宜的模型）；None 复用主模型
+    model: str | None = None
 
 
 class SessionConfig(BaseModel):
