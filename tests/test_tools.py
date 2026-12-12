@@ -197,6 +197,40 @@ async def test_invalid_args_reported_not_raised(ctx):
     assert not outcome.ok and "参数校验失败" in outcome.output
 
 
+# ---- webfetch SSRF 防护 ----
+
+def test_is_blocked_ip_classifies_private_ranges():
+    from langcode.tools.webfetch import is_blocked_ip
+
+    for ip in (
+        "127.0.0.1", "10.1.2.3", "172.16.0.9", "192.168.1.1", "169.254.169.254",
+        "0.0.0.0", "100.64.0.1", "::1", "fe80::1", "fc00::1", "224.0.0.1", "not-an-ip",
+    ):
+        assert is_blocked_ip(ip), ip
+    for ip in ("8.8.8.8", "93.184.216.34", "2606:4700:4700::1111"):
+        assert not is_blocked_ip(ip), ip
+
+
+async def test_webfetch_blocks_loopback_url(ctx):
+    """回环地址（云元数据端点的典型形态）直接拒绝，不发起请求。"""
+    reg = ToolRegistry()
+    from langcode.tools.webfetch import webfetch_tool
+
+    reg.register(webfetch_tool())
+    for url in ("http://127.0.0.1:8080/admin", "http://169.254.169.254/latest/meta-data/", "http://[::1]/x"):
+        outcome = await run("webfetch", reg, {"url": url}, ctx)
+        assert not outcome.ok and "拒绝访问内网" in outcome.output, url
+
+
+async def test_webfetch_rejects_non_http_scheme(ctx):
+    reg = ToolRegistry()
+    from langcode.tools.webfetch import webfetch_tool
+
+    reg.register(webfetch_tool())
+    outcome = await run("webfetch", reg, {"url": "file:///etc/passwd"}, ctx)
+    assert not outcome.ok and "仅支持 http/https" in outcome.output
+
+
 async def test_output_truncation(ctx):
     reg = ToolRegistry()
     reg.register(read_file_tool())
