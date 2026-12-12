@@ -406,6 +406,20 @@ def test_renderer_preserves_markup_like_output():
     assert "[stderr]" in out2 and "[exit code: 1]" in out2 and "boom" in out2
 
 
+def test_renderer_error_info_preserve_markup_like_text():
+    """error/info 的消息文本含 [Errno 2] 等不被当 rich 标记吞掉（与工具输出同防线）。"""
+    from langcode.repl.renderer import Renderer
+
+    console = Console(record=True, width=200)
+    renderer = Renderer(console)
+    renderer.error("加载失败: [Errno 2] No such file: [missing.db]")
+    renderer.info("检查点清理失败: [Errno 13] Permission denied: [locked]")
+    out = console.export_text()
+    assert "[Errno 2]" in out and "[missing.db]" in out
+    assert "[Errno 13]" in out and "[locked]" in out
+    assert "错误:" in out
+
+
 async def test_esc_interrupts_running_turn(app, monkeypatch):
     """裸 ESC（孤立 0x1b 字节）应取消正在运行的 agent 回合并给出提示。"""
     import asyncio as _asyncio

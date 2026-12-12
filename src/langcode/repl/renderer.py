@@ -75,7 +75,10 @@ class Renderer:
 
     def error(self, message: str) -> None:
         self.end_stream()
-        self.console.print(f"[bold red]错误:[/bold red] {message}")
+        # message 来自异常/外部内容，可能含 [Errno 2] 等 markup 形式文本：markup=False 防吞字
+        self.console.print("[bold red]错误:[/bold red]", markup=True, end=" ")
+        self.console.print(message, markup=False, highlight=False, soft_wrap=True)
 
     def info(self, message: str) -> None:
-        self.console.print(f"[dim]{message}[/dim]")
+        # 同 error：外部文本不经 markup 解析，dim 样式经 style 参数施加
+        self.console.print(message, markup=False, highlight=False, soft_wrap=True, style="dim")
