@@ -81,6 +81,17 @@ async def test_edit_non_unique_fails_without_replace_all(ctx, tmp_path):
     assert not outcome.ok and "匹配 2 处" in outcome.output
 
 
+async def test_read_file_rejects_oversize_file(ctx, tmp_path, monkeypatch):
+    """read_file 有大小防线：超限拒绝并引导分段（此前全量读入内存）。"""
+    from langcode.tools import fs as fs_mod
+
+    monkeypatch.setattr(fs_mod, "MAX_READ_FILE_BYTES", 100)
+    p = tmp_path / "big.txt"
+    p.write_bytes(b"x" * 200)  # 超过调小后的上限
+    outcome = await run("read_file", create_default_registry(), {"file_path": "big.txt"}, ctx)
+    assert not outcome.ok and "文件过大" in outcome.output and "bash" in outcome.output
+
+
 async def test_edit_preserves_crlf_line_endings(ctx, tmp_path):
     """CRLF 文件 edit 后行尾保真：\\r\\n 不被改写为 \\n，多行 old_string（LF 版）也能命中。"""
     p = tmp_path / "crlf.txt"

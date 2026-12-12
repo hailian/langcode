@@ -88,13 +88,25 @@ class ReadFileArgs(pydantic.BaseModel):
     limit: int = pydantic.Field(default=2000, ge=1, description="最多读取行数")
 
 
+# read_file 全量读入前的字节上限（grep 回退路径有 2MB 防线，read_file 此前没有）：
+# 超大文件（minidump/数据集/视频等）逐行编号没有意义，引导改用 bash 分段取
+MAX_READ_FILE_BYTES = 10 * 1024 * 1024
+
+
 async def _run_read(args: dict, ctx: ToolContext) -> str:
     path = _resolve(ctx, args["file_path"])
     if not path.is_file():
         raise ValueError(f"文件不存在: {path}")
     try:
+        stat = path.stat()
+        if stat.st_size > MAX_READ_FILE_BYTES:
+            raise ValueError(
+                f"文件过大（{stat.st_size} 字节 > {MAX_READ_FILE_BYTES} 上限），"
+                f"拒绝全量读入：{path}。超大文件请用 bash 分段提取"
+                f"（如 sed -n '1000,1100p' 或 head -c 1M 截取），或用 offset/limit 配合分页读小文件"
+            )
         content, strict_utf8 = await asyncio.to_thread(_decode_file_bytes, path)
-        mtime_ns, size = _stat_of(path)
+        mtime_ns, size = stat.st_mtime_ns, stat.st_size
     except OSError as exc:
         raise ValueError(f"读取失败: {exc}") from exc
     lines = content.splitlines()

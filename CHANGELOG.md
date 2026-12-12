@@ -12,6 +12,7 @@
 
 ### Fixed
 
+- read_file 无文件大小防线，全量读入：超大文件（minidump/数据集等）连 offset/limit 也先把整文件读进内存再切窗。现在 stat 预检，默认 10MB 上限（`MAX_READ_FILE_BYTES`），超限拒绝并引导改用 bash 分段提取（sed -n / head -c）。补回归测试（`tools/fs.py`、`tests/test_tools.py`）。
 - workflow 输入空串被静默丢弃：`inputs` 显式传 `k=""` 时 `if v != ""` 把它过滤掉，带默认值的 input 无法显式置空（默认值悄悄生效）。现在调用方传入的值（含空串）优先生效；CLI 侧缺 `=` 的多余参数也不再静默丢弃，显式报错退出码 2。补两例回归测试（`workflow/engine.py`、`cli.py`、`tests/test_workflow.py`）。
 - MCP `McpServerConfig.timeout_ms` 死配置（连接/发现超时从未被读取）：与项目 0.2.0 专门清理死配置的标准不一致。现在 `connect()` 用 `asyncio.wait_for` 包裹 `get_tools()`，超时走既有失败降级通道（单 server 失败不影响整体，错误信息「连接超时（>Nms）」）（`mcp_client.py`）。
 - skills 坏文件静默消失：`discover_skills` 的 `except Exception: continue` 不收集错误——frontmatter 拼错时技能无声不可用、难排查（与 discover_agents 的 errors 口径不一致）。现在 `discover_skills` 接受 errors 参数收集跳过原因，REPL 会话就绪时展示「技能定义被跳过: …」。补回归测试（`skills.py`、`repl/app.py`、`tests/test_skills.py`）。
