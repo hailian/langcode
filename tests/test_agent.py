@@ -1,5 +1,6 @@
 """核心 agent loop 测试（MockModel 全离线）。"""
 
+
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 
@@ -166,3 +167,34 @@ def test_system_prompt_reports_real_platform(tmp_path):
     prompt = build_system_prompt(tmp_path, "test-model")
     assert f"平台: {platform.system()}" in prompt
     assert "平台: linux" not in prompt or platform.system() == "Linux"
+
+
+def test_git_branch_reads_head_file(tmp_path):
+    """_git_branch 直接读 .git/HEAD 而非 fork git 子进程。
+
+    常规仓库（.git 目录 + ref: refs/heads/x）、worktree（.git 指向 gitdir 的
+    文件）、detached HEAD（裸 commit id 返回短 id）、非 git 目录（None）四态。
+    """
+    from langcode.agent.prompts import _git_branch
+
+    # 常规仓库
+    (tmp_path / ".git").mkdir()
+    (tmp_path / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    assert _git_branch(tmp_path) == "main"
+
+    # detached HEAD：裸 commit id 返回前 12 位
+    (tmp_path / ".git" / "HEAD").write_text("abcdef0123456789abcdef0123456789abcdef01\n", encoding="utf-8")
+    assert _git_branch(tmp_path) == "abcdef012345"  # 短 hash 取 12 位
+
+    # worktree：.git 是指向 gitdir 的文件（先清掉目录形态的 .git）
+    import shutil
+
+    shutil.rmtree(tmp_path / ".git")
+    gitdir = tmp_path / "worktrees" / "wt"
+    gitdir.mkdir(parents=True, exist_ok=True)
+    (tmp_path / ".git").write_text(f"gitdir: {gitdir}\n", encoding="utf-8")
+    (gitdir / "HEAD").write_text("ref: refs/heads/feature/x\n", encoding="utf-8")
+    assert _git_branch(tmp_path) == "x"
+
+    # 非 git 目录
+    assert _git_branch(tmp_path / "no-such-dir") is None

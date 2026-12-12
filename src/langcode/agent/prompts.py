@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import datetime
 import platform
-import subprocess
 from pathlib import Path
 
 TOOL_GUIDANCE = """\
@@ -24,18 +23,26 @@ OUTPUT_STYLE = """\
 
 
 def _git_branch(cwd: Path) -> str | None:
+    """读当前 git 分支：直接读 .git/HEAD，不 fork 子进程。
+
+    系统提示词每轮重新组装（call_model 节点），_git_branch 若走
+    subprocess.run 则每回合固定 fork 一次 git rev-parse；直接读文件后
+    开销降为一次小文件读取。覆盖常规仓库（.git 目录）与 worktree
+    （.git 是指向 gitdir 的文件）；detached HEAD 返回短 commit id。
+    """
+    git_dir = cwd / ".git"
     try:
-        result = subprocess.run(
-            ["git", "rev-parse", "--abbrev-ref", "HEAD"],
-            cwd=cwd,
-            capture_output=True,
-            text=True,
-            timeout=3,
-        )
-    except (OSError, subprocess.TimeoutExpired):
+        if git_dir.is_file():
+            line = git_dir.read_text(encoding="utf-8").strip()
+            if not line.startswith("gitdir:"):
+                return None
+            git_dir = Path(line.split("gitdir:", 1)[1].strip())
+        head = (git_dir / "HEAD").read_text(encoding="utf-8").strip()
+    except OSError:
         return None
-    branch = result.stdout.strip()
-    return branch or None
+    if head.startswith("ref: "):
+        return head[5:].rsplit("/", 1)[-1] or None
+    return head[:12] or None
 
 
 def build_system_prompt(
