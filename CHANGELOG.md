@@ -12,6 +12,7 @@
 
 ### Fixed
 
+- `strip_exit_code` 在输出被截断后失效：`_truncate` 把截断说明附在 exit code 行之后，只剥 exit code 会残留整块进模板插值。现在说明底下确实压着 exit code 行时一并剥掉，否则保留截断信息。补回归测试（`workflow/engine.py`、`tests/test_workflow.py`）。
 - `final_report` 被每个执行完的步骤（含 command）覆盖：与「默认最后 agent 步骤产出」的注释语义不符——command 收尾时 CLI 打印的是命令输出而非报告。现在只有 agent 步骤更新 `final_report`（落盘优先级 output_step > 最后 agent 步骤 > final_report 不变）。补回归测试（`workflow/engine.py`、`tests/test_workflow.py`）。
 - 子代理保留 skill 工具但 child_ctx 未接线 skill_loader（必然失败的死路径）：子代理调 skill 必报「未配置 skill_loader」。现在 `SubagentRunner.run` 在裁剪后的工具集含 skill 且父 ctx 有 loader 时注入（loader 无状态、跨 ctx 共享安全）；父无 loader 时不注入。补回归测试（接线/不注入两例）（`subagent/runner.py`、`tests/test_subagent.py`）。
 - agent frontmatter `max_turns` falsy 陷阱且无范围校验：`int(meta.get("max_turns") or 30)` 使显式 `max_turns: 0` 被静默换成 30，负数直接透传给图（第 0 轮即停），非整数抛裸异常。现在 `_validate_max_turns` 显式校验：非 None 必须可转 int 且 >= 1，否则该文件被跳过并上报原因（与 permission_mode 同一处理口径）。补回归测试（0/负数/非整数/合法值四例）（`subagent/profile.py`、`tests/test_subagent.py`）。

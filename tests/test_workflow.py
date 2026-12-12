@@ -27,6 +27,16 @@ def test_render_template():
     assert out == "检查 src/：发现 A\n发现 B，未知 {nope} 保留"
 
 
+def test_strip_exit_code_with_truncation_notice():
+    """截断说明盖在 exit code 行之后时，两层都剥掉，不残留进模板插值。"""
+    from langcode.workflow.engine import strip_exit_code
+
+    assert strip_exit_code("hello\n[exit code: 0]") == "hello"
+    assert strip_exit_code("hello\n[exit code: 0]\n…[output was truncated: 原始 100 字符 > 64 上限。]") == "hello"
+    assert strip_exit_code("a\nb\n[exit code: 2]\n…[output was truncated…]") == "a\nb"
+    assert strip_exit_code("正文") == "正文"
+
+
 def test_split_fanout_items():
     items = split_fanout_items("第一项\n\n第二项\n  \n第三项")
     assert items == ["第一项", "第二项", "第三项"]

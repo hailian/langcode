@@ -70,11 +70,20 @@ def split_fanout_items(output: str) -> list[str]:
 
 
 _EXIT_CODE_RE = re.compile(r"^\[exit code: -?\d+\]\s*$")
+# run_tool 的截断说明（附在输出尾部，可能盖在 exit code 行之后）
+_TRUNCATION_NOTICE_RE = re.compile(r"^…\[output was truncated.*")
 
 
 def strip_exit_code(output: str) -> str:
-    """去掉 command 输出尾部的 [exit code: N] 行（skip/fanout 判断与产出文件用）。"""
+    """去掉 command 输出尾部的 [exit code: N] 行（skip/fanout 判断与产出文件用）。
+
+    截断场景下 _truncate 把说明附在 exit code 行之后：仅当说明底下确实
+    压着 exit code 行时一并剥掉，否则保留截断信息。
+    """
     lines = output.splitlines()
+    if lines and _TRUNCATION_NOTICE_RE.match(lines[-1].strip()) and len(lines) > 1:
+        if _EXIT_CODE_RE.match(lines[-2].strip()):
+            lines.pop()  # 剥截断说明
     while lines and _EXIT_CODE_RE.match(lines[-1].strip()):
         lines.pop()
     return "\n".join(lines).strip()
