@@ -5,6 +5,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- workflow `command` 步骤绕过权限系统：bash 命令步骤现与交互式 bash 走同一权限闸门（deny > critical > yolo > … > 模式默认），无审批 broker 时退化为全拒（宁拒勿放）；headless 下运行含 command 步骤的 workflow 需 yolo、allow 规则或交互确认（`workflow/engine.py`、`scripts/smoke.sh`）。
+
 ### Added
 
 - `/mode` 命令：查看或切换权限模式（`/mode <plan|build|edit|yolo>`），切换时同步配置、权限服务与审批 broker；已构建的 runner 闸门一并更新 broker，避免从 yolo 切回 build 时沿用全放行（`repl/commands.py`、`repl/app.py`、`agent/runner.py`）。

@@ -10,6 +10,9 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from langcode.config.models import langcodeConfig
+from langcode.permission.broker import DenyAllBroker
+from langcode.permission.pipeline import PermissionGate
+from langcode.permission.service import PermissionService
 from langcode.subagent.profile import AgentProfile
 from langcode.subagent.runner import SubagentRunner
 from langcode.tools.base import ToolContext
@@ -80,6 +83,10 @@ class WorkflowEngine:
         self.parent_mode = parent_mode
         self.model_factory = model_factory
         self.on_step_event = on_step_event
+        # command 步骤与子代理一样过权限闸门：无 broker 时退化为全拒（宁拒勿放）
+        broker = approval_broker or DenyAllBroker()
+        service = PermissionService(config=config.permission, mode=parent_mode)
+        self.gate = PermissionGate(service, broker).check
 
     async def _emit(self, kind: str, payload: dict[str, Any]) -> None:
         if self.on_step_event:
@@ -107,6 +114,10 @@ class WorkflowEngine:
         spec = self.registry.get("bash")
         if spec is None:
             return "错误: registry 中无 bash 工具"
+        # 权限闸门：workflow 的 bash 与交互式 bash 同一判定（deny > critical > yolo > … > 模式默认）
+        blocked = await self.gate(spec, {"command": command})
+        if blocked is not None:
+            return f"错误: {blocked.output}"
         from langcode.tools.base import run_tool
 
         outcome = await run_tool(spec, {"command": command, "timeout_ms": step.timeout_ms}, parent_ctx)

@@ -6,6 +6,7 @@ import pytest
 
 from langcode.config.models import langcodeConfig
 from langcode.llm.mock import MockModel
+from langcode.permission.broker import AllowAllBroker, DenyAllBroker
 from langcode.subagent.profile import discover_agents
 from langcode.tools.base import ToolContext
 from langcode.tools.registry import create_default_registry
@@ -158,7 +159,11 @@ async def test_engine_parallel_fanout(engine_env):
 
 async def test_engine_command_step_and_output_file(engine_env):
     config, registry, profiles, tmp_path, ctx = engine_env
-    engine = WorkflowEngine(config, registry, profiles, tmp_path, model_factory=lambda p: MockModel.reply("报告正文"))
+    engine = WorkflowEngine(
+        config, registry, profiles, tmp_path,
+        model_factory=lambda p: MockModel.reply("报告正文"),
+        approval_broker=AllowAllBroker(),  # command 步骤需过权限闸门，放行审批
+    )
     wf = WorkflowDef.model_validate(
         _wf_dict(
             [
@@ -178,7 +183,11 @@ async def test_engine_command_step_and_output_file(engine_env):
 
 async def test_engine_skip_if_empty(engine_env):
     config, registry, profiles, tmp_path, ctx = engine_env
-    engine = WorkflowEngine(config, registry, profiles, tmp_path, model_factory=lambda p: MockModel.reply("x"))
+    engine = WorkflowEngine(
+        config, registry, profiles, tmp_path,
+        model_factory=lambda p: MockModel.reply("x"),
+        approval_broker=AllowAllBroker(),
+    )
     wf = WorkflowDef.model_validate(
         _wf_dict([
             {"id": "findings", "type": "command", "command": "printf ''"},
@@ -190,6 +199,24 @@ async def test_engine_skip_if_empty(engine_env):
     assert "review" in result.skipped
     assert result.get("review") == ""
     assert result.get("final") == "x"
+
+
+async def test_engine_command_step_requires_permission(engine_env):
+    """command 步骤必须过权限闸门：build+全拒 broker 拒绝执行；yolo 放行。"""
+    config, registry, profiles, tmp_path, ctx = engine_env
+    wf = WorkflowDef.model_validate(
+        _wf_dict([{"id": "cmd", "type": "command", "command": "echo pwned > gated.txt"}])
+    )
+    # build 模式 + DenyAllBroker（headless 语义）：bash 需确认 → 拒绝，文件不落盘
+    engine = WorkflowEngine(config, registry, profiles, tmp_path, approval_broker=DenyAllBroker())
+    result = await engine.run(wf, {}, ctx)
+    assert not (tmp_path / "gated.txt").exists()
+    assert "拒绝" in result.get("cmd") and "bash" in result.get("cmd")
+    # yolo 模式：直通放行
+    engine_yolo = WorkflowEngine(config, registry, profiles, tmp_path, parent_mode="yolo")
+    result = await engine_yolo.run(wf, {}, ctx)
+    assert (tmp_path / "gated.txt").exists()
+    assert "权限拒绝" not in result.get("cmd")
 
 
 async def test_engine_unknown_agent_type(engine_env):
@@ -303,7 +330,8 @@ async def test_engine_parallel_failure_propagates_and_others_finish(engine_env):
     config, registry, profiles, tmp_path, ctx = engine_env
     completed: list[str] = []
     engine = WorkflowEngine(config, registry, profiles, tmp_path,
-                            model_factory=_flaky_model_factory(completed))
+                            model_factory=_flaky_model_factory(completed),
+                            approval_broker=AllowAllBroker())
     with pytest.raises(RuntimeError, match="模拟子代理失败"):
         await engine.run(_parallel_with_failure(4), {}, ctx)
     await asyncio.sleep(0.1)  # gather 传播异常后，其余任务仍会跑完
@@ -315,7 +343,8 @@ async def test_engine_parallel_failure_releases_semaphore(engine_env):
     config, registry, profiles, tmp_path, ctx = engine_env
     completed: list[str] = []
     engine = WorkflowEngine(config, registry, profiles, tmp_path,
-                            model_factory=_flaky_model_factory(completed))
+                            model_factory=_flaky_model_factory(completed),
+                            approval_broker=AllowAllBroker())
     # max_concurrency=1：首项成功后第二项失败，其余两项在等待队列
     with pytest.raises(RuntimeError, match="模拟子代理失败"):
         await engine.run(_parallel_with_failure(1), {}, ctx)
@@ -327,6 +356,7 @@ async def test_engine_parallel_all_fail_raises_without_hang(engine_env):
     """全部子代理失败：异常正常传播且不挂起。"""
     config, registry, profiles, tmp_path, ctx = engine_env
     engine = WorkflowEngine(config, registry, profiles, tmp_path,
-                            model_factory=_flaky_model_factory([], fail_marker="处理"))
+                            model_factory=_flaky_model_factory([], fail_marker="处理"),
+                            approval_broker=AllowAllBroker())
     with pytest.raises(RuntimeError, match="模拟子代理失败"):
         await asyncio.wait_for(engine.run(_parallel_with_failure(4), {}, ctx), timeout=5)
