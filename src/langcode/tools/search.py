@@ -1,4 +1,8 @@
-"""搜索工具：glob（路径匹配）与 grep（内容搜索，纯 Python，无外部依赖）。"""
+"""搜索工具：glob（路径匹配）与 grep（内容搜索）。
+
+grep 为纯 Python 实现（无 ripgrep 依赖）：整文件读入、单文件 2MB 上限，
+在小中型仓库可用性良好；超大仓库性能有限，属已知取舍。
+"""
 
 from __future__ import annotations
 
@@ -26,14 +30,19 @@ async def _run_glob(args: dict, ctx: ToolContext) -> str:
     if not root.is_absolute():
         root = ctx.working_dir / root
     matches: list[str] = []
+    truncated = False
     for path in sorted(root.glob(args["pattern"])):
         rel = path.relative_to(ctx.working_dir) if path.is_relative_to(ctx.working_dir) else path
         matches.append(f"{rel}/" if path.is_dir() else str(rel))
         if len(matches) >= 200:
+            truncated = True
             break
     if not matches:
         return f"无匹配: {args['pattern']}（根目录 {root}）"
-    return "\n".join(matches)
+    out = "\n".join(matches)
+    if truncated:
+        out += "\n…[匹配已达 200 条上限，已截断；请缩小 pattern 或指定更深的 path]"
+    return out
 
 
 class GrepArgs(pydantic.BaseModel):

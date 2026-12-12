@@ -289,3 +289,12 @@ async def test_langchain_tool_execution_roundtrip(ctx):
     tool = {t.name: t for t in registry.to_langchain_tools(ctx)}["bash"]
     result = await tool.ainvoke({"command": "echo roundtrip"})
     assert "roundtrip" in result
+
+
+async def test_glob_truncation_notice(ctx, tmp_path):
+    """glob 200 条上限截断时给出提示，不再静默丢结果。"""
+    for i in range(250):
+        (tmp_path / f"f{i:03d}.txt").write_text("x\n", encoding="utf-8")
+    outcome = await run("glob", create_default_registry(), {"pattern": "*.txt"}, ctx)
+    assert outcome.ok and "已截断" in outcome.output
+    assert outcome.output.count(".txt") >= 200 and outcome.output.count(".txt") < 251

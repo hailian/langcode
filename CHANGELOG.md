@@ -12,6 +12,7 @@
 
 ### Fixed
 
+- glob 200 条匹配上限静默截断无提示，模型会误以为结果完整；截断时附加说明行引导缩小范围；grep 模块文档补充"纯 Python 实现、超大仓库性能有限"的已知取舍说明（`tools/search.py`）。
 - 系统提示词平台信息硬编码"linux"：在 macOS/Windows 上会向模型报告错误的平台、影响命令建议；改为 `platform.system()`/`platform.machine()` 实时取值（`agent/prompts.py`；bash 工具的 `LC_ALL` 平台限定已在 bash 隔离提交中处理）。
 - aiosqlite 直接 import 但未声明依赖：`repl/app.py` 依赖 langgraph-checkpoint-sqlite 的传递依赖，上游变动即断；pyproject 显式声明 `aiosqlite>=0.19`。
 - explore 内置子代理白名单与 plan 权限冲突：白名单含 `todo_write`，但子代理 `permission_mode="plan"` 时 `todo_write`（read_only=False）必被闸门拒绝——白名单给了也用不了。`todo_write` 只写会话内内存清单、无文件/命令副作用，标记 `allowed_in_plan_mode=True`，plan 只读探索模式放行（与主流编码 agent 的 plan 模式允许 TodoWrite 一致）；真正的文件写操作在 plan 下仍被拒绝（`tools/todo.py`）。
