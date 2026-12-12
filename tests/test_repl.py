@@ -46,7 +46,9 @@ async def test_clear_empties_checkpointer_state(tmp_path):
     """/clear 必须同时清空 checkpointer 持久状态（默认交互模式走 checkpointer）。"""
     from langcode.config.models import langcodeConfig
 
-    config = langcodeConfig(provider={"mock": True}, session={"store_path": str(tmp_path / "clear.db")})
+    config = langcodeConfig(
+        provider={"mock": True}, session={"store_path": str(tmp_path / "clear.db")}
+    )
     app = REPLApp(config, working_dir=tmp_path, console=Console(record=True, width=100))
     try:
         await app._ensure_session()
@@ -70,7 +72,9 @@ async def test_image_input_builds_multimodal_message(tmp_path):
     """用户输入指向图片文件时构造 text + image_url 多模态内容块。"""
     from langchain_core.messages import HumanMessage
 
-    config = langcodeConfig(provider={"mock": True}, session={"store_path": str(tmp_path / "img.db")})
+    config = langcodeConfig(
+        provider={"mock": True}, session={"store_path": str(tmp_path / "img.db")}
+    )
     app = REPLApp(config, working_dir=tmp_path, console=Console(record=True, width=100))
     img = tmp_path / "photo.png"
     img.write_bytes(b"\x89PNG\r\n\x1a\nfake-bytes")
@@ -124,9 +128,7 @@ async def test_multi_turn_history_carried(app):
 
     ctx = ToolContext(working_dir=app.ctx.working_dir, session_id="t", extra={"todo_store": []})
     app._runner = AgentRunner(
-        Inspect.from_steps(
-            [AIMessage(content="第一次回答"), AIMessage(content="第二次回答")]
-        ),
+        Inspect.from_steps([AIMessage(content="第一次回答"), AIMessage(content="第二次回答")]),
         create_default_registry(),
         ctx,
     )
@@ -148,7 +150,10 @@ async def test_tool_events_rendered(app, tmp_path):
     ctx = ToolContext(working_dir=tmp_path, session_id="t", extra={"todo_store": []})
     model = MockModel.from_steps(
         [
-            AIMessage(content="", tool_calls=[{"name": "read_file", "args": {"file_path": "f.txt"}, "id": "c1"}]),
+            AIMessage(
+                content="",
+                tool_calls=[{"name": "read_file", "args": {"file_path": "f.txt"}, "id": "c1"}],
+            ),
             AIMessage(content="读完了"),
         ]
     )
@@ -169,7 +174,9 @@ async def test_workflow_command_failure_does_not_crash_repl(tmp_path):
         "output_step: ghost\noutput_file: r.md\n",
         encoding="utf-8",
     )
-    config = langcodeConfig(provider={"mock": True}, session={"store_path": str(tmp_path / "wf.db")})
+    config = langcodeConfig(
+        provider={"mock": True}, session={"store_path": str(tmp_path / "wf.db")}
+    )
     console = Console(record=True, width=100)
     app = REPLApp(config, working_dir=tmp_path, console=console)
     try:
@@ -298,7 +305,9 @@ async def test_ctrl_c_interrupts_turn_without_crashing(tmp_path, monkeypatch):
 
     from langcode.config.models import langcodeConfig
 
-    config = langcodeConfig(provider={"mock": True}, session={"store_path": str(tmp_path / "int.db")})
+    config = langcodeConfig(
+        provider={"mock": True}, session={"store_path": str(tmp_path / "int.db")}
+    )
     console = Console(record=True, width=100)
     app = REPLApp(config, working_dir=tmp_path, console=console)
 
@@ -324,7 +333,9 @@ async def test_ctrl_c_interrupts_turn_without_crashing(tmp_path, monkeypatch):
 async def test_ctrl_c_twice_in_a_row_exits(tmp_path, monkeypatch):
     from langcode.config.models import langcodeConfig
 
-    config = langcodeConfig(provider={"mock": True}, session={"store_path": str(tmp_path / "int2.db")})
+    config = langcodeConfig(
+        provider={"mock": True}, session={"store_path": str(tmp_path / "int2.db")}
+    )
     app = REPLApp(config, working_dir=tmp_path, console=Console(record=True, width=100))
 
     app._input_fn = iter(["一", "二", "/quit"]).__next__
@@ -354,3 +365,107 @@ def test_renderer_preserves_markup_like_output():
     renderer2.on_tool_result("bash", {"ok": False, "output": "[stderr]\nboom\n[exit code: 1]"})
     out2 = console2.export_text()
     assert "[stderr]" in out2 and "[exit code: 1]" in out2 and "boom" in out2
+
+
+async def test_esc_interrupts_running_turn(app, monkeypatch):
+    """裸 ESC（孤立 0x1b 字节）应取消正在运行的 agent 回合并给出提示。"""
+    import asyncio as _asyncio
+    import os as _os
+    import select as _select_mod
+    import termios as _termios
+
+    class SlowRunner:
+        """永不返回的 runner：只有 ESC 监听器取消它，回合才能结束。"""
+
+        def run(self, *args, **kwargs):
+            async def _inner():
+                await _asyncio.sleep(30)
+
+            return _inner()
+
+    app._runner = SlowRunner()  # type: ignore[assignment]
+    app._esc_watch_enabled = lambda: True  # type: ignore[method-assign]
+
+    # 用一个管道替代 stdin：监听器 select 其可读并从中读到孤立 ESC 字节
+    r, w = _os.pipe()
+    _os.set_blocking(r, False)
+    app._esc_stdin_fd = lambda: r  # type: ignore[method-assign]
+
+    def fake_select(rlist, *_a, **_k):
+        return ([fd for fd in rlist if fd == r], [], [])
+
+    # os.read 不桩：数据写入 w 后真实 read(r) 天然能读到。
+    # _esc_watch 用 termios.tcgetattr，tty.setcbreak 用 from termios import * 的自带引用：
+    # 两个名字空间都要 patch（管道 fd 无法承受真实 termios 调用）
+    import tty as _tty_mod
+
+    monkeypatch.setattr(_select_mod, "select", fake_select)
+    monkeypatch.setattr(_termios, "tcgetattr", lambda fd: [0, 0, 0, 0, 0, 0, {}])
+    monkeypatch.setattr(_termios, "tcsetattr", lambda *a: None)
+    monkeypatch.setattr(_tty_mod, "tcgetattr", lambda fd: [0, 0, 0, 0, 0, 0, {}])
+    monkeypatch.setattr(_tty_mod, "tcsetattr", lambda *a: None)
+
+    try:
+        _os.write(w, b"\x1b")  # 先写入 ESC，监听器 select 轮询到即可读
+        task = _asyncio.create_task(app.process_input("跑一个长任务"))
+        result = await _asyncio.wait_for(task, timeout=5)
+        assert result is None  # 被中断，无最终回复
+        text = app.console.export_text()
+        assert "Esc" in text and "中断" in text
+    finally:
+        _os.close(r)
+        _os.close(w)
+        await app.aclose()
+
+
+async def test_escape_sequence_does_not_interrupt(app, monkeypatch):
+    """ESC 开头的转义序列（如方向键 \\x1b[A）不应触发中断。"""
+    import asyncio as _asyncio
+    import os as _os
+    import select as _select_mod
+    import termios as _termios
+
+    class OneShotRunner:
+        last_values: dict = {}
+
+        def run(self, *args, **kwargs):
+            async def _inner():
+                # 给监听器时间轮询到方向键序列，之后正常完成
+                await _asyncio.sleep(0.3)
+                from langchain_core.messages import AIMessage
+
+                return AIMessage(content="完成")
+
+            return _inner()
+
+    app._runner = OneShotRunner()  # type: ignore[assignment]
+    app._esc_watch_enabled = lambda: True  # type: ignore[method-assign]
+
+    r, w = _os.pipe()
+    _os.set_blocking(r, False)
+    app._esc_stdin_fd = lambda: r  # type: ignore[method-assign]
+
+    def fake_select(rlist, *_a, **_k):
+        return ([fd for fd in rlist if fd == r], [], [])
+
+    # os.read 不桩：数据写入 w 后真实 read(r) 天然能读到。
+    # _esc_watch 用 termios.tcgetattr，tty.setcbreak 用 from termios import * 的自带引用：
+    # 两个名字空间都要 patch（管道 fd 无法承受真实 termios 调用）
+    import tty as _tty_mod
+
+    monkeypatch.setattr(_select_mod, "select", fake_select)
+    monkeypatch.setattr(_termios, "tcgetattr", lambda fd: [0, 0, 0, 0, 0, 0, {}])
+    monkeypatch.setattr(_termios, "tcsetattr", lambda *a: None)
+    monkeypatch.setattr(_tty_mod, "tcgetattr", lambda fd: [0, 0, 0, 0, 0, 0, {}])
+    monkeypatch.setattr(_tty_mod, "tcsetattr", lambda *a: None)
+
+    try:
+        _os.write(w, b"\x1b[A")  # 方向键上：Esc + 后续字节 = 转义序列
+        result = await _asyncio.wait_for(app.process_input("普通问题"), timeout=5)
+        assert result is not None and result.content == "完成"  # 回合正常完成
+        text = app.console.export_text()
+        assert "Esc 中断" not in text
+    finally:
+        _os.close(r)
+        _os.close(w)
+        await app.aclose()

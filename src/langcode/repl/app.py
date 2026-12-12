@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import os
+import select
+import sys
 import uuid
 from collections.abc import Callable
 from pathlib import Path
@@ -62,7 +65,9 @@ class REPLApp:
         self._runner = None  # 惰性构建：模型缺 key 时把报错留给调用方处理
         self._model = None
         # 会话持久化：元数据与检查点共用同一 SQLite 文件（config 或默认路径）
-        meta_path = Path(config.session.store_path) if config.session.store_path else default_store_path()
+        meta_path = (
+            Path(config.session.store_path) if config.session.store_path else default_store_path()
+        )
         self.store = session_store or SessionStore(meta_path)
         self.checkpointer: Any | None = None
         self._session_ready = False
@@ -88,6 +93,9 @@ class REPLApp:
         # 输入通道：_input_fn 供测试注入；prompt_toolkit 会话仅交互路径惰性构建
         self._input_fn: Callable[[], str] | None = None
         self._prompt_session: Any | None = None
+        # ESC 中断：agent 回合运行期间监听裸 ESC 键，命中即取消当前任务
+        self._esc_interrupt = asyncio.Event()
+        self._esc_watcher_task: asyncio.Task[None] | None = None
         # 技能：发现 + skill 工具加载器
         from langcode.skills import discover_skills, load_skill_body
 
@@ -184,6 +192,90 @@ class REPLApp:
         message = FormattedText([("bold ansigreen", "human > ")])
         return await self._ensure_prompt_session().prompt_async(message)
 
+    # ---- ESC 中断 ----
+
+    def _esc_watch_enabled(self) -> bool:
+        """是否启用裸 ESC 中断监听：仅真实交互会话（测试注入与 stdin 非 tty 时关闭）。"""
+        return self._input_fn is None and sys.stdin.isatty()
+
+    def _esc_stdin_fd(self) -> int | None:
+        """ESC 监听读取的 fd；pytest 捕获模式下 stdin 无 fileno，返回 None 跳过。"""
+        try:
+            return sys.stdin.fileno()
+        except (AttributeError, ValueError, OSError):
+            return None
+
+    async def _esc_watch(self, task: asyncio.Task[object]) -> None:
+        """agent 回合运行期间的裸 ESC 监听器。
+
+        prompt_toolkit 此刻不在读输入，SIGINT 交给 asyncio.run 的信号处理去取消
+        主任务，Esc 则完全无感知——这里用 cbreak + select 轮询 stdin 补上 Esc：
+        终端一次只发 1 字节 0x1b（方向键等以 Esc 开头的转义序列会在同一读里带
+        后续字节），读到孤立 0x1b 即取消回合任务。
+
+        任务正常结束时（大多数回合不会按 Esc）立即恢复终端规范模式，窗口极短；
+        期间即使吞掉个别按键也只是单回合内的输入丢失，不影响正确性。
+        """
+        import termios
+        import tty
+
+        if not self._esc_watch_enabled():
+            self._esc_interrupt.clear()
+            return
+
+        fd = self._esc_stdin_fd()
+        if fd is None:
+            self._esc_interrupt.clear()
+            return
+        try:
+            old_attr = termios.tcgetattr(fd)
+        except termios.error:  # stdin 已被并发修改等边缘情况，放弃监听
+            self._esc_interrupt.clear()
+            return
+
+        try:
+            tty.setcbreak(fd)
+        except termios.error:
+            # fd 不是真实终端（CI 管道、被劫持的 stdin 等）：无法进 cbreak，放弃监听
+            self._esc_interrupt.clear()
+            return
+        try:
+            loop = asyncio.get_running_loop()
+            while not task.done():
+                # select 轮询：有字节才读，避免阻塞事件循环
+                readable, _, _ = await loop.run_in_executor(
+                    None, lambda: select.select([fd], [], [], 0.05)
+                )
+                if not readable:
+                    continue
+                data = await loop.run_in_executor(None, lambda: os.read(fd, 32))
+                if data and data[0] == 0x1B and len(data) == 1:
+                    self._esc_interrupt.set()
+                    task.cancel("Esc 中断")
+                    return
+        except (asyncio.CancelledError, KeyboardInterrupt):
+            raise
+        except OSError:
+            pass  # 读 stdin 失败（终端关闭等）：放弃监听，回合照常运行
+        finally:
+            # 无论哪条路径退出都恢复终端规范模式，避免 REPL 卡在 cbreak
+            try:
+                termios.tcsetattr(fd, termios.TCSADRAIN, old_attr)
+            except termios.error:
+                pass
+
+    def _esc_note(self, task: asyncio.Task[object] | None) -> str | None:
+        """回合被取消后的提示文案：区分 Esc 中断与 Ctrl+C（SIGINT）取消。
+
+        以 _esc_interrupt 事件为准——只有 _esc_watch 命中裸 ESC 才会置位；
+        task.cancelling() 是计数器，拿不到 cancel 时传入的消息。
+        """
+        if task is None or not task.cancelled():
+            return None
+        if self._esc_interrupt.is_set():
+            return "⚠ 已用 Esc 中断当前操作"
+        return "⚠ 已中断当前操作（Ctrl+C）"
+
     # ---- 会话生命周期 ----
 
     async def _ensure_session(self) -> None:
@@ -193,7 +285,11 @@ class REPLApp:
         import aiosqlite
         from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 
-        db_path = Path(self.config.session.store_path) if self.config.session.store_path else default_store_path()
+        db_path = (
+            Path(self.config.session.store_path)
+            if self.config.session.store_path
+            else default_store_path()
+        )
         db_path.parent.mkdir(parents=True, exist_ok=True)
         self._db = await aiosqlite.connect(db_path)
         self.checkpointer = AsyncSqliteSaver(self._db)
@@ -279,7 +375,10 @@ class REPLApp:
 
     async def _maybe_title_session(self, prompt: str) -> None:
         """首个用户输入作为会话标题（截断 40 字符）。同步 sqlite 经 to_thread 执行。"""
-        if self._fresh_session and await asyncio.to_thread(self.store.get, self.ctx.session_id) is not None:
+        if (
+            self._fresh_session
+            and await asyncio.to_thread(self.store.get, self.ctx.session_id) is not None
+        ):
             title = prompt[:40]
             await asyncio.to_thread(self.store.touch, self.ctx.session_id, title)
             self._fresh_session = False
@@ -310,7 +409,9 @@ class REPLApp:
         if self._runner is not None:
             self._runner.switch_thread(session_id)
             self._runner.last_values = {}
-        self.store.create_session(session_id, "新会话", str(self.working_dir), self.config.provider.model)
+        self.store.create_session(
+            session_id, "新会话", str(self.working_dir), self.config.provider.model
+        )
         return session_id
 
     def resume_session(self, session_id: str) -> bool:
@@ -347,7 +448,11 @@ class REPLApp:
         else:
             from langcode.session.store import delete_thread_data
 
-            db_path = Path(self.config.session.store_path) if self.config.session.store_path else default_store_path()
+            db_path = (
+                Path(self.config.session.store_path)
+                if self.config.session.store_path
+                else default_store_path()
+            )
             try:
                 await delete_thread_data(db_path, record.id)
             except Exception as exc:  # noqa: BLE001
@@ -404,10 +509,14 @@ class REPLApp:
         outcome = await self.hooks.run_event("PreToolUse", {"tool_name": tool_name, "args": args})
         self._log_hook_failures(outcome)
         if outcome.blocked:
-            return ToolOutcome(ok=False, output=f"PreToolUse hook 阻断 {tool_name}: {outcome.reason}")
+            return ToolOutcome(
+                ok=False, output=f"PreToolUse hook 阻断 {tool_name}: {outcome.reason}"
+            )
         return None
 
-    async def _post_tool_hook(self, tool_name: str, args: dict[str, Any], output: str) -> str | None:
+    async def _post_tool_hook(
+        self, tool_name: str, args: dict[str, Any], output: str
+    ) -> str | None:
         """PostToolUse hook：返回附加上下文（回灌模型），无则 None。"""
         if not self.hooks.is_enabled():
             return None
@@ -417,7 +526,9 @@ class REPLApp:
         self._log_hook_failures(outcome)
         return "\n".join(outcome.additional_context) or None
 
-    async def _dispatch_subagent(self, prompt: str, profile_name: str, parent_ctx: ToolContext) -> str:
+    async def _dispatch_subagent(
+        self, prompt: str, profile_name: str, parent_ctx: ToolContext
+    ) -> str:
         """task 工具的派发入口：按 profile 构建子代理并跑到完成。"""
         from langcode.subagent.runner import SubagentRunner
 
@@ -435,7 +546,9 @@ class REPLApp:
         )
         return await runner.run(profile, prompt, parent_ctx)
 
-    async def _forward_subagent_event(self, agent_name: str, kind: str, payload: dict[str, Any]) -> None:
+    async def _forward_subagent_event(
+        self, agent_name: str, kind: str, payload: dict[str, Any]
+    ) -> None:
         """子代理工具事件镜像到父会话 UI（名称加前缀区分）。"""
         if kind == "tool_call":
             self.renderer.on_tool_call(f"{agent_name}·{payload['name']}", payload)
@@ -444,7 +557,9 @@ class REPLApp:
 
     # ---- workflow ----
 
-    async def run_workflow(self, name_or_path: str, inputs: dict[str, str], model_factory: Any | None = None):
+    async def run_workflow(
+        self, name_or_path: str, inputs: dict[str, str], model_factory: Any | None = None
+    ):
         """按名称（发现目录）或路径运行 workflow；model_factory 可注入（测试/嵌入）。"""
         from langcode.workflow.engine import WorkflowEngine
         from langcode.workflow.loader import discover_workflows, load_workflow
@@ -475,7 +590,11 @@ class REPLApp:
         from rich.rule import Rule
 
         if kind == "step_start":
-            self.console.print(Rule(f"[bold magenta]workflow 步骤: {payload['step']}[/bold magenta]（{payload['type']}）"))
+            self.console.print(
+                Rule(
+                    f"[bold magenta]workflow 步骤: {payload['step']}[/bold magenta]（{payload['type']}）"
+                )
+            )
         elif kind == "step_done":
             output = str(payload.get("output", ""))
             preview = output[:400] + ("…" if len(output) > 400 else "")
@@ -627,9 +746,22 @@ class REPLApp:
         # 图片输入：用户消息直接指向图片文件时构造多模态内容块（text + image_url）
         multimodal = self._image_content(stripped) if stripped else None
         try:
-            final = await self.runner.run(
-                stripped, self.build_callbacks(), history=history, multimodal_content=multimodal
+            # 包成 task 以便 ESC 监听器在运行中取消；CancelledError 归入中断提示
+            run_task = asyncio.create_task(
+                self.runner.run(
+                    stripped, self.build_callbacks(), history=history, multimodal_content=multimodal
+                )
             )
+            self._esc_watcher_task = asyncio.create_task(self._esc_watch(run_task))
+            try:
+                final = await run_task
+            except asyncio.CancelledError:
+                self.streamed_last_turn = self.renderer.end_stream()
+                note = self._esc_note(run_task)
+                self.renderer.info(note or "⚠ 已中断当前操作")
+                return None
+            finally:
+                self._esc_watcher_task = None
         except Exception as exc:  # noqa: BLE001
             self.renderer.error(f"{type(exc).__name__}: {exc}")
             return None
@@ -644,7 +776,19 @@ class REPLApp:
             if stop.continue_turn and stop.additional_context:
                 extra = "\n\n".join(stop.additional_context)
                 self.renderer.info("Stop hook 请求补充一轮")
-                final = await self.runner.run(extra, self.build_callbacks(), history=self.history)
+                run_task = asyncio.create_task(
+                    self.runner.run(extra, self.build_callbacks(), history=self.history)
+                )
+                self._esc_watcher_task = asyncio.create_task(self._esc_watch(run_task))
+                try:
+                    final = await run_task
+                except asyncio.CancelledError:
+                    self.streamed_last_turn = self.renderer.end_stream()
+                    note = self._esc_note(run_task)
+                    self.renderer.info(note or "⚠ 已中断当前操作")
+                    return None
+                finally:
+                    self._esc_watcher_task = None
                 self.history = list(self.runner.last_values.get("messages", self.history))
                 self.streamed_last_turn = self.renderer.end_stream()
         return final
@@ -694,6 +838,11 @@ class REPLApp:
                         raise
                     self.renderer.end_stream()
                     self.renderer.info("已中断本轮（Ctrl+C），可继续输入")
+                finally:
+                    # 单回合监听器残留清理（正常路径已在 process_input 中置空）
+                    if self._esc_watcher_task is not None and self._esc_watcher_task.done():
+                        self._esc_watcher_task = None
+                    self._esc_interrupt.clear()
                 if self.request_quit:
                     break
             self.renderer.info("再见")
