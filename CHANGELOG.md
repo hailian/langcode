@@ -12,6 +12,7 @@
 
 ### Fixed
 
+- skills 坏文件静默消失：`discover_skills` 的 `except Exception: continue` 不收集错误——frontmatter 拼错时技能无声不可用、难排查（与 discover_agents 的 errors 口径不一致）。现在 `discover_skills` 接受 errors 参数收集跳过原因，REPL 会话就绪时展示「技能定义被跳过: …」。补回归测试（`skills.py`、`repl/app.py`、`tests/test_skills.py`）。
 - hooks stdout 按字节截断后再 json.loads：输出超过 32K 字节的合法 JSON 必被切成残串记「非 JSON」，截断对 JSON 场景无意义（communicate 已把输出读进内存，字节截断并不省内存）。现在完整解析，超限的失败原因单独标注（「hook 输出超过 N 字节」）。补回归测试（`hooks/runner.py`、`tests/test_hooks.py`）。
 - `strip_exit_code` 在输出被截断后失效：`_truncate` 把截断说明附在 exit code 行之后，只剥 exit code 会残留整块进模板插值。现在说明底下确实压着 exit code 行时一并剥掉，否则保留截断信息。补回归测试（`workflow/engine.py`、`tests/test_workflow.py`）。
 - `final_report` 被每个执行完的步骤（含 command）覆盖：与「默认最后 agent 步骤产出」的注释语义不符——command 收尾时 CLI 打印的是命令输出而非报告。现在只有 agent 步骤更新 `final_report`（落盘优先级 output_step > 最后 agent 步骤 > final_report 不变）。补回归测试（`workflow/engine.py`、`tests/test_workflow.py`）。

@@ -47,7 +47,10 @@ def skill_search_paths(working_dir: Path) -> list[tuple[Path, str]]:
     ]
 
 
-def discover_skills(working_dir: Path) -> dict[str, Skill]:
+def discover_skills(working_dir: Path, errors: list[str] | None = None) -> dict[str, Skill]:
+    """发现技能；坏文件跳过不拖垮发现。传入 errors 时收集跳过原因，
+    与 discover_agents 的口径一致（前端拼错 frontmatter 时技能无声不可用、
+    难排查——现在会话就绪时提示）。"""
     skills: dict[str, Skill] = {}
     for base, source in skill_search_paths(working_dir):
         if not base.is_dir():
@@ -55,7 +58,9 @@ def discover_skills(working_dir: Path) -> dict[str, Skill]:
         for skill_md in sorted(base.glob("*/SKILL.md")):
             try:
                 skill = parse_skill_md(skill_md, source)
-            except Exception:  # noqa: BLE001 —— 单个坏文件不拖垮发现
+            except Exception as exc:  # noqa: BLE001 —— 单个坏文件不拖垮发现
+                if errors is not None:
+                    errors.append(f"{skill_md}: {type(exc).__name__}: {exc}")
                 continue
             skills[skill.name] = skill
     return skills

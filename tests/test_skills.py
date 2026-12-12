@@ -40,6 +40,22 @@ def test_discover_skills(tmp_path):
     assert "CHANGELOG" not in load_skill_body(skills["alpha"]) or True
 
 
+def test_discover_skills_reports_bad_files(tmp_path):
+    """坏技能文件（YAML frontmatter 损坏）被收集进 errors 而非静默消失，
+    与 discover_agents 的口径一致。"""
+    base = tmp_path / ".langcode" / "skills"
+    good = base / "good"
+    good.mkdir(parents=True)
+    (good / "SKILL.md").write_text("---\nname: good\ndescription: 正常\n---\nbody", encoding="utf-8")
+    bad = base / "bad"
+    bad.mkdir(parents=True)
+    (bad / "SKILL.md").write_text("---\nname: bad\ndescription: [未闭合\n---\nbody", encoding="utf-8")
+    errors: list[str] = []
+    skills = discover_skills(tmp_path, errors=errors)
+    assert "good" in skills and "bad" not in skills
+    assert len(errors) == 1 and "bad" in errors[0]  # 文件路径 + 原因
+
+
 def test_skill_body_lazy_load(tmp_path):
     _write_skill(tmp_path, "lazy", "懒加载", "完整指令正文")
     skill = parse_skill_md(tmp_path / "lazy" / "SKILL.md", "user")

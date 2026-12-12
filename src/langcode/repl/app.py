@@ -99,7 +99,9 @@ class REPLApp:
         # 技能：发现 + skill 工具加载器
         from langcode.skills import discover_skills, load_skill_body
 
-        self.skills = discover_skills(self.working_dir)
+        skill_errors: list[str] = []
+        self.skills = discover_skills(self.working_dir, errors=skill_errors)
+        self._skill_errors = skill_errors
         self._skill_catalog = [(s.name, s.description) for s in self.skills.values()]
 
         def _skill_loader(name: str) -> str:
@@ -314,9 +316,11 @@ class REPLApp:
             )
             self._fresh_session = True
         source = "resume" if not self._fresh_session else "startup"
-        # agent 目录发现时跳过的坏文件，会话就绪时给出可读提示（而非静默丢弃）
+        # agent / skill 目录发现时跳过的坏文件，会话就绪时给出可读提示（而非静默丢弃）
         for error in self._agent_discovery_errors:
             self.renderer.info(f"子代理定义被跳过: {error}")
+        for error in self._skill_errors:
+            self.renderer.info(f"技能定义被跳过: {error}")
         if self.hooks.is_enabled():
             outcome = await self.hooks.run_event(
                 "SessionStart", {"source": source, "session_id": self.ctx.session_id}
