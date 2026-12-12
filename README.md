@@ -79,6 +79,8 @@ bash scripts/smoke.sh   # 离线端到端冒烟
 | `edit` | 文件编辑（write/edit）免确认；bash/网络需确认 |
 | `yolo` | 全放行（critical 风险、危险 bash 命令与 deny 规则除外；危险命令默认列表见 `permission.critical_bash_patterns`，可配置） |
 
+REPL 输入提示符右侧实时显示当前模式；`Shift+Tab` 随时按 `plan → build → edit → yolo → plan` 循环切换（`/mode <mode>` 可直达指定模式），切换即时生效于下一次工具权限判定。
+
 判定顺序：deny 规则 > critical always-ask > yolo > plan 只读 > ask 规则 > allow 规则 > 会话内放行 > 模式默认。REPL 审批时选"总是允许"会在本会话内对同前缀操作免确认；前缀匹配带 shell 元字符防护——前缀之外拼接 `;` `&&` `|` `>` 等操作符的命令不再命中前缀规则（allow/ask/deny/会话放行一致），防借道放大授权。注意：bash 命令本质上是任意执行，规则匹配提供的是授权粒度而非安全沙箱。
 
 ## 目录约定
@@ -121,7 +123,7 @@ REPL 内 `/workflow list`、`/workflow run code-review target=src/`。
 
 ## REPL 命令
 
-`/help` `/model` `/mode <plan|build|edit|yolo>` `/tools` `/permissions` `/agents` `/skills` `/hooks` `/mcp` `/sessions`（`/sessions delete <id 前缀>` 删除）`/resume <id>` `/new` `/workflow list|run` `/compact` `/clear` `/version` `/quit`（`/exit` 同义）
+`/help` `/model` `/mode <plan|build|edit|yolo>`（`Shift+Tab` 循环切换）`/tools` `/permissions` `/agents` `/skills` `/hooks` `/mcp` `/sessions`（`/sessions delete <id 前缀>` 删除）`/resume <id>` `/new` `/workflow list|run` `/compact` `/clear` `/version` `/quit`（`/exit` 同义）
 
 CLI：
 

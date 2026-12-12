@@ -12,6 +12,8 @@ import pydantic
 from pydantic import BaseModel, Field
 
 PermissionMode = Literal["plan", "build", "edit", "yolo"]
+# 模式的唯一事实来源：合法性校验与 Shift+Tab 循环顺序共用（按此顺序逐一切换）
+PERMISSION_MODES: tuple[PermissionMode, ...] = ("plan", "build", "edit", "yolo")
 
 
 class ProviderConfig(BaseModel):

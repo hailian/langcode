@@ -3,6 +3,12 @@
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 格式，
 每个功能一次提交，提交前先更新本文件。
 
+## [Unreleased]
+
+### Added
+
+- Shift+Tab 实时切换权限模式：REPL 输入栈从 rich `Console.input()`（builtins.input + readline，无按键绑定机制）迁移到 prompt_toolkit `PromptSession`，`Shift+Tab`（Keys.BackTab）在输入任何内容时即时按 `plan → build → edit → yolo → plan` 循环切换（无需回车，缓冲区文本保留），提示符右侧实时显示当前模式（plan 青/build 绿/edit 黄/yolo 红），启动横幅与 `/mode` 无参输出附带切换提示。`set_permission_mode` 入口补非法模式校验（ValueError），模式常量上移为 `config.models.PERMISSION_MODES` 供命令表/循环共用；输入调用抽象为可注入 `_input_fn` 供测试替换（Ctrl+C/Ctrl+D 异常契约与 input() 一致，REPL 主循环与中断语义不变）（`repl/app.py`、`repl/commands.py`、`config/models.py`、`pyproject.toml`）。
+
 ## [0.2.0] - 2026-12-12
 
 ### Added

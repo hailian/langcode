@@ -4,19 +4,28 @@ from __future__ import annotations
 
 import asyncio
 import uuid
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 from langchain_core.messages import AIMessage, AnyMessage
 from rich.console import Console
 
-from langcode.config.models import langcodeConfig
+from langcode.config.models import PERMISSION_MODES, langcodeConfig
 from langcode.llm.factory import build_model
 from langcode.repl.commands import BUILTIN_COMMANDS, SlashCommand, parse_command
 from langcode.repl.renderer import Renderer
 from langcode.session.store import SessionStore, default_store_path
 from langcode.tools.base import ToolContext
 from langcode.tools.registry import ToolRegistry, create_default_registry
+
+# rprompt 中各权限模式的显示色（prompt_toolkit ANSI 色名），与 /mode 说明一致
+_MODE_PROMPT_STYLES = {
+    "plan": "ansicyan",
+    "build": "ansigreen",
+    "edit": "ansiyellow",
+    "yolo": "ansired",
+}
 
 
 class REPLApp:
@@ -76,6 +85,9 @@ class REPLApp:
 
         self.hooks = HookRunner(config.hooks, self.working_dir)
         self._pending_context: str | None = None  # SessionStart 附加上下文
+        # 输入通道：_input_fn 供测试注入；prompt_toolkit 会话仅交互路径惰性构建
+        self._input_fn: Callable[[], str] | None = None
+        self._prompt_session: Any | None = None
         # 技能：发现 + skill 工具加载器
         from langcode.skills import discover_skills, load_skill_body
 
@@ -111,6 +123,8 @@ class REPLApp:
 
     def set_permission_mode(self, mode: str) -> None:
         """切换权限模式，并同步审批 broker 与已构建 runner 的闸门。"""
+        if mode not in PERMISSION_MODES:
+            raise ValueError(f"未知权限模式: {mode}（可选: {' / '.join(PERMISSION_MODES)}）")
         from langcode.permission.broker import (
             AllowAllBroker,
             DenyAllBroker,
@@ -127,6 +141,48 @@ class REPLApp:
             self.approval_broker = InteractiveApprovalBroker(self.console)
         if self._runner is not None:
             self._runner.set_broker(self.approval_broker)
+
+    def cycle_permission_mode(self) -> str:
+        """Shift+Tab 入口：按 PERMISSION_MODES 顺序切到下一个权限模式。"""
+        order = PERMISSION_MODES
+        nxt = order[(order.index(self.permission_service.mode) + 1) % len(order)]
+        self.set_permission_mode(nxt)
+        return nxt
+
+    def _mode_rprompt(self) -> Any:
+        """rprompt 回调：返回当前权限模式的带色文本，键绑定切换后随重绘即时更新。"""
+        from prompt_toolkit.formatted_text import FormattedText
+
+        mode = self.permission_service.mode
+        return FormattedText([("bold " + _MODE_PROMPT_STYLES.get(mode, "ansiwhite"), mode)])
+
+    def _ensure_prompt_session(self) -> Any:
+        """惰性构建 prompt_toolkit 会话：Shift+Tab 键绑定 + 右侧模式标签。"""
+        if self._prompt_session is None:
+            from prompt_toolkit import PromptSession
+            from prompt_toolkit.key_binding import KeyBindings
+            from prompt_toolkit.keys import Keys
+
+            kb = KeyBindings()
+
+            @kb.add(Keys.BackTab)  # Shift+Tab（终端发送 ESC[Z）
+            def _cycle_mode(event) -> None:
+                self.cycle_permission_mode()
+                event.app.invalidate()  # 强制重绘，右侧模式标签立即刷新且缓冲区保留
+
+            self._prompt_session = PromptSession(key_bindings=kb, rprompt=self._mode_rprompt)
+        return self._prompt_session
+
+    async def _read_input(self) -> str:
+        """读一行输入：测试注入 _input_fn 优先，否则走 prompt_toolkit（Ctrl+C/Ctrl+D 异常契约与 input() 一致）。"""
+        if self._input_fn is not None:
+            return self._input_fn()
+        from prompt_toolkit.formatted_text import FormattedText
+
+        # 提示符文案沿用原 rich 版（粗体绿 human >）；用 FormattedText 避免 HTML 转义问题。
+        # REPL 已在 asyncio 事件循环内，必须用 prompt_async（同步 prompt 会自建事件循环而冲突）。
+        message = FormattedText([("bold ansigreen", "human > ")])
+        return await self._ensure_prompt_session().prompt_async(message)
 
     # ---- 会话生命周期 ----
 
@@ -615,11 +671,14 @@ class REPLApp:
             await self._ensure_session()
             provider = self.config.provider
             model_label = f"{provider.model}（mock）" if provider.mock else provider.model
-            self.renderer.info(f"langcode 已就绪 · {model_label} · 会话 {self.ctx.session_id[:8]} · /help 查看命令 · /quit 退出")
+            self.renderer.info(
+                f"langcode 已就绪 · {model_label} · 会话 {self.ctx.session_id[:8]}"
+                f" · 模式 {self.permission_service.mode}（Shift+Tab 切换）· /help 查看命令 · /quit 退出"
+            )
             interrupted = 0
             while not self.request_quit:
                 try:
-                    user_text = self.console.input("[bold green]human >[/bold green] ")
+                    user_text = await self._read_input()
                 except (KeyboardInterrupt, EOFError):
                     break
                 try:

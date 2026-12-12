@@ -10,6 +10,8 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from langcode.config.models import PERMISSION_MODES
+
 if TYPE_CHECKING:
     from langcode.repl.app import REPLApp
 
@@ -81,17 +83,17 @@ def _cmd_permissions(app: REPLApp, _args: str) -> None:
     app.console.print("[dim]模式说明: plan=只读探索 build=默认确认写操作 edit=文件编辑免确认 yolo=全放行[/dim]")
 
 
-_MODES = ("plan", "build", "edit", "yolo")
-
-
 def _cmd_mode(app: REPLApp, args: str) -> None:
     target = args.strip().lower()
     if not target:
         app.console.print(f"[bold]权限模式[/bold]: {app.permission_service.mode}")
-        app.console.print(f"[dim]可选: {' / '.join(_MODES)}（/mode <mode> 切换）[/dim]")
+        app.console.print(
+            f"[dim]可选: {' / '.join(PERMISSION_MODES)}"
+            f"（/mode <mode> 或 Shift+Tab 循环切换）[/dim]"
+        )
         return
-    if target not in _MODES:
-        app.renderer.info(f"未知模式 {target}（可选: {' / '.join(_MODES)}）")
+    if target not in PERMISSION_MODES:
+        app.renderer.info(f"未知模式 {target}（可选: {' / '.join(PERMISSION_MODES)}）")
         return
     old = app.permission_service.mode
     app.set_permission_mode(target)

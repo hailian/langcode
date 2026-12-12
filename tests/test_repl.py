@@ -242,6 +242,56 @@ def test_command_mode_switch_headless(tmp_path):
         app.store.close()
 
 
+def test_cycle_permission_mode(app):
+    """Shift+Tab 按 plan→build→edit→yolo 全循环推进，broker 与 runner 闸门保持同步。"""
+    from langcode.agent.runner import AgentRunner
+    from langcode.permission.broker import AllowAllBroker, InteractiveApprovalBroker
+    from langcode.tools.base import ToolContext
+    from langcode.tools.registry import create_default_registry
+
+    ctx = ToolContext(working_dir=app.ctx.working_dir, session_id="t", extra={"todo_store": []})
+    app._runner = AgentRunner(
+        MockModel.reply("ok"),
+        create_default_registry(),
+        ctx,
+        permission_service=app.permission_service,
+        approval_broker=app.approval_broker,
+    )
+
+    # 默认 build：循环依次推进 edit → yolo → plan → build
+    assert app.cycle_permission_mode() == "edit"
+    assert app.permission_service.mode == "edit"
+    assert app.config.permission.mode == "edit"
+    assert isinstance(app.approval_broker, InteractiveApprovalBroker)
+    assert app._runner.gate.broker is app.approval_broker
+
+    assert app.cycle_permission_mode() == "yolo"
+    assert isinstance(app.approval_broker, AllowAllBroker)
+    assert app._runner.gate.broker is app.approval_broker
+
+    # 越过 yolo 后回到 plan，broker 必须恢复交互式，避免沿用全放行
+    assert app.cycle_permission_mode() == "plan"
+    assert app.cycle_permission_mode() == "build"
+    assert isinstance(app.approval_broker, InteractiveApprovalBroker)
+    assert app._runner.gate.broker is app.approval_broker
+
+
+def test_set_permission_mode_rejects_invalid(app):
+    """非法模式在入口处拒绝（此前裸 str 不校验）。"""
+    with pytest.raises(ValueError, match="sudo"):
+        app.set_permission_mode("sudo")
+    assert app.permission_service.mode == "build"
+
+
+def test_prompt_session_backtab_binding(app):
+    """prompt_toolkit 会话注册 Shift+Tab（Keys.BackTab）键绑定，供实时循环切换。"""
+    from prompt_toolkit.keys import Keys
+
+    session = app._ensure_prompt_session()
+    keys = [key for binding in session.key_bindings.bindings for key in binding.keys]
+    assert Keys.BackTab in keys
+
+
 async def test_ctrl_c_interrupts_turn_without_crashing(tmp_path, monkeypatch):
     """agent 运行中 Ctrl+C：中断本轮、REPL 存活；连续两次取消向上传播退出。"""
     import asyncio
@@ -252,8 +302,7 @@ async def test_ctrl_c_interrupts_turn_without_crashing(tmp_path, monkeypatch):
     console = Console(record=True, width=100)
     app = REPLApp(config, working_dir=tmp_path, console=console)
 
-    inputs = iter(["第一轮", "第二轮", "/quit"])
-    monkeypatch.setattr("builtins.input", lambda *a, **k: next(inputs))
+    app._input_fn = iter(["第一轮", "第二轮", "/quit"]).__next__
 
     real_process_input = app.process_input
     state = {"calls": 0}
@@ -278,8 +327,7 @@ async def test_ctrl_c_twice_in_a_row_exits(tmp_path, monkeypatch):
     config = langcodeConfig(provider={"mock": True}, session={"store_path": str(tmp_path / "int2.db")})
     app = REPLApp(config, working_dir=tmp_path, console=Console(record=True, width=100))
 
-    inputs = iter(["一", "二", "/quit"])
-    monkeypatch.setattr("builtins.input", lambda *a, **k: next(inputs))
+    app._input_fn = iter(["一", "二", "/quit"]).__next__
 
     async def always_interrupt(_text):
         raise KeyboardInterrupt()
