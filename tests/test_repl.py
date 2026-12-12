@@ -613,3 +613,33 @@ async def test_escape_sequence_does_not_interrupt(app, monkeypatch):
         _os.close(r)
         _os.close(w)
         await app.aclose()
+
+
+async def test_updated_at_refreshed_each_turn(tmp_path, monkeypatch):
+    """每轮成功后 updated_at 刷新：会话列表与 /resume 前缀按最近活动排序。
+
+    假时钟按调用序发号：create(1) → 标题 touch(2) → 第一轮 touch(3) → 第二轮 touch(4)，
+    断言两轮后 updated_at 已是第四发号（此前仅在标题生成时 touch，长期会话排序失真）。
+    """
+    config = langcodeConfig(
+        provider={"mock": True}, session={"store_path": str(tmp_path / "t_at.db")}
+    )
+    app = REPLApp(config, working_dir=tmp_path, console=Console(record=True, width=100))
+
+    stamps = iter(f"2026-01-01T10:00:0{i}.000" for i in range(1, 6))
+    monkeypatch.setattr(
+        "langcode.session.store.SessionStore._now", lambda *_a: next(stamps)
+    )
+
+    try:
+        await app._ensure_session()
+        await app.process_input("第一问")
+        after_first = app.store.get(app.ctx.session_id).updated_at
+        await app.process_input("第二问")
+        after_second = app.store.get(app.ctx.session_id).updated_at
+    finally:
+        await app.aclose()  # 释放 checkpointer 的 aiosqlite 连接，否则后台线程挂住事件循环
+
+    assert after_first == "2026-01-01T10:00:03.000"
+    assert after_second == "2026-01-01T10:00:04.000"
+    assert after_first < after_second

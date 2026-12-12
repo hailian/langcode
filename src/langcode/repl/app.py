@@ -845,6 +845,10 @@ class REPLApp:
             return None
         if final is None:
             return None
+        # 每轮成功对话刷新 updated_at：会话列表与 /resume 前缀查找按
+        # ORDER BY updated_at DESC 排序，此前只在首次标题生成时 touch，
+        # 长期会话的排序退化为「创建倒序」而非「最近活动」
+        await asyncio.to_thread(self.store.touch, self.ctx.session_id)
         self.history = list(self.runner.last_values.get("messages", self.history))
         self.streamed_last_turn = self.renderer.end_stream()
         # Stop hook：可要求带附加上下文再跑一轮（限一次，防循环）
