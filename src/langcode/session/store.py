@@ -9,6 +9,7 @@ asyncio.to_thread 移出主线程），内部用锁保证同一连接上的操�
 
 from __future__ import annotations
 
+import asyncio
 import datetime
 import sqlite3
 import threading
@@ -115,6 +116,34 @@ class SessionStore:
             cursor = self.conn.execute("DELETE FROM sessions WHERE id=?", (session_id,))
             self.conn.commit()
         return cursor.rowcount > 0
+
+    async def aget(self, session_id: str) -> SessionRecord | None:
+        """异步门面：get 的 to_thread 包装（事件循环内调用的同口径入口）。"""
+        return await asyncio.to_thread(self.get, session_id)
+
+    async def afind(self, id_prefix: str) -> SessionRecord | None:
+        """异步门面：find 的 to_thread 包装。"""
+        return await asyncio.to_thread(self.find, id_prefix)
+
+    async def alist_sessions(self, limit: int = 20) -> list[SessionRecord]:
+        """异步门面：list_sessions 的 to_thread 包装。"""
+        return await asyncio.to_thread(self.list_sessions, limit)
+
+    async def acreate_session(
+        self, session_id: str, title: str, working_dir: str, model: str
+    ) -> SessionRecord:
+        """异步门面：create_session 的 to_thread 包装。"""
+        return await asyncio.to_thread(
+            self.create_session, session_id, title, working_dir, model
+        )
+
+    async def atouch(self, session_id: str, title: str | None = None) -> None:
+        """异步门面：touch 的 to_thread 包装。"""
+        return await asyncio.to_thread(self.touch, session_id, title)
+
+    async def adelete(self, session_id: str) -> bool:
+        """异步门面：delete 的 to_thread 包装。"""
+        return await asyncio.to_thread(self.delete, session_id)
 
     def close(self) -> None:
         self.conn.close()

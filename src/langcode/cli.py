@@ -154,7 +154,7 @@ def _run(args: argparse.Namespace) -> int:
             print("错误: -p 的 prompt 不能为空", file=sys.stderr)
             return 2
         app = REPLApp(config, working_dir=working_dir, verbose=args.verbose, headless=True)
-        if args.resume and not app.resume_session(args.resume):
+        if args.resume and not asyncio.run(app.resume_session(args.resume)):
             print(f"未找到会话: {args.resume}", file=sys.stderr)
             return 2
         final = asyncio.run(app.run_once(args.prompt))
@@ -162,10 +162,9 @@ def _run(args: argparse.Namespace) -> int:
         return 0 if final is not None else 1
 
     app = REPLApp(config, working_dir=working_dir, verbose=args.verbose)
-    if args.resume:
-        if not app.resume_session(args.resume):
-            print(f"未找到会话: {args.resume}", file=sys.stderr)
-            return 2
+    if args.resume and not asyncio.run(app.resume_session(args.resume)):
+        print(f"未找到会话: {args.resume}", file=sys.stderr)
+        return 2
     return asyncio.run(app.run_interactive())
 
 

@@ -99,17 +99,6 @@ def _cmd_mode(app: REPLApp, args: str) -> None:
     app.renderer.info(f"权限模式: {old} → {target}")
 
 
-def _render_session_list(app: REPLApp) -> None:
-    sessions = app.store.list_sessions()
-    if not sessions:
-        app.console.print("（暂无会话）")
-        return
-    app.console.print("[bold]会话[/bold]（/resume <id 前缀> 恢复）")
-    for record in sessions:
-        current = " ←" if record.id == app.ctx.session_id else ""
-        app.console.print(f"  {record.id[:8]}  {record.updated_at}  {record.title}{current}")
-
-
 def _cmd_sessions(app: REPLApp, args: str) -> None:
     parts = args.split()
     if parts and parts[0] in ("delete", "rm"):
@@ -118,24 +107,42 @@ def _cmd_sessions(app: REPLApp, args: str) -> None:
             return
         app._pending_async = app.delete_session_async(parts[1])
         return
-    _render_session_list(app)
+    # 列表读取走异步门面：同步 sqlite 不进事件循环
+    async def _list() -> None:
+        sessions = await app.store.alist_sessions()
+        if not sessions:
+            app.console.print("（暂无会话）")
+            return
+        app.console.print("[bold]会话[/bold]（/resume <id 前缀> 恢复）")
+        for record in sessions:
+            current = " ←" if record.id == app.ctx.session_id else ""
+            app.console.print(f"  {record.id[:8]}  {record.updated_at}  {record.title}{current}")
+
+    app._pending_async = _list()
 
 
 def _cmd_resume(app: REPLApp, args: str) -> None:
     target = args.strip()
     if not target:
-        _render_session_list(app)
+        app._pending_async = _cmd_sessions(app, "")
         return
-    if app.resume_session(target):
-        record = app.store.get(app.ctx.session_id)
-        app.renderer.info(f"已切换到会话 {record.id[:8]}: {record.title}")
-    else:
-        app.renderer.info(f"未找到会话（前缀不唯一或不存在）: {target}")
+
+    async def _resume() -> None:
+        if await app.resume_session(target):
+            record = await app.store.aget(app.ctx.session_id)
+            app.renderer.info(f"已切换到会话 {record.id[:8]}: {record.title}")
+        else:
+            app.renderer.info(f"未找到会话（前缀不唯一或不存在）: {target}")
+
+    app._pending_async = _resume()
 
 
 def _cmd_new(app: REPLApp, _args: str) -> None:
-    session_id = app.new_session()
-    app.renderer.info(f"已开启新会话 {session_id[:8]}")
+    async def _new() -> None:
+        session_id = await app.new_session()
+        app.renderer.info(f"已开启新会话 {session_id[:8]}")
+
+    app._pending_async = _new()
 
 
 def _cmd_compact(app: REPLApp, _args: str) -> None:

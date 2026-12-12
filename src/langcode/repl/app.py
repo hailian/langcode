@@ -335,11 +335,11 @@ class REPLApp:
         self.checkpointer = AsyncSqliteSaver(self._db)
         await self.checkpointer.setup()
         self._db = getattr(self.checkpointer, "conn", self._db)
-        # SessionStore 是同步 sqlite3：在 async 事件循环内经 to_thread 执行，避免阻塞
-        exists = await asyncio.to_thread(self.store.get, self.ctx.session_id)
+        # 会话元数据统一走 SessionStore 异步门面（aget/acreate_session）：
+        # 同步 sqlite 不直接出现在事件循环热路径
+        exists = await self.store.aget(self.ctx.session_id)
         if exists is None:
-            await asyncio.to_thread(
-                self.store.create_session,
+            await self.store.acreate_session(
                 self.ctx.session_id,
                 "新会话",
                 str(self.working_dir),
@@ -421,14 +421,15 @@ class REPLApp:
             )
 
     async def _maybe_title_session(self, prompt: str) -> None:
-        """首个用户输入作为会话标题（截断 40 字符）。同步 sqlite 经 to_thread 执行。"""
+        """首个用户输入作为会话标题（截断 40 字符）。走异步门面。"""
         if (
             self._fresh_session
-            and await asyncio.to_thread(self.store.get, self.ctx.session_id) is not None
+            and await self.store.aget(self.ctx.session_id) is not None
         ):
             # 标题去换行并加省略号：多行输入截断到 40 字时保留首行语义
-            title = prompt.splitlines()[0][:40] + ("…" if len(prompt.splitlines()[0]) > 40 else "")
-            await asyncio.to_thread(self.store.touch, self.ctx.session_id, title)
+            first_line = prompt.splitlines()[0]
+            title = first_line[:40] + ("…" if len(first_line) > 40 else "")
+            await self.store.atouch(self.ctx.session_id, title)
             self._fresh_session = False
 
     async def aclose(self) -> None:
@@ -445,8 +446,8 @@ class REPLApp:
         await self.mcp.aclose()
         self.store.close()
 
-    def new_session(self) -> str:
-        """开新会话：换 thread、清上下文、登记元数据。"""
+    async def new_session(self) -> str:
+        """开新会话：换 thread、清上下文、登记元数据（异步门面，不阻塞事件循环）。"""
         session_id = uuid.uuid4().hex
         self._thread_id = session_id
         self.ctx.session_id = session_id
@@ -459,14 +460,14 @@ class REPLApp:
         if self._runner is not None:
             self._runner.switch_thread(session_id)
             self._runner.last_values = {}
-        self.store.create_session(
+        await self.store.acreate_session(
             session_id, "新会话", str(self.working_dir), self.config.provider.model
         )
         return session_id
 
-    def resume_session(self, session_id: str) -> bool:
-        """切换到既有会话（checkpointer 按 thread 恢复消息）。"""
-        record = self.store.get(session_id) or self.store.find(session_id)
+    async def resume_session(self, session_id: str) -> bool:
+        """切换到既有会话（checkpointer 按 thread 恢复消息）。异步门面。"""
+        record = await self.store.aget(session_id) or await self.store.afind(session_id)
         if record is None:
             return False
         self._thread_id = record.id
@@ -485,7 +486,7 @@ class REPLApp:
 
         删除当前会话时自动开启新会话。
         """
-        record = self.store.get(id_prefix) or self.store.find(id_prefix)
+        record = await self.store.aget(id_prefix) or await self.store.afind(id_prefix)
         if record is None:
             self.renderer.info(f"未找到会话（前缀不唯一或不存在）: {id_prefix}")
             return False
@@ -508,10 +509,10 @@ class REPLApp:
                 await delete_thread_data(db_path, record.id)
             except Exception as exc:  # noqa: BLE001
                 self.renderer.info(f"检查点数据清理失败（元数据仍会删除）: {exc}")
-        await asyncio.to_thread(self.store.delete, record.id)
+        await self.store.adelete(record.id)
         self.renderer.info(f"已删除会话 {record.id[:8]}: {record.title}")
         if record.id == self.ctx.session_id:
-            self.new_session()
+            await self.new_session()
             self.renderer.info("删除的是当前会话，已自动开启新会话")
         return True
 

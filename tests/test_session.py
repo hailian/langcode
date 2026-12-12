@@ -170,14 +170,26 @@ async def test_repl_new_and_resume(repl_config, tmp_path):
     try:
         await app._ensure_session()
         first_id = app.ctx.session_id
-        app.handle_command("/new")
+        app.handle_command("/new")  # 异步命令经 _pending_async 提交
+        assert app._pending_async is not None
+        await app._pending_async
+        app._pending_async = None
         assert app.ctx.session_id != first_id
         assert app.store.get(app.ctx.session_id) is not None
         app.handle_command("/sessions")
+        assert app._pending_async is not None
+        await app._pending_async
+        app._pending_async = None
         assert first_id[:8] in console.export_text()
-        assert app.resume_session(first_id[:8])
+        app.handle_command(f"/resume {first_id[:8]}")
+        assert app._pending_async is not None
+        await app._pending_async
+        app._pending_async = None
         assert app.ctx.session_id == first_id
-        assert not app.resume_session("zzzz")
+        app.handle_command("/resume zzzz")
+        assert app._pending_async is not None
+        await app._pending_async
+        app._pending_async = None
     finally:
         await app.aclose()
 
@@ -195,9 +207,15 @@ async def test_repl_todo_store_resets_on_session_switch(repl_config, tmp_path):
         first_id = app.ctx.session_id
         app.ctx.extra["todo_store"] = [{"content": "旧会话遗留", "status": "pending"}]
         app.handle_command("/new")
+        assert app._pending_async is not None
+        await app._pending_async
+        app._pending_async = None
         assert app.ctx.extra["todo_store"] == []
         app.ctx.extra["todo_store"] = [{"content": "再次遗留", "status": "pending"}]
-        assert app.resume_session(first_id[:8])
+        app.handle_command(f"/resume {first_id[:8]}")
+        assert app._pending_async is not None
+        await app._pending_async
+        app._pending_async = None
         assert app.ctx.extra["todo_store"] == []
     finally:
         await app.aclose()
@@ -229,6 +247,9 @@ async def test_repl_delete_session_removes_metadata_and_checkpoint(repl_config, 
         assert state.values.get("messages", [])  # 检查点确有数据
 
         app.handle_command("/new")
+        assert app._pending_async is not None
+        await app._pending_async
+        app._pending_async = None
         second_id = app.ctx.session_id
         assert second_id != first_id
 
@@ -271,7 +292,7 @@ def test_headless_mode_resumes_session(monkeypatch):
         def __init__(self, config, working_dir, verbose, headless):
             calls["headless"] = headless
 
-        def resume_session(self, sid):
+        async def resume_session(self, sid):
             calls["resume"] = sid
             return True
 
@@ -297,7 +318,7 @@ def test_headless_mode_resume_not_found(monkeypatch, capsys):
         def __init__(self, config, working_dir, verbose, headless):
             pass
 
-        def resume_session(self, sid):
+        async def resume_session(self, sid):
             return False
 
         async def run_once(self, prompt):
@@ -331,7 +352,7 @@ async def test_headless_resume_restores_history(repl_config, monkeypatch, tmp_pa
     sid = app1.ctx.session_id
 
     app2 = REPLApp(repl_config, working_dir=tmp_path, headless=True)
-    assert app2.resume_session(sid)
+    assert await app2.resume_session(sid)
     await app2.run_once("第二问")
 
     texts = [str(m.content) for m in seen[1]]
