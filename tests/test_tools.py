@@ -300,23 +300,34 @@ async def test_glob_truncation_notice(ctx, tmp_path):
     assert outcome.output.count(".txt") >= 200 and outcome.output.count(".txt") < 251
 
 
-def test_pinned_getaddrinfo_returns_verified_addresses():
-    """DNS 钉死：host 查询直接返回校验过的解析结果并按请求端口重建 sockaddr。"""
-    import socket as socket_mod
+def test_pin_registry_allows_concurrent_hosts():
+    """pin 注册表：不同 host 的 pin 并存、查询各自命中、互斥不覆盖。"""
+    from langcode.tools import webfetch as wf
 
-    from langcode.tools.webfetch import pinned_getaddrinfo
+    infos_a = [("< family >", "< type >", "< proto >", "< canonname >", ("< sockaddr_a >", 0))]
+    infos_b = [("< family >", "< type >", "< proto >", "< canonname >", ("< sockaddr_b >", 0))]
+    infos_c = [("< family >", "< type >", "< proto >", "< canonname >", ("< real >", 0))]
+    with wf._PINS_LOCK:
+        wf._PIN_REGISTRY["a.example"] = infos_a
+        wf._PIN_REGISTRY["b.example"] = infos_b
+    try:
+        # 两个 host 的 pin 同时存在（不再全局串行），各自按请求端口重建
+        assert wf._registry_getaddrinfo("a.example", 80)[0][4] == ("< sockaddr_a >", 80)
+        assert wf._registry_getaddrinfo("b.example", 443)[0][4] == ("< sockaddr_b >", 443)
+        # 未 pin 的 host 透传真实解析
+        calls = []
 
-    infos = socket_mod.getaddrinfo("localhost", None)
-    pinned = pinned_getaddrinfo("localhost", infos)
-    for _family, _type, _proto, _cn, sockaddr in pinned("localhost", 8443):
-        assert sockaddr[1] == 8443
-    # 其他 host 透传给真实 getaddrinfo（注入 stub 避免 DNS 依赖）
-    calls = []
+        def fake_real(h, port, *args, **kwargs):
+            calls.append(h)
+            return infos_c
 
-    def fake_real(h, port, *args, **kwargs):
-        calls.append((h, port))
-        return [("SENTINEL",)]
-
-    pinned2 = pinned_getaddrinfo("localhost", infos, real=fake_real)
-    assert pinned2("example.org", 80) == [("SENTINEL",)]
-    assert calls == [("example.org", 80)]
+        real = wf._real_getaddrinfo
+        wf._real_getaddrinfo = fake_real
+        try:
+            assert wf._registry_getaddrinfo("c.example", 80)[0][4] == ("< real >", 0)
+            assert calls == ["c.example"]
+        finally:
+            wf._real_getaddrinfo = real
+    finally:
+        with wf._PINS_LOCK:
+            wf._PIN_REGISTRY.clear()

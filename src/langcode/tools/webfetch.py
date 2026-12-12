@@ -4,11 +4,11 @@
 私网/回环/链路本地/保留段则拒绝——webfetch 是只读工具，plan/build
 模式免确认放行，不设防会被 prompt 注入借道探测内网。
 
-DNS rebinding 防护：校验与连接是两次独立解析，存在 TOCTOU（校验时
-返回公网 IP、连接时被 rebinding 到内网）。实现为"解析即钉死"——
-校验通过的解析结果直接注入 `socket.getaddrinfo`，本次请求的 TCP
-连接使用同一批 IP，不再二次查询 DNS。并发请求经模块级锁串行，
-避免全局 patch 相互覆盖。
+DNS rebinding 防护的实现：校验通过的解析结果登记为"pin"，本次请求
+（含每跳重定向重新 pin）的 TCP 连接使用同一批已校验 IP，不再二次查询
+DNS。pin 存于进程级注册表，socket.getaddrinfo 一次性替换为查表 shim
+——不同主机的并发抓取各自 pin 并存、互不阻塞，只有注册/注销 pin
+这一瞬间需要互斥。
 """
 
 from __future__ import annotations
@@ -29,8 +29,36 @@ USER_AGENT = "langcode-agent/0.1 (+https://github.com/langcode)"
 
 # 手动跟随的重定向跳数上限（每跳都做内网校验）
 MAX_REDIRECTS = 5
-# DNS pinning 的全局 patch 串行锁（webfetch 并发安全，patch 期间互斥即可）
-_PIN_LOCK = threading.Lock()
+
+# 进程级 DNS pin 注册表：host -> 已校验的解析结果。
+# shim installed 一次后常驻；并发请求对不同 host 各自登记 pin、互不阻塞，
+# 锁只保护注册表读写这个瞬间，不覆盖请求全程。
+_PIN_REGISTRY: dict[str, list[tuple]] = {}
+_PINS_LOCK = threading.Lock()
+_real_getaddrinfo = socket.getaddrinfo
+_shim_installed = False
+
+
+def _ensure_shim_installed() -> None:
+    """把 socket.getaddrinfo 一次性替换为查表 shim（幂等，线程内安全）。"""
+    global _shim_installed
+    if _shim_installed:
+        return
+    with _PINS_LOCK:
+        if _shim_installed:
+            return
+        socket.getaddrinfo = _registry_getaddrinfo
+        _shim_installed = True
+
+
+def _registry_getaddrinfo(host: str, port, *args, **kwargs):
+    """查表 shim：命中 pin 的 host 直接返回已校验结果，其余透传真实解析。"""
+    with _PINS_LOCK:
+        infos = _PIN_REGISTRY.get(host)
+    if infos is None:
+        return _real_getaddrinfo(host, port, *args, **kwargs)
+    # 原始 infos 端口为 0，按实际请求端口重建 sockaddr（兼容 IPv6 四元组）
+    return [(f, t, p, cn, (sa[0], port, *sa[2:])) for f, t, p, cn, sa in infos]
 
 
 class WebFetchArgs(pydantic.BaseModel):
@@ -92,29 +120,22 @@ async def resolve_public_host(url: str) -> list[tuple]:
     return infos
 
 
-def pinned_getaddrinfo(host: str, infos: list[tuple], real=socket.getaddrinfo):
-    """构造钉死 DNS 的 getaddrinfo 替身：host 的查询直接返回已校验的解析结果。"""
-
-    def pinned(h, port, *args, **kwargs):
-        if h == host:
-            # 原始 infos 端口为 0，按实际请求端口重建 sockaddr（兼容 IPv6 四元组）
-            return [(f, t, p, cn, (sa[0], port, *sa[2:])) for f, t, p, cn, sa in infos]
-        return real(h, port, *args, **kwargs)
-
-    return pinned
-
-
 async def _send_with_pinned_dns(client: httpx.AsyncClient, request: httpx.Request, url: str) -> httpx.Response:
-    """校验并连接使用同一次解析结果：钉死 DNS 发送单个请求。"""
+    """校验并连接使用同一次解析结果：登记 pin 后发送，请求结束即注销。
+
+    注册表方案下不同主机的并发请求互不阻塞；同主机并发时后者的 pin
+    同样来自已校验结果，语义安全。
+    """
     host = _host_of(url)
     infos = await resolve_public_host(url)
-    real_getaddrinfo = socket.getaddrinfo
-    with _PIN_LOCK:
-        socket.getaddrinfo = pinned_getaddrinfo(host, infos, real_getaddrinfo)
-        try:
-            return await client.send(request, follow_redirects=False)
-        finally:
-            socket.getaddrinfo = real_getaddrinfo
+    _ensure_shim_installed()
+    with _PINS_LOCK:
+        _PIN_REGISTRY[host] = infos
+    try:
+        return await client.send(request, follow_redirects=False)
+    finally:
+        with _PINS_LOCK:
+            _PIN_REGISTRY.pop(host, None)
 
 
 async def _run_webfetch(args: dict, ctx: ToolContext) -> str:

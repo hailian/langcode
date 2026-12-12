@@ -13,6 +13,7 @@
 
 ### Fixed
 
+- webfetch DNS 钉死全局互斥锁使并发抓取串行：请求期间替换模块级 `socket.getaddrinfo` 并持模块锁全程，并发 webfetch 被强制排队、形同虚设。改为进程级 pin 注册表——shim 一次性安装常驻，不同主机各自登记/注销已校验的 pin（互斥只覆盖注册表读写瞬间），并发互不阻塞（`tools/webfetch.py`）。
 - workflow 模板插值无长度控制：`render_template` 把前序步骤输出全文注入后续 prompt（scan→review→report 级联放大），可能撑爆模型窗口且不受 auto compact 保护（压缩只作用于会话消息）。新增 `build_interp_values`：inputs/前序输出/fan-out item 注入前逐值裁剪到 20,000 字符并附加截断提示（`workflow/engine.py`）。
 - webfetch SSRF 防线的 DNS rebinding 残余（TOCTOU）：`assert_public_host` 校验与实际连接是两次独立解析，攻击者控制的 DNS 可在校验时返回公网 IP、连接时 rebinding 到内网。改为"解析即钉死"——校验通过的 addrinfo 直接注入 `socket.getaddrinfo`，本次请求（含每跳重定向重新钉死）的 TCP 连接使用同一批已校验 IP；并发请求经模块级锁串行 patch（`tools/webfetch.py`）。
 - 死依赖 `pydantic-settings`：pyproject 声明但 src/tests 全无引用（配置体系直接用 pydantic BaseModel + 自研分层合并），已从依赖列表移除。
