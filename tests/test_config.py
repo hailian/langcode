@@ -155,3 +155,15 @@ def test_dotenv_uses_venv_root_not_cwd(tmp_path, monkeypatch):
     monkeypatch.delenv("langcode_MODEL", raising=False)
     config = load_config(cwd=cwd_dir)
     assert config.provider.model == "from-venv-root"
+
+
+def test_hooks_config_rejects_unknown_event_names():
+    """hooks.events 事件名拼错在加载期报错，而非静默不执行。"""
+    import pytest
+
+    from langcode.config.models import HooksConfig
+
+    with pytest.raises(ValueError, match="未知事件名.*sessionstart"):
+        HooksConfig(events={"sessionstart": []})
+    # 大小写敏感的合法事件名不报错
+    HooksConfig(events={"SessionStart": []})

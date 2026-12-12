@@ -12,6 +12,7 @@
 
 ### Fixed
 
+- 死配置与静默降级：`workflow.step_timeout_ms`、`workflow.allow_nested_task` 从未被执行引擎读取（引擎用步骤自身 `timeout_ms`，嵌套由 profile 的 `allow_subagents` 控制），已移除（pydantic 默认忽略未知键，旧配置文件不受影响）；hooks `PermissionRequest` 是死分支（不在支持事件表）已删；`hooks.events` 事件名拼错此前静默不执行，现在加载期报错；agent frontmatter `permission_mode` 写非法值此前静默降级为 auto，现在该文件被跳过并在会话就绪时提示原因；删除从未被调用的 `AgentProfile.merged()`（`config/models.py`、`hooks/runner.py`、`subagent/profile.py`、`repl/app.py`）。
 - 文档与实现不符：① README REPL 命令表漏 `/mode`、`/workflow`、`/exit`（已补全并标注 `/sessions delete`）；② `tools/todo.py` 注释宣称"REPL 层负责渲染；跨会话持久化由 session 存储承担"，两者均不存在，注释改为如实描述（内存态、不跨会话）；③ CHANGELOG 宣称的"独立压缩摘要模型参数"实际未接线且无配置字段——现新增 `compaction.model` 配置并在 REPL 装配中传入，生产可配更便宜的摘要模型（README 配置示例同步）。
 - MCP 集成收尾与元数据不严谨：`McpManager.aclose` 只清引用、从不调用底层关闭（旧版 adapters 持有持久 stdio 会话时子进程残留）；桥接工具元数据一刀切为"并发安全 + NETWORK 范围"，写文件的 MCP 工具也进并行批次、edit 模式外的副作用标注失真，超时固定 60s。现在 aclose 尽力调用 client 的 `aclose/close`（新版权每次调用建会话，无持久连接），元数据按保守上限声明（非并发安全、SYSTEM 范围、edit 模式仍确认），新增 server 级 `mcp.tool_timeout_ms`（默认 120s）控制单次调用超时（`mcp_client.py`、`repl/app.py`、`config/models.py`）。
 - bash 子进程管理粗糙：stdin 未重定向（交互式命令会吃掉 REPL 终端的用户输入而非只是"挂起"），超时 `kill` 只杀 shell、后台派生的子进程成孤儿继续跑。现在 stdin 接 `/dev/null`（`cat` 等立即 EOF 退出）、`start_new_session` 独立进程组启动，超时按进程组整体 SIGKILL；`LC_ALL=C.UTF-8` 只在 Linux 下设置（macOS 无此 locale），工具描述同步更新（`tools/bash.py`）。

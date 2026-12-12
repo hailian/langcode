@@ -18,9 +18,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from langcode.config.models import HookDefinition, HooksConfig
+from langcode.config.models import HOOK_EVENTS, HookDefinition, HooksConfig
 
-SUPPORTED_EVENTS = ("SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop")
+SUPPORTED_EVENTS = HOOK_EVENTS  # 单一事实来源在 config.models（配置加载期即校验事件名）
 
 # 各事件的匹配主体键
 _EVENT_SUBJECT_KEYS = {
@@ -135,6 +135,6 @@ class HookRunner:
         if decision == "deny":
             outcome.blocked = True
             outcome.reason = str(specific.get("permissionDecisionReason") or f"hook deny ({event}: {subject})")
-        elif event in ("PreToolUse", "PermissionRequest") and data.get("continue") is False:
+        elif event == "PreToolUse" and data.get("continue") is False:
             outcome.blocked = True
             outcome.reason = str(data.get("reason") or "hook 阻断")

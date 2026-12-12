@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import dataclasses
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
@@ -27,9 +26,6 @@ class AgentProfile:
     allow_subagents: bool = False  # 是否允许再派发 Task（默认禁止防递归）
     source: str = "builtin"  # builtin | project | user
 
-    def merged(self) -> AgentProfile:
-        return dataclasses.replace(self)
-
 
 def parse_agent_md(path: Path, source: str) -> AgentProfile:
     """解析 `.langcode/agents/<name>.md`：YAML frontmatter + 正文系统提示词。"""
@@ -52,9 +48,20 @@ def parse_agent_md(path: Path, source: str) -> AgentProfile:
         disallowed_tools=set(meta.get("disallowed_tools") or []),
         model=meta.get("model"),
         max_turns=int(meta.get("max_turns") or 30),
-        permission_mode=meta.get("permission_mode") if meta.get("permission_mode") in ("auto", "plan") else "auto",
+        permission_mode=_validate_permission_mode(meta.get("permission_mode"), path),
         allow_subagents=bool(meta.get("allow_subagents", False)),
         source=source,
+    )
+
+
+def _validate_permission_mode(value: object, path: Path) -> str:
+    """frontmatter permission_mode 必须是 auto/plan；拼错的值明确报错而非静默降级。"""
+    if value is None:
+        return "auto"
+    if value in ("auto", "plan"):
+        return str(value)
+    raise ValueError(
+        f"{path}: permission_mode 必须是 auto 或 plan，得到 {value!r}（该文件将被跳过）"
     )
 
 
@@ -66,8 +73,11 @@ def agent_search_paths(working_dir: Path) -> list[tuple[Path, str]]:
     return paths
 
 
-def discover_agents(working_dir: Path) -> dict[str, AgentProfile]:
-    """内置类型 + 项目/用户目录发现；同名后者覆盖内置。"""
+def discover_agents(working_dir: Path, errors: list[str] | None = None) -> dict[str, AgentProfile]:
+    """内置类型 + 项目/用户目录发现；同名后者覆盖内置。
+
+    单个坏文件不拖垮发现流程；传入 errors 列表时可收集跳过原因供上层提示。
+    """
     from langcode.subagent.builtins import builtin_profiles
 
     profiles: dict[str, AgentProfile] = {p.name: p for p in builtin_profiles()}
@@ -77,7 +87,9 @@ def discover_agents(working_dir: Path) -> dict[str, AgentProfile]:
         for md in sorted(base.glob("*.md")):
             try:
                 profile = parse_agent_md(md, source)
-            except Exception:  # noqa: BLE001 —— 单个坏文件不拖垮发现流程
+            except Exception as exc:  # noqa: BLE001 —— 单个坏文件不拖垮发现流程
+                if errors is not None:
+                    errors.append(f"{md.name}: {type(exc).__name__}: {exc}")
                 continue
             profiles[profile.name] = profile
     return profiles

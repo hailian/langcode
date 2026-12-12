@@ -62,7 +62,9 @@ class REPLApp:
         # 多 agent：发现 agent 类型并接入 task 工具派发
         from langcode.subagent.profile import discover_agents
 
-        self.agent_profiles = discover_agents(self.working_dir)
+        agent_errors: list[str] = []
+        self.agent_profiles = discover_agents(self.working_dir, errors=agent_errors)
+        self._agent_discovery_errors = agent_errors
         self.ctx.extra["subagent_dispatcher"] = self._dispatch_subagent
         self._agent_catalog = [(p.name, p.description) for p in self.agent_profiles.values()]
         # MCP：管理器（连接在 _ensure_session 阶段）
@@ -150,6 +152,9 @@ class REPLApp:
             )
             self._fresh_session = True
         source = "resume" if not self._fresh_session else "startup"
+        # agent 目录发现时跳过的坏文件，会话就绪时给出可读提示（而非静默丢弃）
+        for error in self._agent_discovery_errors:
+            self.renderer.info(f"子代理定义被跳过: {error}")
         if self.hooks.is_enabled():
             outcome = await self.hooks.run_event(
                 "SessionStart", {"source": source, "session_id": self.ctx.session_id}

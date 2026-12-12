@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from typing import Literal
 
+import pydantic
 from pydantic import BaseModel, Field
 
 PermissionMode = Literal["plan", "build", "edit", "yolo"]
@@ -77,9 +78,6 @@ class SessionConfig(BaseModel):
 
 
 class WorkflowConfig(BaseModel):
-    step_timeout_ms: int = 600_000
-    # workflow 内子代理默认禁止再派发 Task（防递归爆炸），显式开启才允许
-    allow_nested_task: bool = False
     # parallel_for fan-out 单步最多派发的项数；超出截断并提示，防一行异常输出放大成上百次 LLM 调用
     max_fanout_items: int = Field(default=50, ge=1)
 
@@ -96,11 +94,25 @@ class HookMatcherGroup(BaseModel):
     hooks: list[HookDefinition] = Field(min_length=1)
 
 
+# hooks 支持的生命周期事件（单一事实来源：配置校验与 HookRunner 共用）
+HOOK_EVENTS = ("SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop")
+
+
 class HooksConfig(BaseModel):
     enabled: bool = False
     timeout_ms: int = 60_000
     max_output_bytes: int = 32_768
     events: dict[str, list[HookMatcherGroup]] = Field(default_factory=dict)
+
+    @pydantic.model_validator(mode="after")
+    def _validate_event_names(self) -> HooksConfig:
+        """事件名拼错在加载期报错（此前静默忽略，hook 永不执行很难排查）。"""
+        unknown = sorted(set(self.events) - set(HOOK_EVENTS))
+        if unknown:
+            raise ValueError(
+                f"hooks.events 含未知事件名: {', '.join(unknown)}（支持: {', '.join(HOOK_EVENTS)}）"
+            )
+        return self
 
 
 class McpServerConfig(BaseModel):

@@ -231,3 +231,22 @@ async def test_child_system_prompt_uses_profile(tmp_path, parent_ctx):
     assert isinstance(first[0], HumanMessage) or isinstance(first[0], object)
     system = first[0]
     assert "只读探索子代理" in system.content
+
+
+def test_discover_agents_reports_invalid_permission_mode(tmp_path):
+    """frontmatter permission_mode 非法：文件被跳过并上报原因，而非静默降级 auto。"""
+    base = tmp_path / ".langcode" / "agents"
+    base.mkdir(parents=True)
+    (base / "bad.md").write_text(
+        "---\nname: bad\npermission_mode: yolo\n---\n提示词",
+        encoding="utf-8",
+    )
+    (base / "good.md").write_text(
+        "---\nname: good\npermission_mode: plan\n---\n提示词",
+        encoding="utf-8",
+    )
+    errors: list[str] = []
+    profiles = discover_agents(tmp_path, errors=errors)
+    assert "bad" not in profiles and "good" in profiles
+    assert profiles["good"].permission_mode == "plan"
+    assert any("permission_mode" in e and "bad.md" in e for e in errors)
