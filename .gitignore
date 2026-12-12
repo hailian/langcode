@@ -28,3 +28,6 @@ venv/
 
 # harness 会话数据
 .zcode/
+
+# 本地复审记录（不入库）
+/list.md
