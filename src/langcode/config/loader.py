@@ -76,25 +76,70 @@ def _venv_project_root() -> Path | None:
     return prefix.parent if (prefix / "pyvenv.cfg").is_file() else None
 
 
+def _parse_dotenv(content: str) -> dict[str, str]:
+    """解析 .env 内容：KEY=VALUE、export 前缀、行内注释、成对引号去除、引号内换行。
+
+    兼容其他工具（python-dotenv 风格）的常见写法：
+    - `export KEY=value` 前缀剥除
+    - 未加引号的值允许行内注释（`KEY=value # 注释`）
+    - 单/双引号包裹的值可含换行（多行）、引号内的 # 不视为注释
+    - `KEY=`（空值）保留为空串；`KEY`（无 =）忽略
+    """
+    values: dict[str, str] = {}
+    pending_key: str | None = None  # 引号未闭合时跨行累积
+    pending_value: list[str] = []
+    quote_char = ""
+    for raw_line in content.splitlines():
+        line = raw_line.strip()
+        if pending_key is None:
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            if line.startswith("export "):
+                line = line[len("export "):].lstrip()
+                if "=" not in line:
+                    continue
+            key, _, value = line.partition("=")
+            key = key.strip()
+            if not key:
+                continue
+            value = value.strip()
+            if len(value) >= 2 and value[0] in ("'", '"') and value[-1] == value[0]:
+                # 同行闭合的成对引号：去引号
+                values[key] = value[1:-1]
+                continue
+            quote_char = value[0] if value[:1] in ("'", '"') else ""
+            if quote_char:
+                body = value[1:]
+                if body.endswith(quote_char) and len(body) >= 1:
+                    # 引号在此行闭合（含引号内换行已处理）
+                    values[key] = body[:-1]
+                    continue
+                pending_key, pending_value = key, [body]
+            else:
+                # 未加引号：允许行内注释（必须空格+# 开头，避免误伤 URL 值）
+                cut = value.find(" #")
+                if cut >= 0:
+                    value = value[:cut].rstrip()
+                values[key] = value
+        else:
+            # 累积引号多行值
+            body = raw_line
+            if body.endswith(quote_char):
+                body = body[:-1]
+                pending_value.append(body)
+                values[pending_key] = "\n".join(pending_value)
+                pending_key, pending_value, quote_char = None, [], ""
+            else:
+                pending_value.append(body)
+    return values
+
+
 def _load_dotenv(cwd: Path | None) -> dict[str, str]:
-    """从 .venv 同级目录读取 .env，非 venv 回退到 cwd；忽略空行与 # 注释，去掉成对引号。"""
+    """从 .venv 同级目录读取 .env，非 venv 回退到 cwd。"""
     path = (_venv_project_root() or (cwd or Path.cwd())) / ".env"
     if not path.is_file():
         return {}
-    values: dict[str, str] = {}
-    for line in path.read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        key, _, value = line.partition("=")
-        key = key.strip()
-        if not key:
-            continue
-        value = value.strip()
-        if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
-            value = value[1:-1]
-        values[key] = value
-    return values
+    return _parse_dotenv(path.read_text(encoding="utf-8"))
 
 
 def _effective_env(env: dict[str, str] | None, cwd: Path | None) -> dict[str, str]:

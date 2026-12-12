@@ -13,6 +13,7 @@
 
 ### Fixed
 
+- .env 手写解析器简陋：只支持裸 KEY=VALUE，不认 `export` 前缀、行内注释与多行引号值，其他工具（python-dotenv 风格）写的 .env 迁移过来易踩坑（`KEY=va#lue` 还会把 `#` 保留进值）。解析器重写为 `_parse_dotenv`：支持 `export KEY=value` 前缀剥除、未加引号值的行内注释（须空格+#，不误伤 URL 中的 #）、单/双引号包裹的多行值与引号内 #、`KEY=` 空值保留、无 = 的行忽略（`config/loader.py`）。
 - 工具输出按字节截断且无续读引导：64KB 字节截断会把中文腰斩成乱码，截断后模型不知如何分段获取（read_file 有 offset 可绕，bash/webfetch 无引导）。`_truncate` 改为按**字符**截断（不再产生乱码），`ToolSpec.max_chars`（默认 64K 字符）+ 新增 `resume_hint` 字段——bash/webfetch/read_file 各自附差异化续读引导（bash 建议更精确命令或管道分段、webfetch 建议 curl 过滤、read_file 提示 offset/limit 分页）（`tools/base.py`、`tools/bash.py`、`tools/fs.py`、`tools/webfetch.py`）。
 - 测试全部基于 MockModel 离线，真实 API 的流式格式差异零覆盖：MockModel 把 tool_calls 全放在最后一个分片（index 0），与真实 API 的并行多调用、args 跨分片分段下发不符，"多分片批量聚合"这条生产路径无测试锁定。现在 MockModel 流式产出对齐真实 API：多个 tool_call 各带独立 index、同一调用的 args 跨分片分段（name/id 仅首段携带），并补并行调用聚合测试锁定该路径（`llm/mock.py`、`tests/test_llm.py`）。
 - 子代理检查点线程只增不减：REPL task 派发把共享 checkpointer 传给子代理，每次派发写入一个独立 thread 的检查点数据，子会话是临时的（最终文本回传后无复用价值）却从不清理，长期使用 SQLite 库持续膨胀。现在 `SubagentRunner.run` 在子图运行结束后（成功或失败均经 finally）调用 `adelete_thread` 清理子线程（清理失败不影响子代理结果），`/sessions` 与检查点数不再随派发次数增长（`subagent/runner.py`）。

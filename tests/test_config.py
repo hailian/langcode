@@ -167,3 +167,39 @@ def test_hooks_config_rejects_unknown_event_names():
         HooksConfig(events={"sessionstart": []})
     # 大小写敏感的合法事件名不报错
     HooksConfig(events={"SessionStart": []})
+
+
+def test_dotenv_parser_export_prefix_and_inline_comment():
+    """export 前缀剥除；未加引号的值允许行内注释（空格 + #）。"""
+    from langcode.config.loader import _parse_dotenv
+
+    content = (
+        "# 头部注释\n"
+        "export langcode_MODEL=deepseek-chat   # 行内注释被剥掉\n"
+        "PLAIN=keep me as is\n"
+        "# URL 值中的 # 不应误伤（需空格+#才算注释）\n"
+        "URL=https://x.com/a#frag\n"
+    )
+    values = _parse_dotenv(content)
+    assert values["langcode_MODEL"] == "deepseek-chat"
+    assert values["PLAIN"] == "keep me as is"
+    assert values["URL"] == "https://x.com/a#frag"
+
+
+def test_dotenv_parser_multiline_quoted_values():
+    """单/双引号包裹的值可含真实换行；引号内的 # 不视为注释。"""
+    from langcode.config.loader import _parse_dotenv
+
+    content = 'MSG="第一行\n第二行 # 不是注释"\nSINGLE=\'多行单引号\n第二行\'\n'
+    values = _parse_dotenv(content)
+    assert values["MSG"] == "第一行\n第二行 # 不是注释"
+    assert values["SINGLE"] == "多行单引号\n第二行"
+
+
+def test_dotenv_parser_empty_and_malformed_lines():
+    """KEY= 空值保留；无 = 的行忽略；KEY（只有键）不崩。"""
+    from langcode.config.loader import _parse_dotenv
+
+    values = _parse_dotenv("EMPTY=\njust_a_key\n#comment\n")
+    assert values == {"EMPTY": ""}
+    assert "just_a_key" not in values
