@@ -110,11 +110,16 @@ async def run_tool(
     args: dict[str, Any],
     ctx: ToolContext,
 ) -> ToolOutcome:
-    """统一执行入口：校验入参 → 超时执行 → 截断输出；异常转错误结果。"""
+    """统一执行入口：校验入参 → 超时执行 → 截断输出；异常转错误结果。
+
+    错误路径同样截断：校验错误含完整入参 dump、异常消息可能极长，
+    不截断会让超大参数原样进上下文。
+    """
     try:
         validated = spec.args_model.model_validate(args)
     except pydantic.ValidationError as exc:
-        return ToolOutcome(ok=False, output=f"参数校验失败: {exc.error_count()} 处错误\n{exc}")
+        message = f"参数校验失败: {exc.error_count()} 处错误\n{exc}"
+        return ToolOutcome(ok=False, output=_truncate(message, spec.max_chars))
     try:
         output = await asyncio.wait_for(
             spec.handler(validated.model_dump(exclude_none=True), ctx),
@@ -125,8 +130,9 @@ async def run_tool(
     # 归入超时文案，避免 3.10 下走通用 except 输出不一致的错误信息
     except (asyncio.TimeoutError, TimeoutError):
         return ToolOutcome(
-            ok=False, output=f"工具 {spec.name} 超时（>{spec.timeout_ms}ms）"
+            ok=False, output=_truncate(f"工具 {spec.name} 超时（>{spec.timeout_ms}ms）", spec.max_chars)
         )
     except Exception as exc:  # noqa: BLE001 —— 工具错误应回灌模型自纠错，不向上抛
-        return ToolOutcome(ok=False, output=f"工具 {spec.name} 执行失败: {type(exc).__name__}: {exc}")
+        message = f"工具 {spec.name} 执行失败: {type(exc).__name__}: {exc}"
+        return ToolOutcome(ok=False, output=_truncate(message, spec.max_chars))
     return ToolOutcome(ok=True, output=_truncate(output, spec.max_chars, spec.resume_hint))

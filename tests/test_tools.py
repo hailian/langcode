@@ -362,6 +362,19 @@ async def test_invalid_args_reported_not_raised(ctx):
     assert not outcome.ok and "参数校验失败" in outcome.output
 
 
+async def test_error_output_truncated(ctx):
+    """错误路径同样截断：超大参数的校验错误不原样进上下文。"""
+    reg = ToolRegistry()
+    reg.register(bash_tool())
+    spec = reg.get("bash")
+    spec.max_chars = 200  # 缩小上限便于断言
+    # command 传非法类型（dict 内含超大值）触发校验错误，错误信息含入参 dump
+    outcome = await run("bash", reg, {"command": {"oops": "x" * 5000}}, ctx)
+    assert not outcome.ok and "参数校验失败" in outcome.output
+    assert len(outcome.output) <= 400  # 已按字符截断并附截断说明
+    assert "已截断" in outcome.output
+
+
 # ---- webfetch SSRF 防护 ----
 
 def test_is_blocked_ip_classifies_private_ranges():
