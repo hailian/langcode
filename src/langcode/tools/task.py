@@ -41,9 +41,13 @@ def task_tool() -> ToolSpec:
         handler=_run_task,
         args_model=TaskArgs,
         read_only=False,
-        destructive=False,
-        concurrent_safe=True,  # 多个子代理可并行
-        risk_level=RiskLevel.LOW,
-        side_effect_scope=SideEffectScope.SESSION,
+        # 元数据按子代理能力上限声明（保守口径）：子代理继承父权限模式，
+        # 可跑 bash、写文件——风险与副作用范围不能按「只是转发 prompt」低估。
+        # concurrent_safe=False：同批多个子代理串行执行，避免并行子代理写
+        # 同一工作区产生竞态；真正的并行探索走 workflow fan-out（各带独立
+        # 信号量与串行审批通道）。
+        concurrent_safe=False,
+        risk_level=RiskLevel.HIGH,
+        side_effect_scope=SideEffectScope.SYSTEM,
         timeout_ms=600_000,
     )

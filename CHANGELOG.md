@@ -12,6 +12,7 @@
 
 ### Fixed
 
+- task 工具元数据低估风险 + 并行子代理竞态：`risk_level=LOW`/`side_effect_scope=SESSION` 按「只是转发 prompt」标注，但子代理继承父权限模式、可跑 bash 与写文件（能力上限是 SYSTEM 级）；`concurrent_safe=True` 使同批多个 task 并行 gather——并行子代理写同一工作区无互斥。现在按保守上限声明：`HIGH` + `SYSTEM` + `concurrent_safe=False`（同批 task 串行，消除同工作区竞态；并行探索走 workflow fan-out，其各带信号量与串行审批通道）。权限判定行为不变（task 本就因 read_only=False 在 build/edit 下确认）。改注释说明口径（`tools/task.py`）。
 - renderer 的 error/info 仍把外部文本内插 rich markup：异常消息含 `[Errno 2]`、路径含 `[xx]` 等即被当样式标签吞字（0.2.0 修过工具卡片与 token 流两条路径，error/info 漏网）。现在前缀与正文分离打印，正文 `markup=False`、样式经 `style` 参数施加。补回归测试锁定 `[Errno 2]`/`[missing.db]` 不吞字（`repl/renderer.py`、`tests/test_repl.py`）。
 - 工具管线超时对同步阻塞 handler 形同虚设 + rg 子进程无超时无回收：① grep 的 rg 子进程此前无任何时限，rg 卡死（巨型仓库/NFS）时工具无限等待，且早停读取后只在有结果时 kill；rg 可用性探测同步 `subprocess.run(timeout=5)` 直接阻塞事件循环最长 5 秒、失败后永久缓存。② glob 遍历、纯 Python grep、fs 读写在事件循环内做同步阻塞 I/O——`run_tool` 的 `asyncio.wait_for` 计时依赖循环空转，大文件/大目录期间连超时回调都被卡住。现在：rg 探测改异步子进程（超时 kill+wait，仍进程级缓存）；rg 读循环受 `RG_TIMEOUT_S`（默认 30s）约束，超时/取消路径一律 kill+wait 回收；glob 与纯 Python grep 移入 `asyncio.to_thread`；fs 三个工具的读写也经 to_thread。补 rg 卡死回归测试（杀进程 + 回退纯 Python 出结果）（`tools/search.py`、`tools/fs.py`、`tests/test_tools.py`）。
 - workflow agent 步骤无任何超时：`timeout_ms` 字段此前只接线到 command 步骤（传给 bash 工具），agent 步骤完全不读取——模型卡死/单 turn 无限挂起时只有 max_turns 兜底，单 turn 内无时限，workflow 可无限挂起。现在 `_run_agent_step` 用 `asyncio.wait_for` 包住子代理回合，超时取消（SubagentRunner 的 finally 清理子线程、bash 工具按进程组回收），步骤产出「agent 步骤 X 超时（>Nms）」错误文本、流程继续；schema 字段注释同步说明两种类型的语义。补回归测试：挂起子代理 50ms 超时、后续步骤不受影响（`workflow/engine.py`、`workflow/schema.py`、`tests/test_workflow.py`）。
