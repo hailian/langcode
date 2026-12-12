@@ -4,6 +4,10 @@
 mtime_ns/size/行数快照；write/edit 前校验：
 1) 文件在本会话读过（新会话必须重新读，状态不跨会话残留）
 2) 文件自读取后未被外部修改（mtime/size 不一致则拒绝，防基于过期内容编辑）
+
+内容保真：读写一律走字节（decode/encode + write_bytes），不做通用换行
+翻译（CRLF 原样保留）；非 UTF-8 文件 read_file 按替换字符显示并在快照里
+记 utf8=False，edit_file 拒绝编辑（防 U+FFFD 写回永久损坏原字节）。
 """
 
 from __future__ import annotations
@@ -32,6 +36,21 @@ def _resolve(ctx: ToolContext, raw: str) -> Path:
 def _stat_of(path: Path) -> tuple[int, int]:
     stat = path.stat()
     return stat.st_mtime_ns, stat.st_size
+
+
+def _decode_file_bytes(path: Path) -> tuple[str, bool]:
+    """读字节解码为文本，返回 (内容, 是否严格 UTF-8)。
+
+    非 UTF-8 文件以 errors="replace" 解码仅供查看（read_file 显示），
+    并在 read_state 里记 utf8=False——edit 据此拒绝：replace 产生的
+    U+FFFD 一旦写回，原字节永久丢失。解码从字节进行（不走 text mode
+    的通用换行翻译），\r\n 原样保留，配合 write_bytes 写回实现行尾保真。
+    """
+    data = path.read_bytes()
+    try:
+        return data.decode("utf-8"), True
+    except UnicodeDecodeError:
+        return data.decode("utf-8", errors="replace"), False
 
 
 def _check_stale(ctx: ToolContext, path: Path) -> str | None:
@@ -71,17 +90,22 @@ async def _run_read(args: dict, ctx: ToolContext) -> str:
     if not path.is_file():
         raise ValueError(f"文件不存在: {path}")
     try:
-        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        content, strict_utf8 = _decode_file_bytes(path)
     except OSError as exc:
         raise ValueError(f"读取失败: {exc}") from exc
+    lines = content.splitlines()
     mtime_ns, size = _stat_of(path)
-    _read_state_of(ctx)[str(path)] = {"mtime_ns": mtime_ns, "size": size, "lines": len(lines)}
+    _read_state_of(ctx)[str(path)] = {
+        "mtime_ns": mtime_ns, "size": size, "lines": len(lines), "utf8": strict_utf8,
+    }
     offset, limit = args["offset"] - 1, args["limit"]
     window = lines[offset : offset + limit]
     numbered = "\n".join(f"{offset + i + 1}\t{line}" for i, line in enumerate(window))
     header = f"{path}（共 {len(lines)} 行）"
     if offset > 0 or offset + limit < len(lines):
         header += f"，显示 {offset + 1}-{min(offset + limit, len(lines))} 行"
+    if not strict_utf8:
+        header += "；注意：文件不是有效 UTF-8，内容按替换字符显示，edit_file 将拒绝编辑（请先转码）"
     return f"{header}\n{numbered}" if numbered else f"{path}（空文件）"
 
 
@@ -102,9 +126,9 @@ async def _run_write(args: dict, ctx: ToolContext) -> str:
         if stale:
             raise ValueError(stale)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(args["content"], encoding="utf-8")
+    path.write_bytes(args["content"].encode("utf-8"))
     mtime_ns, size = _stat_of(path)
-    _read_state_of(ctx)[str(path)] = {"mtime_ns": mtime_ns, "size": size, "lines": len(args["content"].splitlines())}
+    _read_state_of(ctx)[str(path)] = {"mtime_ns": mtime_ns, "size": size, "lines": len(args["content"].splitlines()), "utf8": True}
     note = outside or ""
     action = "覆盖" if exists else "创建"
     return f"已{action} {path}（{len(args['content'])} 字符）{note}"
@@ -154,11 +178,22 @@ async def _run_edit(args: dict, ctx: ToolContext) -> str:
     stale = _check_stale(ctx, path)
     if stale:
         raise ValueError(stale)
-    content = path.read_text(encoding="utf-8", errors="replace")
+    if not record.get("utf8", True):
+        raise ValueError(
+            f"文件不是有效 UTF-8 编码（read_file 时已按替换字符显示），拒绝编辑："
+            f"部分替换会把 U+FFFD 写回、原字节永久丢失；请先转码（如 iconv -f gbk -t utf-8）或用 write_file 整体重写: {path}"
+        )
+    content, _ = _decode_file_bytes(path)
     old, new = args["old_string"], args["new_string"]
     if old == new:
         raise ValueError("old_string 与 new_string 相同")
     count = content.count(old)
+    if count == 0 and "\r\n" in content and "\r" not in old:
+        # CRLF 文件：模型从 read_file 显示复制的是 LF 版本，按 \r\n 重试对齐
+        crlf_old = old.replace("\n", "\r\n")
+        count = content.count(crlf_old)
+        if count:
+            old, new = crlf_old, new.replace("\n", "\r\n")
     if count == 0:
         hint = _edit_mismatch_hint(content, old, path)
         raise ValueError(f"old_string 在文件中未找到（注意精确匹配，含空白）: {path}\n{hint}")
@@ -168,9 +203,10 @@ async def _run_edit(args: dict, ctx: ToolContext) -> str:
         content = content.replace(old, new)
     else:
         content = content.replace(old, new, 1)
-    path.write_text(content, encoding="utf-8")
+    # write_bytes 保真：不做编码转换，不翻译换行（\r\n 原样保留）
+    path.write_bytes(content.encode("utf-8"))
     mtime_ns, size = _stat_of(path)
-    _read_state_of(ctx)[str(path)] = {"mtime_ns": mtime_ns, "size": size, "lines": len(content.splitlines())}
+    _read_state_of(ctx)[str(path)] = {"mtime_ns": mtime_ns, "size": size, "lines": len(content.splitlines()), "utf8": True}
     return f"已编辑 {path}（{count if args['replace_all'] else 1} 处替换）"
 
 

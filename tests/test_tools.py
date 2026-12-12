@@ -81,6 +81,46 @@ async def test_edit_non_unique_fails_without_replace_all(ctx, tmp_path):
     assert not outcome.ok and "匹配 2 处" in outcome.output
 
 
+async def test_edit_preserves_crlf_line_endings(ctx, tmp_path):
+    """CRLF 文件 edit 后行尾保真：\\r\\n 不被改写为 \\n，多行 old_string（LF 版）也能命中。"""
+    p = tmp_path / "crlf.txt"
+    p.write_bytes(b"line1\r\nline2\r\nline3\r\n")
+    reg = create_default_registry()
+    await run("read_file", reg, {"file_path": "crlf.txt"}, ctx)
+    outcome = await run("edit_file", reg, {"file_path": "crlf.txt", "old_string": "line2", "new_string": "LINE2"}, ctx)
+    assert outcome.ok, outcome.output
+    assert p.read_bytes() == b"line1\r\nLINE2\r\nline3\r\n"
+    outcome = await run(
+        "edit_file", reg,
+        {"file_path": "crlf.txt", "old_string": "LINE2\nline3", "new_string": "L2\nL3"}, ctx,
+    )
+    assert outcome.ok, outcome.output
+    assert p.read_bytes() == b"line1\r\nL2\r\nL3\r\n"
+
+
+async def test_edit_refuses_non_utf8_file(ctx, tmp_path):
+    """非 UTF-8 文件：read_file 可看（替换字符显示）但 edit 拒绝，原字节不被破坏。"""
+    p = tmp_path / "gbk.txt"
+    original = "# 中文注释\nMAX_RETRY = 3\n".encode("gbk")
+    p.write_bytes(original)
+    reg = create_default_registry()
+    shown = await run("read_file", reg, {"file_path": "gbk.txt"}, ctx)
+    assert shown.ok and "不是有效 UTF-8" in shown.output
+    outcome = await run(
+        "edit_file", reg, {"file_path": "gbk.txt", "old_string": "MAX_RETRY = 3", "new_string": "MAX_RETRY = 5"}, ctx,
+    )
+    assert not outcome.ok and "不是有效 UTF-8" in outcome.output
+    assert p.read_bytes() == original
+
+
+async def test_write_roundtrip_exact_bytes(ctx, tmp_path):
+    """write_file 字节保真：内容（含 CRLF）逐字节一致。"""
+    p = tmp_path / "rt.txt"
+    outcome = await run("write_file", create_default_registry(), {"file_path": "rt.txt", "content": "a\r\nb\n"}, ctx)
+    assert outcome.ok
+    assert p.read_bytes() == b"a\r\nb\n"
+
+
 async def test_edit_mismatch_hint_shows_real_content(ctx, tmp_path):
     """old_string 幻觉时，错误提示应带真实片段，帮助模型自我纠正。"""
     p = tmp_path / "code.py"
