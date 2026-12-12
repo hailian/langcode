@@ -109,6 +109,9 @@ class HooksConfig(BaseModel):
     enabled: bool = False
     timeout_ms: int = 60_000
     max_output_bytes: int = 32_768
+    # 同一事件内并发执行的 hook 上限（背压）：钩子多时防止大量子进程同时
+    # spawn 拖垮事件循环；串行语义下（单 hook）不受影响
+    max_concurrent_hooks: int = Field(default=4, ge=1, le=32)
     events: dict[str, list[HookMatcherGroup]] = Field(default_factory=dict)
 
     @pydantic.model_validator(mode="after")

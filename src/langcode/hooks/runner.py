@@ -53,12 +53,19 @@ class HookRunner:
         return self.config.events.get(event, []) if self.is_enabled() else []
 
     async def run_event(self, event: str, payload: dict[str, Any]) -> HookOutcome:
-        """按配置顺序执行某事件的全部 hook 组；任一阻断即返回。"""
+        """按配置顺序执行某事件的全部 hook 组；任一阻断即返回 blocked。
+
+        事件内各 hook 并发执行（受 max_concurrent_hooks 信号量背压）：
+        每个 hook 都是独立子进程、默认超时 60s，串行时钩子多时事件循环
+        延迟明显；并发把总延迟压到最慢的单个 hook，阻断语义保持（任一
+        hook 阻断即整体 blocked，后续 hook 结果不再采信）。
+        """
         outcome = HookOutcome()
         if event not in SUPPORTED_EVENTS:
             return outcome
         subject = str(payload.get(_EVENT_SUBJECT_KEYS.get(event, ""), ""))
         stdin_data = json.dumps({"event": event, "payload": payload}, ensure_ascii=False)
+        matched: list[HookDefinition] = []
         for group in self._groups(event):
             if group.matcher:
                 try:
@@ -67,10 +74,16 @@ class HookRunner:
                 except re.error:
                     outcome.failures.append(f"非法 matcher 正则: {group.matcher}")
                     continue
-            for hook in group.hooks:
+            matched.extend(group.hooks)
+        if not matched:
+            return outcome
+        sem = asyncio.Semaphore(self.config.max_concurrent_hooks)
+
+        async def _run(hook: HookDefinition) -> None:
+            async with sem:
                 await self._run_one(event, hook, stdin_data, outcome, subject)
-                if outcome.blocked:
-                    return outcome
+
+        await asyncio.gather(*[_run(hook) for hook in matched])
         return outcome
 
     async def _run_one(
