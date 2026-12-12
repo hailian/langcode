@@ -82,10 +82,19 @@ class SubagentRunner:
             compaction_config=self.compaction_config,
             system_prefix=profile.system_prompt,
         )
-        result = await child_graph.ainvoke(
-            {"messages": [HumanMessage(content=task)], "turns": 0},
-            config={"configurable": {"thread_id": child_session_id}},
-        )
+        try:
+            result = await child_graph.ainvoke(
+                {"messages": [HumanMessage(content=task)], "turns": 0},
+                config={"configurable": {"thread_id": child_session_id}},
+            )
+        finally:
+            # 子会话是临时的：最终文本已回传父会话，检查点数据不再复用，
+            # 运行结束即清理，防子线程数据在库中只增不减（长期使用膨胀）
+            if self.checkpointer is not None and hasattr(self.checkpointer, "adelete_thread"):
+                try:
+                    await self.checkpointer.adelete_thread(child_session_id)
+                except Exception:  # noqa: BLE001 —— 清理失败不影响子代理结果
+                    pass
         for message in reversed(result.get("messages", [])):
             if isinstance(message, AIMessage):
                 text = message.content if isinstance(message.content, str) else str(message.content)

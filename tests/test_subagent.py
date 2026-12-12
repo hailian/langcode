@@ -83,6 +83,28 @@ async def test_subagent_runner_isolated_run(parent_ctx, tmp_path):
     assert "子代理结论：general-purpose" in result
 
 
+async def test_subagent_cleanup_checks_thread_checkpoint(parent_ctx):
+    """子代理运行完成后清理其临时检查点线程（防子线程数据只增不减）。"""
+    from langgraph.checkpoint.memory import InMemorySaver
+
+    config = langcodeConfig(provider={"mock": True})
+    runner = SubagentRunner(
+        config=config,
+        registry=create_default_registry(),
+        approval_broker=None,
+        parent_mode="yolo",
+        checkpointer=InMemorySaver(),
+        model_factory=lambda profile: MockModel.reply("结论"),
+    )
+    profile = builtin_profiles()[0]
+    result = await runner.run(profile, "任务", parent_ctx)
+    assert result == "结论"
+    # 子代理线程已从检查点中移除（不残留临时子线程）
+    states = list(runner.checkpointer.list(None))
+    threads = {s.config["configurable"]["thread_id"] for s in states}
+    assert not threads, f"子代理检查点线程未清理: {threads}"
+
+
 async def test_task_tool_dispatch_via_ctx(tmp_path, parent_ctx):
     config = langcodeConfig(provider={"mock": True})
     registry = create_default_registry()

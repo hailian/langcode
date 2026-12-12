@@ -13,6 +13,7 @@
 
 ### Fixed
 
+- 子代理检查点线程只增不减：REPL task 派发把共享 checkpointer 传给子代理，每次派发写入一个独立 thread 的检查点数据，子会话是临时的（最终文本回传后无复用价值）却从不清理，长期使用 SQLite 库持续膨胀。现在 `SubagentRunner.run` 在子图运行结束后（成功或失败均经 finally）调用 `adelete_thread` 清理子线程（清理失败不影响子代理结果），`/sessions` 与检查点数不再随派发次数增长（`subagent/runner.py`）。
 - token 估算对非 OpenAI tokenizer 有偏差且不可校准：一律用 cl100k_base（或字符启发式），GLM/DeepSeek 实际分词不同，压缩阈值只是近似，触发过晚比过早更危险且无调节手段。现在 `compaction.estimate_scale`（默认 1.0）把估算值按系数缩放后参与触发判断与分块预算，覆盖 auto compact、`/compact` 与摘要分块；`langcode estimate-tokens --text <样本>` 可离线估算文本 token 数辅助校准（`agent/compaction.py`、`cli.py`）。
 - bash 继承完整环境变量导致凭据外泄：API key / token / secret 等以 `os.environ` 完整传入，用户批准的命令在 yolo/长期会话规则下可 `env` / `printenv` 读出密钥。现在按变量名剥离 `API_KEY` / `*_TOKEN` / `*_SECRET` / `*_PASSWORD` 等凭据类变量（只按名匹配，不误伤值中恰好含 token 的正常变量），工具描述同步告知模型（`tools/bash.py`）。
 - LLM 调用无重试：网络抖动/429/5xx 直接击穿本轮，REPL 虽存活但本轮工作丢失、模型无法自恢复。`provider.max_retries`（默认 3）透传进 ChatOpenAI，覆盖全部模型与压缩摘要模型（`llm/factory.py`）。
