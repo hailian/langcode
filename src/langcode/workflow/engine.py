@@ -177,7 +177,7 @@ class WorkflowEngine:
         workflow.validate_graph()
         result = WorkflowResult(workflow=workflow.name)
         values: dict[str, str] = {name: (spec.default or "") for name, spec in workflow.inputs.items()}
-        values.update({k: v for k, v in inputs.items() if v != ""})
+        values.update(inputs)  # 调用方显式传入的值（含空串）优先于默认值
 
         # 拓扑序执行：depends_on 真正决定先后（声明顺序只作同级稳定排序）
         order_index = {step_id: pos for pos, step_id in enumerate(workflow.topological_order())}

@@ -133,7 +133,12 @@ def _run(args: argparse.Namespace) -> int:
             print("错误: workflow 子命令需要 <name|path> [k=v ...]", file=sys.stderr)
             return 2
         name = args.extra_args[0]
-        inputs = dict(arg.split("=", 1) for arg in args.extra_args[1:] if "=" in arg)
+        extra = args.extra_args[1:]
+        bad = [arg for arg in extra if "=" not in arg]  # 缺 = 的参数显式报错，不再静默丢弃
+        if bad:
+            print(f"错误: workflow 参数需 k=v 形式，无效项: {', '.join(bad)}", file=sys.stderr)
+            return 2
+        inputs = dict(arg.split("=", 1) for arg in extra)
         app = REPLApp(config, working_dir=working_dir, verbose=args.verbose, headless=True)
         try:
             result = asyncio.run(app.run_workflow(name, inputs))

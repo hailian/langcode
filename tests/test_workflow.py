@@ -394,6 +394,34 @@ async def test_engine_agent_step_timeout(engine_env, monkeypatch):
     assert result.get("next") == "x"  # 超时不拖垮后续步骤
 
 
+async def test_engine_explicit_empty_input_overrides_default(engine_env):
+    """显式传入的空串覆盖默认值（此前 v != "" 静默丢弃，无法置空带默认值的 input）。"""
+    config, registry, profiles, tmp_path, ctx = engine_env
+    engine = WorkflowEngine(
+        config, registry, profiles, tmp_path,
+        model_factory=lambda p: MockModel.reply("done"),
+        approval_broker=AllowAllBroker(),
+    )
+    wf = WorkflowDef.model_validate({
+        "name": "t",
+        "inputs": {"target": {"default": "默认目录"}},
+        "steps": [{"id": "echo", "type": "command", "command": "printf '[%s]' {target}"}],
+    })
+    result = await engine.run(wf, {"target": ""}, ctx)
+    assert result.get("echo") == "[]"  # 空串生效，默认值被覆盖（此前会退回默认目录）
+
+
+def test_cli_workflow_input_requires_kv_form(tmp_path, monkeypatch, capsys):
+    """workflow 参数缺 = 的显式报错退出码 2，不再静默丢弃。"""
+    import langcode.config.loader as loader_mod
+    from langcode import cli
+
+    monkeypatch.setattr(loader_mod, "load_config", lambda cwd=None: langcodeConfig(provider={"mock": True}))
+    args = cli.build_parser().parse_args(["workflow", "demo", "target", "mode=fast"])
+    assert cli._run(args) == 2
+    assert "k=v 形式" in capsys.readouterr().err
+
+
 async def test_engine_unknown_agent_type(engine_env):
     config, registry, profiles, tmp_path, ctx = engine_env
     engine = WorkflowEngine(config, registry, profiles, tmp_path, model_factory=lambda p: MockModel.reply("x"))
