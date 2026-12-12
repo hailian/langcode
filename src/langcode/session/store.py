@@ -56,7 +56,9 @@ class SessionStore:
 
     @staticmethod
     def _now() -> str:
-        return datetime.datetime.now().isoformat(timespec="seconds")
+        # 毫秒精度：updated_at 精确到秒时，同一秒创建的两条会话在
+        # ORDER BY 下顺序不定，前缀查找「不唯一」判定可能误判
+        return datetime.datetime.now().isoformat(timespec="milliseconds")
 
     def create_session(self, session_id: str, title: str, working_dir: str, model: str) -> SessionRecord:
         now = self._now()
@@ -86,10 +88,16 @@ class SessionStore:
         return SessionRecord(**dict(row)) if row else None
 
     def find(self, id_prefix: str) -> SessionRecord | None:
-        """按前缀查找（REPL /resume ab12 短 id 便利性）。"""
+        """按前缀查找（REPL /resume ab12 短 id 便利性）。
+
+        LIKE 的 %/_ 是通配符：前缀含这些字符（如 ab_12）会被放大匹配，
+        先转义再拼模式，ESCAPE '\\' 保证原样匹配。
+        """
+        escaped = id_prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
         with self._lock:
             rows = self.conn.execute(
-                "SELECT * FROM sessions WHERE id LIKE ? ORDER BY updated_at DESC", (f"{id_prefix}%",)
+                "SELECT * FROM sessions WHERE id LIKE ? ESCAPE '\\' ORDER BY updated_at DESC",
+                (f"{escaped}%",),
             ).fetchall()
         if len(rows) != 1:
             return None

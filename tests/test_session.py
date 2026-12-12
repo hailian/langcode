@@ -32,6 +32,24 @@ def test_find_prefix_unique(tmp_path):
     store.close()
 
 
+def test_find_prefix_escapes_like_wildcards(tmp_path):
+    """前缀含 %/_ 时不被 LIKE 当通配符放大匹配（此前 ab_12 会匹配 abX12 等）。"""
+    store = SessionStore(tmp_path / "s2.sqlite3")
+    store.create_session("ab_1211", "下划线会话", "", "")
+    store.create_session("abX1212", "对照", "", "")
+    assert store.find("ab_12").id == "ab_1211"  # 原样匹配而非 abX1212
+    store.close()
+
+
+def test_updated_at_millisecond_precision(tmp_path):
+    """updated_at 毫秒精度：同秒两条会话 ORDER BY 顺序确定（不误判前缀不唯一）。"""
+    store = SessionStore(tmp_path / "s3.sqlite3")
+    first = store.create_session("aaaa0001", "先", "", "")
+    second = store.create_session("aaaa0002", "后", "", "")
+    assert first.updated_at < second.updated_at  # 毫秒级可区分
+    store.close()
+
+
 # ---- checkpointer 跨轮持久化 ----
 
 async def test_checkpointer_carries_history_across_runs(tmp_path):
