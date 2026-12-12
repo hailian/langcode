@@ -13,6 +13,7 @@
 
 ### Fixed
 
+- bash 继承完整环境变量导致凭据外泄：API key / token / secret 等以 `os.environ` 完整传入，用户批准的命令在 yolo/长期会话规则下可 `env` / `printenv` 读出密钥。现在按变量名剥离 `API_KEY` / `*_TOKEN` / `*_SECRET` / `*_PASSWORD` 等凭据类变量（只按名匹配，不误伤值中恰好含 token 的正常变量），工具描述同步告知模型（`tools/bash.py`）。
 - LLM 调用无重试：网络抖动/429/5xx 直接击穿本轮，REPL 虽存活但本轮工作丢失、模型无法自恢复。`provider.max_retries`（默认 3）透传进 ChatOpenAI，覆盖全部模型与压缩摘要模型（`llm/factory.py`）。
 - grep 纯 Python 实现在大仓库性能有限：整文件读入 + 单文件 2MB 跳过 + os.walk 全遍历，monorepo 场景明显偏慢。现在优先走系统 ripgrep（`rg --line-number --no-ignore` 多线程快路径，输出格式与纯 Python 版一致），rg 缺失或执行/解析失败时自动回退纯 Python（2MB 上限、噪音目录跳过等行为不变）（`tools/search.py`）。
 - auto compact 摘要请求可能自己撑爆窗口：`summarize_messages` 把全部旧消息拼成一个请求发出，压缩发生在上下文逼近上限时，这次摘要调用自身可能超窗报错且无重试。现在旧段超过单次预算（默认窗口 1/4，下限 8k token）时按 token 预算贪心分块、逐块摘要后让模型合成一份摘要（`_split_into_chunks` + `summarize_messages_chunked`）；小块直接单次摘要不发无谓合并调用；`/compact` 手动压缩同样走分块（`agent/compaction.py`、`repl/app.py`）。

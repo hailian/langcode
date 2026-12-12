@@ -24,6 +24,18 @@ class BashArgs(pydantic.BaseModel):
     )
 
 
+# 按名包含这些片段的环境变量不传给 bash：防 LLM 生成的命令在
+# yolo/已批准场景下外泄 API key 等凭据（README 已声明非安全沙箱，此为纵深防御）。
+# 只按名匹配：值过滤会误伤正常变量（如说明文字恰好含 token 的配置项）。
+_SENSITIVE_ENV_NAME_PATTERNS = ("API_KEY", "_TOKEN", "_SECRET", "_PASSWORD", "_PASSWD", "_CREDENTIAL", "SESSION_KEY")
+
+
+def _sanitized_env() -> dict[str, str]:
+    """剥离含凭据的环境变量后供 bash 使用。"""
+    return {key: value for key, value in os.environ.items()
+            if not any(pat in key.upper() for pat in _SENSITIVE_ENV_NAME_PATTERNS)}
+
+
 def _kill_process_tree(proc: asyncio.subprocess.Process) -> None:
     """按进程组整体 SIGKILL；非 POSIX 平台退化为直接 kill。"""
     if sys.platform == "win32" or not hasattr(os, "killpg"):
@@ -36,7 +48,7 @@ def _kill_process_tree(proc: asyncio.subprocess.Process) -> None:
 
 
 async def _run_bash(args: dict, ctx) -> str:
-    env = {**os.environ}
+    env = _sanitized_env()
     if sys.platform == "linux":
         # C.UTF-8 在 macOS/Windows 上通常不存在，只在 Linux 下固定 locale
         env.setdefault("LC_ALL", "C.UTF-8")
@@ -71,6 +83,8 @@ def bash_tool() -> ToolSpec:
             "在工作目录执行 shell 命令并返回 stdout/stderr 与退出码。"
             "适用于构建、测试、git 等任意命令；stdin 已接入 /dev/null，"
             "交互式命令会立即收到 EOF 退出，应避免依赖交互输入的命令。"
+            "注：API key / token / secret / password 类环境变量不会传入 bash，"
+            "命令若需要凭据请改用 read_file 读配置文件或显式传值。"
         ),
         handler=_run_bash,
         args_model=BashArgs,

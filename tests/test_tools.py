@@ -143,6 +143,18 @@ async def test_bash_failure_returns_ok_outcome_with_exit_code(ctx):
     assert outcome.ok is False or "exit code: 3" in outcome.output
 
 
+async def test_bash_strips_credential_env(monkeypatch, ctx, tmp_path):
+    """bash 不继承 API key/token/secret 类环境变量，防凭据外泄。"""
+    from langcode.tools import bash as bash_mod
+
+    monkeypatch.setenv("langcode_API_KEY", "sk-secret")
+    monkeypatch.setenv("HOME_TOKEN", "tok-secret")
+    monkeypatch.setenv("PLAIN_VAR", "keep-me")
+    env = bash_mod._sanitized_env()
+    assert "langcode_API_KEY" not in env and "HOME_TOKEN" not in env
+    assert env["PLAIN_VAR"] == "keep-me"
+
+
 async def test_glob_matches_recursively(ctx, tmp_path):
     (tmp_path / "src").mkdir()
     (tmp_path / "src" / "mod.py").write_text("x = 1\n", encoding="utf-8")
