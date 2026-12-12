@@ -101,6 +101,35 @@ def test_yolo_allows_non_critical(registry):
     assert service.check(_spec_of(registry, "bash"), {"command": "ls"}).decision == PermissionDecision.ALLOW
 
 
+def test_yolo_escalates_dangerous_bash_command(registry):
+    """危险 bash 命令升级 critical：命中默认模式即使 yolo 也必须确认。"""
+    service = PermissionService(PermissionConfig(), mode="yolo")
+    for command in ("rm -rf /", "sudo dd if=/dev/zero of=/dev/sda", "git push && reboot"):
+        result = service.check(_spec_of(registry, "bash"), {"command": command})
+        assert result.decision == PermissionDecision.ASK, command
+        assert "危险操作模式" in result.reason
+    # 普通构建命令不受影响
+    assert service.check(_spec_of(registry, "bash"), {"command": "rm -rf build/"}).decision == PermissionDecision.ALLOW
+    # yolo 之外的模式行为不变（build 本就 ask）
+    build_service = PermissionService(PermissionConfig(), mode="build")
+    assert build_service.check(_spec_of(registry, "bash"), {"command": "rm -rf /"}).decision == PermissionDecision.ASK
+
+
+def test_critical_bash_patterns_configurable(registry):
+    """危险命令模式可配置：空列表关闭升级，自定义列表按配置命中。"""
+    off = PermissionService(PermissionConfig(critical_bash_patterns=[]), mode="yolo")
+    assert off.check(_spec_of(registry, "bash"), {"command": "rm -rf /"}).decision == PermissionDecision.ALLOW
+    custom = PermissionService(PermissionConfig(critical_bash_patterns=["git push --force"]), mode="yolo")
+    assert custom.check(_spec_of(registry, "bash"), {"command": "git push --force"}).decision == PermissionDecision.ASK
+    assert custom.check(_spec_of(registry, "bash"), {"command": "rm -rf /"}).decision == PermissionDecision.ALLOW
+
+
+def test_deny_rule_beats_critical_bash(registry):
+    service = PermissionService(PermissionConfig(deny=["bash:*"]), mode="yolo")
+    result = service.check(_spec_of(registry, "bash"), {"command": "rm -rf /"})
+    assert result.decision == PermissionDecision.DENY
+
+
 def test_plan_mode_blocks_write_allows_read(registry):
     service = PermissionService(PermissionConfig(), mode="plan")
     assert service.check(_spec_of(registry, "bash"), {"command": "ls"}).decision == PermissionDecision.DENY

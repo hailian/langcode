@@ -35,6 +35,27 @@ class PermissionConfig(BaseModel):
     allow: list[str] = Field(default_factory=list)
     ask: list[str] = Field(default_factory=list)
     deny: list[str] = Field(default_factory=list)
+    # bash 命令命中这些子串（忽略大小写）时升级为 critical：always-ask 压过 yolo。
+    # 默认列表只收"不可逆/系统级"操作，日常构建测试命令不受影响。
+    critical_bash_patterns: list[str] = Field(
+        default_factory=lambda: [
+            "rm -rf /",
+            "rm -rf ~",
+            "rm -rf /*",
+            "mkfs.",
+            "dd if=",
+            "of=/dev/",
+            "> /dev/sd",
+            "chmod -R 777 /",
+            "shutdown",
+            "reboot",
+            "poweroff",
+            "halt",
+            "init 0",
+            "init 6",
+            ":(){ :|:& };:",
+        ]
+    )
 
 
 class CompactionConfig(BaseModel):

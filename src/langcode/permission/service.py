@@ -2,7 +2,7 @@
 
 判定顺序：
 1. 配置 deny 规则 → deny（最高优先，任何模式都无法放行）
-2. critical 风险工具 → ask（always-ask 门，压过 yolo）
+2. critical 风险工具 / bash 危险命令模式 → ask（always-ask 门，压过 yolo）
 3. yolo 模式 → allow
 4. plan 模式：非只读 → deny；只读 → allow（不进入后续规则）
 5. 配置 ask 规则 → ask
@@ -79,6 +79,21 @@ class PermissionService:
         self.mode = mode
         self.rules = PermissionRules(config.allow, config.ask, config.deny)
         self.session_rules = session_rules or SessionPermissionRules()
+        self.critical_bash_patterns = list(config.critical_bash_patterns)
+
+    def _critical_bash_hit(self, tool_name: str, args: dict[str, Any]) -> str | None:
+        """bash 命令命中危险模式（不可逆/系统级操作）时返回命中的模式串。
+
+        按子串匹配（忽略大小写），配置可覆盖默认列表；命中即升级为
+        critical always-ask，压过 yolo / allow 规则 / 会话放行。
+        """
+        if tool_name != "bash" or not self.critical_bash_patterns:
+            return None
+        command = str(args.get("command", "")).lower()
+        for pattern in self.critical_bash_patterns:
+            if pattern.lower() in command:
+                return pattern
+        return None
 
     def check(self, spec: ToolSpec, args: dict[str, Any], mode: PermissionMode | None = None) -> DecisionResult:
         mode = mode or self.mode
@@ -86,9 +101,15 @@ class PermissionService:
         deny_rule = self.rules.match_deny(spec.name, args)
         if deny_rule:
             return DecisionResult(PermissionDecision.DENY, f"命中 deny 规则: {deny_rule}", deny_rule)
-        # 2. critical 风险 → always-ask（压过 yolo）
+        # 2. critical：工具声明 critical，或 bash 命中危险命令模式（都压过 yolo）
         if spec.risk_level == RiskLevel.CRITICAL:
             return DecisionResult(PermissionDecision.ASK, f"{spec.name} 属 critical 风险，需要确认")
+        critical_hit = self._critical_bash_hit(spec.name, args)
+        if critical_hit:
+            return DecisionResult(
+                PermissionDecision.ASK,
+                f"bash 命令命中危险操作模式「{critical_hit}」，即使 yolo 也需要确认",
+            )
         # 3. yolo 直通
         if mode == "yolo":
             return DecisionResult(PermissionDecision.ALLOW, "yolo 模式放行")

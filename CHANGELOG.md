@@ -5,6 +5,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- 危险 bash 命令升级 critical：命中不可逆/系统级操作模式（`rm -rf /`、`dd` 写裸设备、`mkfs`、关机重启、fork 炸弹等，忽略大小写子串匹配）时即使 yolo 也强制确认。此前 CRITICAL 风险级别没有任何内置工具使用，yolo 的"critical 除外"防线为空；现经 `permission.critical_bash_patterns` 配置（默认列表可覆盖/清空），README yolo 行同步修正（`config/models.py`、`permission/service.py`）。
+
 ### Fixed
 
 - auto compact 触发时机不可靠：token 估算降级实现 `len//2` 对中文低估约 2~3 倍（中文实际约 1 token/字），且预算不含系统提示词——两者叠加可能让压缩触发过晚、直接撞上下文窗口上限。启发式改为 CJK 约 1 token/字 + 其他字符约 0.25 token/字，`call_model` 把系统提示词作为固定开销计入预算判断，注释与实现对齐（`agent/compaction.py`、`agent/graph.py`）。
