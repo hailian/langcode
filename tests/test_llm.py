@@ -36,6 +36,23 @@ def test_build_model_passes_cwd_to_key_resolution(monkeypatch, tmp_path):
     assert seen["cwd"] == tmp_path
 
 
+def test_build_model_passes_max_retries(monkeypatch):
+    """瞬时错误重试次数透传给 ChatOpenAI：流式长任务不被单次网络抖动击穿。"""
+    import langcode.llm.factory as factory
+
+    captured = {}
+
+    def fake_chatopenai(**kwargs):
+        captured.update(kwargs)
+        return object()
+
+    monkeypatch.setattr(factory, "resolve_api_key", lambda config, env=None, cwd=None: "k")
+    monkeypatch.setattr(factory, "ChatOpenAI", fake_chatopenai)
+    config = langcodeConfig(provider={"max_retries": 5})
+    factory.build_model(config)
+    assert captured["max_retries"] == 5
+
+
 def test_mock_model_steps_and_exhaustion():
     model = MockModel.from_steps(
         [AIMessage(content="", tool_calls=[{"name": "bash", "args": {"command": "ls"}, "id": "c1"}]),

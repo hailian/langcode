@@ -25,6 +25,8 @@ class ProviderConfig(BaseModel):
     temperature: float = 0.7
     max_tokens: int = 8192
     timeout_seconds: float = 300.0
+    # API 瞬时错误（429/5xx/连接失败）自动重试次数；0 关闭
+    max_retries: int = Field(default=3, ge=0, le=10)
     # 离线 mock 模型（测试用，无需 API key），等价环境变量 langcode_MOCK=1
     mock: bool = False
 

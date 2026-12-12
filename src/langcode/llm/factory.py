@@ -34,4 +34,6 @@ def build_model(config: langcodeConfig, cwd: Path | None = None) -> BaseChatMode
         max_tokens=config.provider.max_tokens,
         timeout=config.provider.timeout_seconds,
         streaming=True,
+        # 瞬时错误（429/5xx/连接失败）自动重试：流式长任务被单个网络抖动击穿整轮不可取
+        max_retries=config.provider.max_retries,
     )
