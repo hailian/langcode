@@ -25,13 +25,22 @@ SUMMARY_PROMPT = """\
 直接输出摘要正文，不要客套。"""
 
 
-def estimate_tokens(text: str) -> int:
+def estimate_tokens(text: str, scale: float = 1.0) -> int:
     """单段文本 token 估算；tiktoken 缺省时用字符启发式。
 
     启发式与常见 tokenizer 的量级对齐：CJK 字符约 1 token/字，
     其他字符（拉丁/空白/标点）约 0.25 token/字（4 字符 ≈ 1 token）。
     旧实现 len//2 对中文低估约 2~3 倍，会导致 auto compact 触发过晚、撞上窗口上限。
+    scale 为校准系数（估算值 × scale ≈ 实际 token 数），供非 OpenAI
+    tokenizer 场景校准；默认 1.0。
     """
+    if scale != 1.0:
+        base = _estimate_raw(text)
+        return max(1, round(base * scale))
+    return _estimate_raw(text)
+
+
+def _estimate_raw(text: str) -> int:
     try:
         import tiktoken
 
@@ -55,17 +64,17 @@ def _heuristic_tokens(text: str) -> int:
     return cjk + (other + 3) // 4
 
 
-def _message_tokens(message: BaseMessage) -> int:
+def _message_tokens(message: BaseMessage, scale: float = 1.0) -> int:
     content = message.content if isinstance(message.content, str) else str(message.content)
-    total = estimate_tokens(content)
+    total = estimate_tokens(content, scale)
     for call in getattr(message, "tool_calls", None) or []:
-        total += estimate_tokens(str(call.get("args", "")))
+        total += estimate_tokens(str(call.get("args", "")), scale)
     return total
 
 
-def count_message_tokens(messages: list[BaseMessage]) -> int:
+def count_message_tokens(messages: list[BaseMessage], scale: float = 1.0) -> int:
     """整段消息列表的 token 估算（含 tool_calls 参数与分片缓冲）。"""
-    return sum(_message_tokens(m) for m in messages) + 64
+    return sum(_message_tokens(m, scale) for m in messages) + 64
 
 
 def should_auto_compact(messages: list[BaseMessage], config: CompactionConfig, overhead_tokens: int = 0) -> bool:
@@ -73,11 +82,13 @@ def should_auto_compact(messages: list[BaseMessage], config: CompactionConfig, o
 
     overhead_tokens 计入系统提示词等不随消息持久化、但每次请求都会
     占用窗口的内容，避免预算虚高、压缩触发过晚。
+    scale 校准系数（估算值 × scale ≈ 实际 token 数）来自 compaction.estimate_scale。
     """
     if not config.enabled:
         return False
+    scale = config.estimate_scale
     budget = config.context_window_tokens - config.buffer_tokens - config.reserve_output_tokens - overhead_tokens
-    return count_message_tokens(messages) > budget
+    return count_message_tokens(messages, scale) > budget
 
 
 def microcompact_view(messages: list[BaseMessage], keep_recent: int) -> list[BaseMessage]:
@@ -128,13 +139,13 @@ async def summarize_messages(model: BaseChatModel, old_messages: list[BaseMessag
     return AIMessage(content=f"[上下文摘要，此前 {len(old_messages)} 条消息已压缩]\n{text}")
 
 
-def _split_into_chunks(messages: list[BaseMessage], budget_tokens: int) -> list[list[BaseMessage]]:
+def _split_into_chunks(messages: list[BaseMessage], budget_tokens: int, scale: float = 1.0) -> list[list[BaseMessage]]:
     """按 token 预算贪心切块（单条超预算的消息单独成块，避免单次摘要请求超窗）。"""
     chunks: list[list[BaseMessage]] = []
     current: list[BaseMessage] = []
     tokens = 0
     for message in messages:
-        size = _message_tokens(message)
+        size = _message_tokens(message, scale)
         if current and tokens + size > budget_tokens:
             chunks.append(current)
             current, tokens = [], 0
@@ -149,15 +160,16 @@ async def summarize_messages_chunked(
     model: BaseChatModel,
     old_messages: list[BaseMessage],
     chunk_budget_tokens: int = 24_000,
+    scale: float = 1.0,
 ) -> AIMessage:
     """分块摘要 + 合并：旧段超过单次预算时逐块摘要，再让模型把块摘要合成一份。
 
-    单次请求始终携带不超过 chunk_budget_tokens 的转写文本，避免"为减压而发的
-    摘要请求自己超窗"；小块直接单次摘要，不发无谓的合并调用。
+    单次请求始终携带不超过 chunk_budget_tokens（已按 scale 校准）的转写文本，
+    避免"为减压而发的摘要请求自己超窗"；小块直接单次摘要，不发无谓的合并调用。
     """
-    if count_message_tokens(old_messages) <= chunk_budget_tokens:
+    if count_message_tokens(old_messages, scale) <= chunk_budget_tokens:
         return await summarize_messages(model, old_messages)
-    chunks = _split_into_chunks(old_messages, chunk_budget_tokens)
+    chunks = _split_into_chunks(old_messages, chunk_budget_tokens, scale)
     if len(chunks) == 1:
         return await summarize_messages(model, old_messages)
     partials: list[AIMessage] = []
@@ -191,7 +203,9 @@ async def apply_auto_compact(
         return None
     # 摘要请求按窗口比例分预算，防止压缩请求自身撑爆上下文
     chunk_budget = max(config.context_window_tokens // 4, 8_000)
-    summary = await summarize_messages_chunked(model, old, chunk_budget_tokens=chunk_budget)
+    summary = await summarize_messages_chunked(
+        model, old, chunk_budget_tokens=chunk_budget, scale=config.estimate_scale
+    )
     return {"messages": [*[RemoveMessage(id=m.id) for m in old if m.id], summary]}
 
 

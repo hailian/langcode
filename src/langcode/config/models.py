@@ -72,6 +72,10 @@ class CompactionConfig(BaseModel):
     keep_recent_messages: int = 6
     # 压缩摘要独立模型名（生产可配更便宜的模型）；None 复用主模型
     model: str | None = None
+    # token 估算校准系数：估算值 × 该系数 ≈ 实际 token 数。
+    # cl100k_base（OpenAI）与 GLM/DeepSeek 分词不同；调大更保守（提前压缩），
+    # 调小更激进。`langcode estimate-tokens --text <样本>` 可用真实文本校准。
+    estimate_scale: float = Field(default=1.0, gt=0)
 
 
 class SessionConfig(BaseModel):

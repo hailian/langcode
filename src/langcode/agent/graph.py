@@ -79,7 +79,7 @@ def build_agent_graph(
         # 系统提示词每次请求都占窗口但不随消息持久化，作为固定开销计入触发判断
         compact_delta: dict[str, Any] | None = None
         if compaction_config is not None:
-            overhead = estimate_tokens(system.content)
+            overhead = estimate_tokens(system.content, compaction_config.estimate_scale)
             compact_delta = await apply_auto_compact(
                 compaction_model, messages, compaction_config, overhead_tokens=overhead
             )

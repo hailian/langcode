@@ -58,8 +58,15 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "command",
         nargs="?",
-        choices=["sessions", "workflow"],
-        help="子命令：sessions 列出历史会话；workflow <name|path> [k=v ...] 运行工作流",
+        choices=["sessions", "workflow", "estimate-tokens"],
+        help="子命令：sessions 列出历史会话；workflow <name|path> [k=v ...] 运行工作流；"
+        "estimate-tokens --text <sample> 离线估算 token 数（校准 compaction.estimate_scale 用）",
+    )
+    parser.add_argument(
+        "--text",
+        dest="text",
+        metavar="SAMPLE",
+        help="estimate-tokens 的文本样本（stdin 可用 -）",
     )
     parser.add_argument(
         "extra_args",
@@ -78,6 +85,20 @@ def _run(args: argparse.Namespace) -> int:
     if args.permission_mode:
         config.permission.mode = args.permission_mode  # pydantic v2 默认可变，直接覆盖 CLI 优先级
     working_dir = Path(args.cwd) if args.cwd else Path.cwd()
+
+    if args.command == "estimate-tokens":
+        from langcode.agent.compaction import estimate_tokens
+
+        text = args.text
+        if text == "-":
+            text = sys.stdin.read()
+        if not text:
+            print("错误: estimate-tokens 需要 --text <样本>（或 - 读 stdin）", file=sys.stderr)
+            return 2
+        tokens = estimate_tokens(text)
+        print(f"估算 token 数: {tokens}")
+        print("提示：若实际分词与该估算偏差大，可设 compaction.estimate_scale 校准（估算值 × scale ≈ 实际）")
+        return 0
 
     if args.command == "sessions":
         store = SessionStore()

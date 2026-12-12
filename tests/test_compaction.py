@@ -157,6 +157,30 @@ async def test_summarize_messages_chunked_single_chunk_short_circuits():
     assert model._cursor == 1
 
 
+async def test_should_auto_compact_respects_estimate_scale():
+    """estimate_scale 校准：scale 影响触发阈值（高 scale 提前压缩）。"""
+    from langcode.agent.compaction import count_message_tokens
+
+    # 用与真实分词差异明显的混合文本：400 条 BPE 编码效率高，堆量到数千 token
+    text = " ".join(f"line {i} of the transcript " for i in range(400))
+    messages = [HumanMessage(content=text)]
+    base = count_message_tokens(messages)
+    assert base > 1000, "测试样本需足够长，验证 scale 生效"  # 确保估算基数足够大
+    tight = CompactionConfig(
+        context_window_tokens=base * 2, buffer_tokens=10, reserve_output_tokens=5
+    )
+    # scale 1.0：估算 ≈ base < base*2-15 预算 → 不压缩
+    assert not should_auto_compact(messages, tight, overhead_tokens=0)
+    # scale 3.0：估算 × 3 > 预算 → 压缩
+    assert should_auto_compact(
+        messages, tight.model_copy(update={"estimate_scale": 3.0}), overhead_tokens=0
+    )
+    # scale 0.5：估算减半，更不可能触发
+    assert not should_auto_compact(
+        messages, tight.model_copy(update={"estimate_scale": 0.5}), overhead_tokens=0
+    )
+
+
 async def test_graph_auto_compact_integration():
     """工具结果撑爆小窗口时，第二次 call_model 收到摘要视图。"""
     from pathlib import Path
