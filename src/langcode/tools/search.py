@@ -1,14 +1,17 @@
 """搜索工具：glob（路径匹配）与 grep（内容搜索）。
 
-grep 为纯 Python 实现（无 ripgrep 依赖）：整文件读入、单文件 2MB 上限，
-在小中型仓库可用性良好；超大仓库性能有限，属已知取舍。
+grep 优先走系统 ripgrep（rg，存在且版本可用时的主路径，多线程、大仓库快一个
+数量级），rg 缺失或执行失败时回退纯 Python 实现（无 ripgrep 依赖）：整文件
+读入、单文件 2MB 上限，小中型仓库可用；超大仓库性能有限，属已知取舍。
 """
 
 from __future__ import annotations
 
+import asyncio
 import fnmatch
 import os
 import re
+import shutil
 from pathlib import Path
 
 import pydantic
@@ -18,6 +21,32 @@ from langcode.tools.base import RiskLevel, SideEffectScope, ToolContext, ToolSpe
 # 搜索时跳过的目录
 SKIP_DIRS = {".git", "__pycache__", "node_modules", ".venv", "venv", ".ruff_cache", ".pytest_cache", "dist", "build", ".zcode"}
 SKIP_FILES = {".DS_Store"}
+
+# rg 可用性探测结果缓存（进程内一次；同步 subprocess.run，探测仅一次、耗时可忽略）
+_RG_INFO: tuple[bool, str] | None = None
+
+
+def _rg_available() -> tuple[bool, str]:
+    """探测 ripgrep：存在且 --version 可解析。返回 (可用, 版本或原因)。"""
+    global _RG_INFO
+    if _RG_INFO is not None:
+        return _RG_INFO
+    exe = shutil.which("rg")
+    if exe is None:
+        _RG_INFO = (False, "系统未安装 ripgrep（rg）")
+        return _RG_INFO
+    try:
+        import subprocess
+
+        proc = subprocess.run(
+            [exe, "--version"], capture_output=True, text=True, timeout=5, check=False,
+        )
+        version = proc.stdout.splitlines()[0] if proc.stdout else ""
+    except Exception:  # noqa: BLE001 —— 探测失败一律回退纯 Python
+        _RG_INFO = (False, "ripgrep 探测失败")
+        return _RG_INFO
+    _RG_INFO = (bool(version), version or "ripgrep 探测失败")
+    return _RG_INFO
 
 
 class GlobArgs(pydantic.BaseModel):
@@ -68,10 +97,46 @@ def _iter_files(root: Path, glob_filter: str | None):
             yield Path(dirpath) / name
 
 
-async def _run_grep(args: dict, ctx: ToolContext) -> str:
-    root = Path(args["path"]) if args.get("path") else ctx.working_dir
-    if not root.is_absolute():
-        root = ctx.working_dir / root
+async def _grep_with_ripgrep(
+    root: Path,
+    pattern: str,
+    glob_filter: str | None,
+    case_insensitive: bool,
+    max_results: int,
+) -> str:
+    """rg 快路径：多线程、大仓库快一个数量级；输出与纯 Python 版相同的 文件:行号: 内容格式。"""
+    cmd: list[str] = [
+        "rg", "--line-number", "--with-filename", "--no-ignore", "--hidden",
+        "--max-count", str(max_results), "-e", pattern, str(root),
+    ]
+    if case_insensitive:
+        cmd.append("-i")
+    if glob_filter:
+        cmd += ["--glob", glob_filter]
+    for skip in SKIP_DIRS:
+        cmd += ["--glob", f"!{skip}"]
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout, _stderr = await asyncio.wait_for(proc.communicate(), timeout=60)
+    except (asyncio.TimeoutError, OSError) as exc:
+        raise RuntimeError(f"ripgrep 执行失败: {exc}") from exc
+    if proc.returncode == 2:
+        # rg 对非法正则等错误返回 2：回退纯 Python 走统一错误通道
+        raise RuntimeError("ripgrep 解析失败")
+    lines = [line.strip()[:300] for line in stdout.decode(errors="replace").splitlines()]
+    if not lines:
+        return f"无匹配: {pattern}"
+    if len(lines) > max_results:
+        lines = lines[:max_results] + ["…[结果已达上限，请缩小搜索范围]"]
+    return "\n".join(lines)
+
+
+async def _grep_python(args: dict, root: Path, ctx: ToolContext) -> str:
+    """纯 Python 回退：无 ripgrep 依赖，整文件读入、单文件 2MB 上限。"""
     flags = re.IGNORECASE if args["case_insensitive"] else 0
     try:
         regex = re.compile(args["pattern"], flags)
@@ -94,6 +159,21 @@ async def _run_grep(args: dict, ctx: ToolContext) -> str:
                     lines_out.append("…[结果已达上限，请缩小搜索范围]")
                     return "\n".join(lines_out)
     return "\n".join(lines_out) if lines_out else f"无匹配: {args['pattern']}"
+
+
+async def _run_grep(args: dict, ctx: ToolContext) -> str:
+    root = Path(args["path"]) if args.get("path") else ctx.working_dir
+    if not root.is_absolute():
+        root = ctx.working_dir / root
+    rg_ok, _reason = _rg_available()
+    if rg_ok:
+        try:
+            return await _grep_with_ripgrep(
+                root, args["pattern"], args.get("glob"), args["case_insensitive"], args["max_results"]
+            )
+        except (RuntimeError, OSError):
+            pass  # rg 失败（非法正则/执行错误）回退纯 Python，错误走统一通道
+    return await _grep_python(args, root, ctx)
 
 
 def glob_tool() -> ToolSpec:

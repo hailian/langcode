@@ -165,6 +165,51 @@ async def test_grep_invalid_regex(ctx):
     assert not outcome.ok and "非法正则" in outcome.output
 
 
+async def test_grep_uses_ripgrep_when_available(ctx, tmp_path, monkeypatch):
+    """rg 存在时走快路径：输出即 rg 的 文件:行号: 内容。"""
+    from langcode.tools import search as search_mod
+
+    fake_rg_dir = tmp_path / "fakebin"
+    fake_rg_dir.mkdir()
+    rg_script = fake_rg_dir / "rg"
+    rg_script.write_text(
+        "#!/bin/sh\n"
+        'case "$1" in --version) echo "ripgrep 14.0.0 (fake)"; exit 0;;\n'
+        '*) echo "src/code.py:2: rg-matched-42"; exit 0;;\n'
+        "esac\n",
+        encoding="utf-8",
+    )
+    rg_script.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{fake_rg_dir}{__import__('os').pathsep}{__import__('os').environ['PATH']}")
+    search_mod._RG_INFO = None  # 清缓存强制重新探测
+    try:
+        outcome = await run("grep", create_default_registry(), {"pattern": "42"}, ctx)
+        assert outcome.ok and "src/code.py:2: rg-matched-42" in outcome.output
+        assert search_mod._RG_INFO[0] is True
+    finally:
+        search_mod._RG_INFO = None
+        monkeypatch.undo()
+
+
+async def test_grep_falls_back_to_python(ctx, tmp_path, monkeypatch):
+    """rg 缺失/探测失败时回退纯 Python：大文件跳过、噪音目录跳过、结果格式一致。"""
+    from langcode.tools import search as search_mod
+
+    monkeypatch.setattr(search_mod.shutil, "which", lambda _name: None)
+    search_mod._RG_INFO = None
+    (tmp_path / "node_modules").mkdir()
+    (tmp_path / "node_modules" / "junk.js").write_text("rm noise\n", encoding="utf-8")
+    (tmp_path / "big.py").write_text("x" * 2 * 1024 * 1024 + "\nmatch_here\n", encoding="utf-8")
+    (tmp_path / "code.py").write_text("def main():\n    return 42\n", encoding="utf-8")
+    try:
+        outcome = await run("grep", create_default_registry(), {"pattern": "42"}, ctx)
+        assert outcome.ok and "code.py:2: return 42" in outcome.output
+        assert "noise" not in outcome.output  # node_modules 被跳过
+        assert "big.py" not in outcome.output  # 超过 2MB 的文件被跳过
+    finally:
+        search_mod._RG_INFO = None
+
+
 async def test_todo_write_and_read_roundtrip(ctx):
     todo_write = ToolRegistry()
     todo_write.register(todo_write_tool())

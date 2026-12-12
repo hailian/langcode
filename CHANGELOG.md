@@ -13,6 +13,7 @@
 
 ### Fixed
 
+- grep 纯 Python 实现在大仓库性能有限：整文件读入 + 单文件 2MB 跳过 + os.walk 全遍历，monorepo 场景明显偏慢。现在优先走系统 ripgrep（`rg --line-number --no-ignore` 多线程快路径，输出格式与纯 Python 版一致），rg 缺失或执行/解析失败时自动回退纯 Python（2MB 上限、噪音目录跳过等行为不变）（`tools/search.py`）。
 - auto compact 摘要请求可能自己撑爆窗口：`summarize_messages` 把全部旧消息拼成一个请求发出，压缩发生在上下文逼近上限时，这次摘要调用自身可能超窗报错且无重试。现在旧段超过单次预算（默认窗口 1/4，下限 8k token）时按 token 预算贪心分块、逐块摘要后让模型合成一份摘要（`_split_into_chunks` + `summarize_messages_chunked`）；小块直接单次摘要不发无谓合并调用；`/compact` 手动压缩同样走分块（`agent/compaction.py`、`repl/app.py`）。
 - webfetch DNS 钉死全局互斥锁使并发抓取串行：请求期间替换模块级 `socket.getaddrinfo` 并持模块锁全程，并发 webfetch 被强制排队、形同虚设。改为进程级 pin 注册表——shim 一次性安装常驻，不同主机各自登记/注销已校验的 pin（互斥只覆盖注册表读写瞬间），并发互不阻塞（`tools/webfetch.py`）。
 - workflow 模板插值无长度控制：`render_template` 把前序步骤输出全文注入后续 prompt（scan→review→report 级联放大），可能撑爆模型窗口且不受 auto compact 保护（压缩只作用于会话消息）。新增 `build_interp_values`：inputs/前序输出/fan-out item 注入前逐值裁剪到 20,000 字符并附加截断提示（`workflow/engine.py`）。
