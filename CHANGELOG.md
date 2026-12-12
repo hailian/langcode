@@ -13,6 +13,7 @@
 
 ### Fixed
 
+- 异步路径上的同步 SQLite：REPL 事件循环内直接调用 `SessionStore`（同步 sqlite3）会阻塞主线程。异步热路径（建会话、改标题、删会话）改为 `asyncio.to_thread` 执行；连接以 `check_same_thread=False` 打开并加锁串行化，同步调用入口（CLI 子命令、slash 列表）不受影响（`repl/app.py`、`session/store.py`）。
 - 打包元数据脆弱：`license = "MIT"`（PEP 639 SPDX 字符串）需要 setuptools>=77 才能构建，而 build-system 只声明 `>=68`，旧构建环境会直接失败；build 要求提升为 `setuptools>=77` 并注明原因（`pyproject.toml`）。
 - glob 200 条匹配上限静默截断无提示，模型会误以为结果完整；截断时附加说明行引导缩小范围；grep 模块文档补充"纯 Python 实现、超大仓库性能有限"的已知取舍说明（`tools/search.py`）。
 - 系统提示词平台信息硬编码"linux"：在 macOS/Windows 上会向模型报告错误的平台、影响命令建议；改为 `platform.system()`/`platform.machine()` 实时取值（`agent/prompts.py`；bash 工具的 `LC_ALL` 平台限定已在 bash 隔离提交中处理）。

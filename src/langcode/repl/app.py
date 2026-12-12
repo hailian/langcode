@@ -143,8 +143,11 @@ class REPLApp:
         self.checkpointer = AsyncSqliteSaver(self._db)
         await self.checkpointer.setup()
         self._db = getattr(self.checkpointer, "conn", self._db)
-        if self.store.get(self.ctx.session_id) is None:
-            self.store.create_session(
+        # SessionStore 是同步 sqlite3：在 async 事件循环内经 to_thread 执行，避免阻塞
+        exists = await asyncio.to_thread(self.store.get, self.ctx.session_id)
+        if exists is None:
+            await asyncio.to_thread(
+                self.store.create_session,
                 self.ctx.session_id,
                 "新会话",
                 str(self.working_dir),
@@ -218,11 +221,11 @@ class REPLApp:
                 )
             )
 
-    def _maybe_title_session(self, prompt: str) -> None:
-        """首个用户输入作为会话标题（截断 40 字符）。"""
-        if self._fresh_session and self.store.get(self.ctx.session_id) is not None:
+    async def _maybe_title_session(self, prompt: str) -> None:
+        """首个用户输入作为会话标题（截断 40 字符）。同步 sqlite 经 to_thread 执行。"""
+        if self._fresh_session and await asyncio.to_thread(self.store.get, self.ctx.session_id) is not None:
             title = prompt[:40]
-            self.store.touch(self.ctx.session_id, title=title)
+            await asyncio.to_thread(self.store.touch, self.ctx.session_id, title)
             self._fresh_session = False
 
     async def aclose(self) -> None:
@@ -293,7 +296,7 @@ class REPLApp:
                 await delete_thread_data(db_path, record.id)
             except Exception as exc:  # noqa: BLE001
                 self.renderer.info(f"检查点数据清理失败（元数据仍会删除）: {exc}")
-        self.store.delete(record.id)
+        await asyncio.to_thread(self.store.delete, record.id)
         self.renderer.info(f"已删除会话 {record.id[:8]}: {record.title}")
         if record.id == self.ctx.session_id:
             self.new_session()
@@ -539,7 +542,7 @@ class REPLApp:
                     finally:
                         self._pending_async = None
                 return None
-        self._maybe_title_session(stripped)
+        await self._maybe_title_session(stripped)
         history = None if self.checkpointer is not None else self.history
         try:
             final = await self.runner.run(stripped, self.build_callbacks(), history=history)
