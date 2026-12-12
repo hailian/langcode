@@ -12,6 +12,7 @@
 
 ### Fixed
 
+- CLI `sessions` 子命令硬编码默认库路径：`SessionStore()` 与 `delete_thread_data(None, …)` 均无视 `session.store_path` 配置——自定义存储时 CLI 列表/删除与 REPL 操作两套库，`sessions rm` 可能删错目标。现在与 REPL 同源：配置的 store_path 透传给元数据存储与检查点清理（缺省仍回落 `~/.langcode/state/`）。补回归测试：配置路径同时透传两处（`cli.py`、`tests/test_session.py`）。
 - MCP JSON schema → pydantic 转换过浅：只映射顶层原始类型——嵌套 object 塌缩成 dict、array 丢元素类型；「required 但带 default」被降级为 `类型 | None`，下发模型的参数 schema 失真（模型可合法传 null）。现在 `_annotation_of` 递归展开：嵌套 object 生成嵌套 pydantic 模型（内部必填/类型语义保留）、array 递归取元素类型；required+default 保留真实类型与默认值；无 properties 的 object 与无法表达的组合类型（anyOf 等）仍回退 dict/str 保守处理。补嵌套/数组/必填默认值回归测试（`mcp_client.py`、`tests/test_mcp.py`）。
 - Esc 监听实现两处瑕疵：① `_esc_watch` 函数内 `import termios/tty` 在 Windows（无 termios）抛 ImportError，且 watcher task 从未被 await——异常悬空，每回合刷「Task exception was never retrieved」、Esc 静默失效无降级提示；现在捕获 ImportError 静默降级为不监听。② 回合结束时 watcher 只被置 None、不 cancel/await——其 finally 的终端规范模式恢复（TCSADRAIN）可与下一轮 prompt_toolkit 的 raw 模式设置竞争，回合开始时的旧 attrs 覆盖 prompt_toolkit 终端状态，行编辑可能错乱；现在 `_run_turn` 收场时 cancel+await 监听器，确保终端恢复先于下一次 prompt（轮询间隔 50ms，等待上限约一个周期）。主循环 finally 的重复清理随之简化。补无 termios 降级回归测试（`repl/app.py`、`tests/test_repl.py`）。
 - task 工具元数据低估风险 + 并行子代理竞态：`risk_level=LOW`/`side_effect_scope=SESSION` 按「只是转发 prompt」标注，但子代理继承父权限模式、可跑 bash 与写文件（能力上限是 SYSTEM 级）；`concurrent_safe=True` 使同批多个 task 并行 gather——并行子代理写同一工作区无互斥。现在按保守上限声明：`HIGH` + `SYSTEM` + `concurrent_safe=False`（同批 task 串行，消除同工作区竞态；并行探索走 workflow fan-out，其各带信号量与串行审批通道）。权限判定行为不变（task 本就因 read_only=False 在 build/edit 下确认）。改注释说明口径（`tools/task.py`）。

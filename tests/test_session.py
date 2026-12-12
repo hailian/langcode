@@ -332,7 +332,7 @@ def test_cli_sessions_rm_deletes_session(monkeypatch, tmp_path, capsys):
     store = SessionStore(tmp_path / "rm.sqlite3")
     store.create_session("del12345", "待删", "/tmp", "glm-4.7")
     store.create_session("keep9999", "保留", "/tmp", "glm-4.7")
-    monkeypatch.setattr("langcode.session.store.SessionStore", lambda: store)
+    monkeypatch.setattr("langcode.session.store.SessionStore", lambda path=None: store)
 
     deleted_threads: list[str] = []
 
@@ -352,6 +352,47 @@ def test_cli_sessions_rm_deletes_session(monkeypatch, tmp_path, capsys):
     # 前缀不存在的会话报错退出码 2
     args_bad = cli.build_parser().parse_args(["sessions", "rm", "zzzz"])
     assert cli._run(args_bad) == 2
+    store.close()
+
+
+def test_cli_sessions_uses_configured_store_path(monkeypatch, tmp_path, capsys):
+    """CLI sessions 与 REPL 同源：session.store_path 配置透传给 SessionStore 与检查点清理
+    （此前硬编码默认路径，自定义存储时 rm 可能删错目标）。"""
+    import langcode.config.loader as loader_mod
+    import langcode.session.store as session_store_mod
+    from langcode import cli
+    from langcode.config.models import langcodeConfig
+
+    custom = tmp_path / "custom.sqlite3"
+    store = SessionStore(custom)
+    store.create_session("abc12345", "t", "/tmp", "m")
+
+    seen: list = []
+
+    def fake_session_store(path=None):
+        seen.append(path)
+        return store
+
+    def fake_load_config(cwd=None):
+        return langcodeConfig(provider={"mock": True}, session={"store_path": str(custom)})
+
+    async def fake_delete(db_path, thread_id):
+        seen.append(db_path)
+        return True
+
+    monkeypatch.setattr(loader_mod, "load_config", fake_load_config)
+    monkeypatch.setattr(session_store_mod, "SessionStore", fake_session_store)
+    monkeypatch.setattr(session_store_mod, "delete_thread_data", fake_delete)
+
+    args = cli.build_parser().parse_args(["sessions"])
+    assert cli._run(args) == 0
+    assert seen == [custom]  # 元数据存储用配置路径
+    assert "abc12345" in capsys.readouterr().out
+
+    # rm 场景：检查点清理与元数据删除同样走配置路径
+    args_rm = cli.build_parser().parse_args(["sessions", "rm", "abc12345"])
+    assert cli._run(args_rm) == 0
+    assert seen == [custom, custom, custom]
     store.close()
 
 

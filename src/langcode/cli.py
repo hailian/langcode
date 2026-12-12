@@ -101,7 +101,10 @@ def _run(args: argparse.Namespace) -> int:
         return 0
 
     if args.command == "sessions":
-        store = SessionStore()
+        # 存储路径与 REPL 同源（config.session.store_path，缺省 ~/.langcode/state/）：
+        # 自定义存储时 CLI 列表/删除与 REPL 操作同一套库
+        meta_path = Path(config.session.store_path) if config.session.store_path else None
+        store = SessionStore(meta_path)
         # sessions rm <id 前缀>：删除会话（检查点数据 + 元数据）
         if args.extra_args and args.extra_args[0] in ("rm", "delete"):
             if len(args.extra_args) < 2:
@@ -114,7 +117,7 @@ def _run(args: argparse.Namespace) -> int:
                 return 2
             from langcode.session.store import delete_thread_data
 
-            asyncio.run(delete_thread_data(None, record.id))
+            asyncio.run(delete_thread_data(meta_path, record.id))
             store.delete(record.id)
             print(f"已删除会话 {record.id[:8]}: {record.title}")
             return 0
