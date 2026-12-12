@@ -46,15 +46,29 @@ def test_validate_graph_rules():
         ])
     )
     wf.validate_graph()  # 不抛
-    # 依赖只能向前
-    wf_bad = WorkflowDef.model_validate(
+    # depends_on 可引用任意已声明步骤（拓扑执行），后向声明合法
+    wf_back = WorkflowDef.model_validate(
         _wf_dict([
-            {"id": "a", "type": "agent", "prompt": "p", "depends_on": ["b"]},
+            {"id": "a", "type": "agent", "prompt": "{b}", "depends_on": ["b"]},
             {"id": "b", "type": "agent", "prompt": "q"},
         ])
     )
+    wf_back.validate_graph()  # 不抛
+    # 依赖成环在加载期报错
+    wf_cycle = WorkflowDef.model_validate(
+        _wf_dict([
+            {"id": "a", "type": "agent", "prompt": "p", "depends_on": ["b"]},
+            {"id": "b", "type": "agent", "prompt": "q", "depends_on": ["a"]},
+        ])
+    )
+    with pytest.raises(ValueError, match="成环"):
+        wf_cycle.validate_graph()
+    # depends_on 引用不存在的步骤
+    wf_ghost = WorkflowDef.model_validate(
+        _wf_dict([{"id": "a", "type": "agent", "prompt": "p", "depends_on": ["ghost"]}])
+    )
     with pytest.raises(ValueError, match="depends_on"):
-        wf_bad.validate_graph()
+        wf_ghost.validate_graph()
     # parallel_for 引用合法性
     wf_p = WorkflowDef.model_validate(
         _wf_dict([
@@ -74,6 +88,38 @@ def test_validate_graph_rules():
     )
     with pytest.raises(ValueError, match="output_step"):
         wf_out.validate_graph()
+
+
+def test_topological_order_prefers_dependencies_over_declaration():
+    """拓扑序：依赖先于依赖者执行，同级保持声明顺序。"""
+    wf = WorkflowDef.model_validate(
+        _wf_dict([
+            {"id": "report", "type": "agent", "prompt": "{scan}+{review}", "depends_on": ["scan", "review"]},
+            {"id": "review", "type": "agent", "prompt": "r", "depends_on": ["scan"]},
+            {"id": "scan", "type": "agent", "prompt": "s"},
+            {"id": "notify", "type": "agent", "prompt": "n", "depends_on": ["scan"]},
+        ])
+    )
+    order = wf.topological_order()
+    assert order.index("scan") < order.index("review") < order.index("report")
+    assert order.index("scan") < order.index("notify") < order.index("report")
+    assert set(order) == {"scan", "review", "report", "notify"}
+
+
+async def test_engine_runs_in_dependency_order(engine_env):
+    """乱序声明的步骤按 depends_on 拓扑执行：report 声明在最前、最后运行。"""
+    config, registry, profiles, tmp_path, ctx = engine_env
+    engine = WorkflowEngine(config, registry, profiles, tmp_path, model_factory=lambda p: MockModel.reply("ok"))
+    wf = WorkflowDef.model_validate(
+        _wf_dict([
+            {"id": "report", "type": "agent", "prompt": "汇总 {scan}", "depends_on": ["scan"]},
+            {"id": "scan", "type": "agent", "agent": "explore", "prompt": "扫描"},
+        ])
+    )
+    result = await engine.run(wf, {}, ctx)
+    # report 拿到的是 scan 的实际输出而非空模板
+    assert "ok" in result.get("report")
+    assert "{scan}" not in result.get("report")
 
 
 def test_load_workflow_yaml(tmp_path):

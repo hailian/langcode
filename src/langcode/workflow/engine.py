@@ -62,7 +62,7 @@ def strip_exit_code(output: str) -> str:
 
 
 class WorkflowEngine:
-    """按声明顺序执行步骤（depends_on 仅允许向前，线性 DAG）。"""
+    """按 depends_on 拓扑序执行步骤（声明顺序作为同级稳定排序）。"""
 
     def __init__(
         self,
@@ -136,7 +136,10 @@ class WorkflowEngine:
         values: dict[str, str] = {name: (spec.default or "") for name, spec in workflow.inputs.items()}
         values.update({k: v for k, v in inputs.items() if v != ""})
 
-        for step in workflow.steps:
+        # 拓扑序执行：depends_on 真正决定先后（声明顺序只作同级稳定排序）
+        order_index = {step_id: pos for pos, step_id in enumerate(workflow.topological_order())}
+        steps_in_order = sorted(workflow.steps, key=lambda s: order_index[s.id])
+        for step in steps_in_order:
             # 条件跳过
             if step.skip_if_empty and not result.get(step.skip_if_empty):
                 result.skipped.append(step.id)

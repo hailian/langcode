@@ -11,6 +11,7 @@
 
 ### Fixed
 
+- `depends_on` 只校验不执行（伪 DAG）：引擎此前严格按声明顺序线性执行，depends_on 仅是静态检查。现改为按 depends_on 拓扑排序执行（Kahn 算法，同级保持声明顺序），允许乱序声明（如 report 写在最前、依赖 scan），成环与引用不存在的步骤在加载期报错；`parallel_for`/`skip_if_empty` 仍要求前向引用。README 能力表同步为"depends_on 拓扑 DAG"（`workflow/schema.py`、`workflow/engine.py`）。
 - workflow fan-out 健壮性差：`parallel_for` 并发子代理一项失败即整体崩（gather 不带 return_exceptions），且项数无上限——前序输出有多少非空行就派发多少子代理，一行异常输出可放大成上百次 LLM 调用。现在单项失败转为该项的错误文本（汇总步骤可见、流程继续），新增 `workflow.max_fanout_items`（默认 50）超出截断并提示（`workflow/engine.py`、`config/models.py`）。
 - agent 运行中 Ctrl+C 无处理：异常直接穿透 REPL 主循环带 traceback 崩退。现在运行期取消/中断被捕获为"中断本轮"，REPL 存活可继续输入；连续两次 Ctrl+C 仍保留强制退出语义，输入提示符处的 Ctrl+C 行为不变（`repl/app.py`）。
 - auto compact 触发时机不可靠：token 估算降级实现 `len//2` 对中文低估约 2~3 倍（中文实际约 1 token/字），且预算不含系统提示词——两者叠加可能让压缩触发过晚、直接撞上下文窗口上限。启发式改为 CJK 约 1 token/字 + 其他字符约 0.25 token/字，`call_model` 把系统提示词作为固定开销计入预算判断，注释与实现对齐（`agent/compaction.py`、`agent/graph.py`）。

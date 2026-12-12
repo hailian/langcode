@@ -7,7 +7,7 @@ LangGraph 版生产级 Agent CLI，用 Python + LangGraph 实现：
 | 核心 agent loop | LangGraph StateGraph `call_model ↔ run_tools` 循环，token 流式输出，turn 上限兜底 |
 | 内置工具 | bash / read_file / write_file / edit_file / glob / grep / webfetch / todo（风险分级 + 超时 + 输出截断） |
 | 多 agent | task 工具派发子代理，markdown frontmatter 定义类型，独立上下文/工具集/权限，默认防递归 |
-| workflow | YAML 声明式：顺序 DAG、parallel_for fan-out、条件跳过、agent/command 步骤、报告落盘 |
+| workflow | YAML 声明式：depends_on 拓扑 DAG、parallel_for fan-out、条件跳过、agent/command 步骤、报告落盘 |
 | 权限系统 | plan / build / edit / yolo 四模式，规则匹配（精确/前缀），交互审批 + "总是允许"会话规则 |
 | 会话持久化 | LangGraph AsyncSqliteSaver 检查点 + 会话元数据，`/resume` 恢复 |
 | 上下文压缩 | microcompact（工具结果裁剪）+ auto compact（结构化摘要替换旧消息）+ `/compact` |

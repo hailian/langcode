@@ -23,9 +23,11 @@
         prompt: "把以下复核结论汇总成报告：\n{review}"
 
 语义：
-- 步骤按声明顺序执行；depends_on 只能引用更早的步骤（线性 DAG）
+- 引擎按 depends_on 拓扑排序执行（声明顺序只作同级排序的稳定依据）；
+  depends_on 可引用任意已声明的步骤，成环在加载期报错
 - type: agent → 派发子代理（默认禁止再派发 task）；type: command → bash 命令
 - parallel_for 引用前序步骤输出按非空行拆分，逐项并行执行本步骤
+  （parallel_for/skip_if_empty 仍只能引用更早声明的步骤）
 - prompt 模板可用 {inputs 名}、{前序 step id}、parallel_for 的 {item}
 """
 
@@ -70,14 +72,11 @@ class WorkflowDef(pydantic.BaseModel):
     output_step: str | None = None
 
     def validate_graph(self) -> None:
-        """结构校验：id 唯一、依赖只向前、parallel_for/agent 引用合法。"""
+        """结构校验：id 唯一、依赖无环、parallel_for/skip_if_empty 只向前、引用合法。"""
         seen: set[str] = set()
         for step in self.steps:
             if step.id in seen:
                 raise ValueError(f"步骤 id 重复: {step.id}")
-            for dep in step.depends_on:
-                if dep not in seen:
-                    raise ValueError(f"步骤 {step.id} 的 depends_on 引用了未在其之前声明的步骤: {dep}")
             if step.parallel_for and step.parallel_for not in seen:
                 raise ValueError(f"步骤 {step.id} 的 parallel_for 引用了未在其之前声明的步骤: {step.parallel_for}")
             if step.skip_if_empty and step.skip_if_empty not in seen:
@@ -87,10 +86,43 @@ class WorkflowDef(pydantic.BaseModel):
             if step.type == "command" and not step.command:
                 raise ValueError(f"command 步骤 {step.id} 缺少 command")
             seen.add(step.id)
-        # output_step 引用合法性：加载期报错，而不是运行到落盘才炸
+        # depends_on 引用任意已声明步骤（拓扑执行）；成环在加载期报错
         step_ids = {step.id for step in self.steps}
+        for step in self.steps:
+            for dep in step.depends_on:
+                if dep not in step_ids:
+                    raise ValueError(f"步骤 {step.id} 的 depends_on 引用了不存在的步骤: {dep}")
+        self._check_dependency_cycles()
+        # output_step 引用合法性：加载期报错，而不是运行到落盘才炸
         if self.output_step and self.output_step not in step_ids:
             raise ValueError(f"output_step 引用了不存在的步骤: {self.output_step}（可用: {', '.join(step_ids)}）")
+
+    def _check_dependency_cycles(self) -> None:
+        """Kahn 拓扑遍历检测 depends_on 成环；返回值即拓扑序（供引擎复用）。"""
+        order = self.topological_order()
+        if len(order) != len(self.steps):
+            stuck = [s.id for s in self.steps if s.id not in set(order)]
+            raise ValueError(f"步骤依赖成环，无法拓扑排序: {', '.join(stuck)}")
+
+    def topological_order(self) -> list[str]:
+        """按 depends_on 拓扑排序；同级保持声明顺序（Kahn + 声明序队列）。"""
+        indegree = {step.id: 0 for step in self.steps}
+        dependents: dict[str, list[str]] = {step.id: [] for step in self.steps}
+        for step in self.steps:
+            for dep in step.depends_on:
+                if dep != step.id:
+                    indegree[step.id] += 1
+                    dependents[dep].append(step.id)
+        queue = [step.id for step in self.steps if indegree[step.id] == 0]
+        order: list[str] = []
+        while queue:
+            node = queue.pop(0)
+            order.append(node)
+            for nxt in dependents[node]:
+                indegree[nxt] -= 1
+                if indegree[nxt] == 0:
+                    queue.append(nxt)
+        return order
 
     def agent_types(self) -> set[str]:
         return {step.agent for step in self.steps if step.type == "agent"}
