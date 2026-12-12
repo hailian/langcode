@@ -810,15 +810,22 @@ class REPLApp:
             stripped = self._pending_context + "\n\n" + stripped
             self._pending_context = None
         if stripped.startswith("/"):
-            if self.handle_command(stripped):
-                if self._pending_async is not None:
-                    try:
-                        await self._pending_async
-                    except Exception as exc:  # noqa: BLE001 —— slash 命令失败不能击穿 REPL 主循环
-                        self.renderer.error(f"{type(exc).__name__}: {exc}")
-                    finally:
-                        self._pending_async = None
-                return None
+            parsed = parse_command(stripped)
+            known = parsed is not None and any(c.name == parsed[0] for c in self.commands)
+            if known:
+                if self.handle_command(stripped):
+                    if self._pending_async is not None:
+                        try:
+                            await self._pending_async
+                        except Exception as exc:  # noqa: BLE001 —— slash 命令失败不能击穿 REPL 主循环
+                            self.renderer.error(f"{type(exc).__name__}: {exc}")
+                        finally:
+                            self._pending_async = None
+                    return None
+            else:
+                # 未知的 / 开头输入（路径/拼写命令）交给 agent：此前一律进命令
+                # 通道提示「未知命令」后丢弃，模型无法处理「/etc/hosts 怎么配」类提问
+                self.renderer.info(f"（/ 开头的输入未匹配命令，交给模型处理: {stripped}）")
         await self._maybe_title_session(stripped)
         history = None if self.checkpointer is not None else self.history
         # 图片输入：用户消息直接指向图片文件时构造多模态内容块（text + image_url）

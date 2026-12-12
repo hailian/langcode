@@ -484,6 +484,33 @@ def test_renderer_error_info_preserve_markup_like_text():
     assert "错误:" in out
 
 
+async def test_slash_prefixed_unknown_input_goes_to_agent(tmp_path, monkeypatch):
+    """未知的 / 开头输入（如路径 /etc/hosts）交给 agent 而非丢弃，
+    此前一律进命令通道提示「未知命令」后吞掉。"""
+    from rich.console import Console
+
+    from langcode.config.models import langcodeConfig
+    from langcode.repl.app import REPLApp
+
+    config = langcodeConfig(provider={"mock": True}, session={"store_path": str(tmp_path / "s.db")})
+    app = REPLApp(config, working_dir=tmp_path, console=Console(record=True, width=100))
+    try:
+        await app._ensure_session()
+        seen: list[str] = []
+        real_run = app.runner.run
+
+        async def recording_run(text, callbacks=None, history=None, multimodal_content=None):
+            seen.append(text)
+            return await real_run(text, callbacks, history=history, multimodal_content=multimodal_content)
+
+        monkeypatch.setattr(app.runner, "run", recording_run)
+        await app.process_input("/etc/hosts 怎么配置")
+        assert seen == ["/etc/hosts 怎么配置"]  # 未被命令通道吞掉
+        assert "/etc/hosts" in app.history[0].content
+    finally:
+        await app.aclose()
+
+
 async def test_esc_interrupts_running_turn(app, monkeypatch):
     """裸 ESC（孤立 0x1b 字节）应取消正在运行的 agent 回合并给出提示。"""
     import asyncio as _asyncio
