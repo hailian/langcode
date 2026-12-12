@@ -136,6 +136,10 @@ class McpServerConfig(BaseModel):
     url: str | None = None
     headers: dict[str, str] = Field(default_factory=dict)
     enabled: bool = True
+    # server 声明只读（如文档查询类 server）：桥接工具标 read_only，
+    # plan/build 模式免确认、同批可并行——MCP 工具能力本地不可知的
+    # 保守默认之外，给可信 server 一个收窄声明的出口
+    read_only: bool = False
     # 连接/发现超时
     timeout_ms: int = 30_000
     # 单次工具调用超时（长任务 server 可调大）

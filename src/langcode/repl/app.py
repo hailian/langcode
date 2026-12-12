@@ -382,6 +382,9 @@ class REPLApp:
                 continue
             server_cfg = self.mcp.config.servers.get(server)
             tool_timeout_ms = server_cfg.tool_timeout_ms if server_cfg is not None else 120_000
+            # server 级 read_only 声明：只读 server 的工具收窄声明
+            # （build 模式免确认、plan 模式可用）；未声明的仍按保守上限
+            server_read_only = bool(server_cfg.read_only) if server_cfg is not None else False
             args_schema = getattr(tool, "args_schema", None)
             if isinstance(args_schema, dict):
                 args_schema = json_schema_to_model(spec_name, args_schema)
@@ -403,10 +406,12 @@ class REPLApp:
                     description=f"[MCP:{server}] {getattr(tool, 'description', '') or tool.name}",
                     handler=_make_handler(tool),
                     args_model=args_schema,
-                    read_only=False,
+                    read_only=server_read_only,
                     concurrent_safe=False,
-                    risk_level=RiskLevel.MEDIUM,
-                    side_effect_scope=SideEffectScope.SYSTEM,
+                    risk_level=RiskLevel.LOW if server_read_only else RiskLevel.MEDIUM,
+                    side_effect_scope=(
+                        SideEffectScope.NONE if server_read_only else SideEffectScope.SYSTEM
+                    ),
                     timeout_ms=tool_timeout_ms,
                 )
             )

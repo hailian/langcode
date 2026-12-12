@@ -293,3 +293,54 @@ async def test_mcp_aclose_tolerates_legacy_clients(tmp_path, server_cfg):
     await manager.aclose()
     assert legacy.closed
     assert manager._clients == {} and manager._tools == {}
+
+
+async def test_mcp_read_only_server_declaration(tmp_path):
+    """server 级 read_only 声明：只读 server 的桥接工具收窄标记。
+
+    注入假 manager 让 _register_mcp_tools 走两个 server：声明 read_only 的
+    工具 read_only=True / LOW 风险 / NONE 作用域（build 模式免确认、plan 可用），
+    未声明的保持保守声明（MEDIUM / SYSTEM）。
+    """
+    from langcode.config.models import langcodeConfig
+    from langcode.repl.app import REPLApp
+
+    class FakeTool:
+        name = "lookup"
+        description = "查询文档"
+        args_schema = None
+
+        async def ainvoke(self, args):
+            return "doc"
+
+    class FakeManager:
+        def __init__(self, config):
+            self.config = config
+            self._tools = {"docs": [FakeTool()], "writer": [FakeTool()]}
+
+        def all_tools(self):
+            return [("docs", self._tools["docs"][0]), ("writer", self._tools["writer"][0])]
+
+    config = langcodeConfig(
+        provider={"mock": True},
+        mcp={
+            "enabled": True,
+            "servers": {
+                "docs": {"read_only": True},
+                "writer": {},
+            },
+        },
+    )
+    app = REPLApp(config, working_dir=tmp_path)
+    app.mcp = FakeManager(config.mcp)  # type: ignore[assignment]
+    app._register_mcp_tools()
+
+    docs_spec = app.registry.get("mcp__docs__lookup")
+    writer_spec = app.registry.get("mcp__writer__lookup")
+    assert docs_spec is not None and writer_spec is not None
+    assert docs_spec.read_only is True
+    assert docs_spec.risk_level.value == "low"
+    assert docs_spec.side_effect_scope.value == "none"
+    assert writer_spec.read_only is False
+    assert writer_spec.risk_level.value == "medium"
+    assert writer_spec.side_effect_scope.value == "system"
