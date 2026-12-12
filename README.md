@@ -79,7 +79,7 @@ bash scripts/smoke.sh   # 离线端到端冒烟
 | `edit` | 文件编辑（write/edit）免确认；bash/网络需确认 |
 | `yolo` | 全放行（critical 风险、危险 bash 命令与 deny 规则除外；危险命令默认列表见 `permission.critical_bash_patterns`，可配置） |
 
-REPL 输入提示符右侧实时显示当前模式；`Shift+Tab` 随时按 `plan → build → edit → yolo → plan` 循环切换（`/mode <mode>` 可直达指定模式），切换即时生效于下一次工具权限判定。
+REPL 输入提示符右侧实时显示当前模式；REPL 等待输入时按 `Shift+Tab` 即按 `plan → build → edit → yolo → plan` 循环切换（无需回车、已输入文本保留；agent 回合运行期间按键不生效，回合结束后可用）（`/mode <mode>` 可直达指定模式），切换即时生效于下一次工具权限判定。
 
 判定顺序：deny 规则 > plan 只读 > critical always-ask > yolo > ask 规则 > allow 规则 > 会话内放行 > 模式默认（plan 先于 critical：plan 是只读模式，危险命令直接 deny 而非弹确认）。REPL 审批时选"总是允许"会在本会话内对同前缀操作免确认；前缀匹配带 shell 元字符防护——前缀之外拼接 `;` `&&` `|` `>` 等操作符的命令不再命中 allow/ask/会话放行的前缀规则（防借道放大授权）；deny 规则不受此防护约束，前缀命中即拒绝（防拼接命令逃过显式禁止）。注意：bash 命令本质上是任意执行，规则匹配提供的是授权粒度而非安全沙箱——元字符防护只挡 shell 操作符拼接，挡不住工具自身的命令执行向量（如 `git clone ext::sh -c …`、`find -exec`、`python -c`、`awk system()`），`bash:git *` 这类宽前缀 allow 规则仍可被这些向量借道执行任意命令，授权范围请按需收紧。
 

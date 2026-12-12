@@ -12,6 +12,7 @@
 
 ### Fixed
 
+- README「Shift+Tab 随时切换」措辞过强：实际仅在 REPL 等待输入时生效（prompt_toolkit 读输入阶段）；agent 回合运行期间终端被 Esc 监听器接管，按键序列被读走丢弃、不切换模式。已改为如实描述（回合结束后可用）（`README.md`，纯文档修正）。
 - README 权限判定顺序与代码不一致：文档写 `deny > critical > yolo > plan > ask > …`，代码实际是 `deny > plan > critical > yolo > ask > …`（service.py 中 plan 在 #2）——代码行为是对的（plan 只读模式必须压过 critical：危险命令在 plan 下直接 deny 而非弹「需要确认」），文档漂移。README 已按代码顺序修正并注明理由（`README.md`，纯文档修正）。
 - Stop hook 补充轮的隐式耦合：触发条件此前要求 `continue_turn and additional_context` 同时成立——只声明 `"continue": true` 的 hook 永远不触发补充轮；该语义未体现在字段命名也未写入 docstring。现在 `continue_turn` 单独即触发；有 additionalContext 用之，没有则给通用续跑指令（「请继续完成剩余工作」）。hooks 模块 docstring 补充 Stop 语义说明。补 REPL 级集成回归测试（continue 无 context 触发补充轮、注入通用指令）（`repl/app.py`、`hooks/runner.py`、`tests/test_repl.py`）。
 - todo 清单实际跨会话残留，与 docstring 相反：`/new`、`/resume` 只 pop `read_state`，`todo_store` 从不清空——旧会话清单串台误导新会话的模型，`tools/todo.py` 声称「重启/换会话即清空」不成立。现在两处会话切换一并重置 `todo_store`。补回归测试锁定 `/new` 与 `/resume` 后清单为空（`repl/app.py`、`tests/test_session.py`）。
