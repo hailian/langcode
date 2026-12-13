@@ -291,6 +291,28 @@ async def test_allowed_tool_executes_normally(registry, ctx):
     assert final.content == "done"
 
 
+async def test_runner_without_broker_fails_closed(registry, ctx):
+    """无 broker 注入时 fail-closed 拒绝（不再默认放行）：嵌入方忘记传
+    broker 时，放行会静默放大授权；拒绝让调用方显式接线审批通道。"""
+    service = PermissionService(PermissionConfig(), mode="build")
+    model = MockModel.from_steps(
+        [
+            AIMessage(content="", tool_calls=[{"name": "bash", "args": {"command": "echo hi"}, "id": "c1"}]),
+            AIMessage(content="命令被拒绝，已停止"),
+        ]
+    )
+    # 有 permission_service 但未传 approval_broker → DenyAllStub 兜底
+    runner = AgentRunner(model, registry, ctx, thread_id="perm3", permission_service=service)
+    results = []
+
+    def on_tool_result(name, payload):
+        results.append(payload)
+
+    final = await runner.run("跑命令", AgentRunnerCallbacks(on_tool_result=on_tool_result))
+    assert final.content == "命令被拒绝，已停止"
+    assert results and not results[0]["ok"] and "用户拒绝了" in results[0]["output"]
+
+
 
 def test_plan_mode_allows_todo_write(registry):
     """todo_write 只写会话内清单，plan 只读模式放行（explore 子代理白名单因此可用）。"""

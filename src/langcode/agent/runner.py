@@ -26,11 +26,15 @@ MessageCallback = Callable[[AIMessage], None]
 ErrorCallback = Callable[[Exception], None]
 
 
-class AllowAllStub:
-    """无 broker 注入时的兜底：有权限服务但未指定 broker 时放行（yolo 语义）。"""
+class DenyAllStub:
+    """无 broker 注入时的兜底（fail-closed）：有权限服务但未指定 broker 时拒绝。
+
+    与 REPL headless（DenyAllBroker）及 workflow 引擎的「宁拒勿放」口径一致：
+    嵌入方忘记传 broker 时放行会静默放大授权，拒绝则让调用方显式接线审批通道。
+    """
 
     async def request_approval(self, tool_name: str, args: dict[str, Any], reason: str) -> str:
-        return "allow"
+        return "deny"
 
 
 @dataclass
@@ -74,7 +78,7 @@ class AgentRunner:
         if permission_service is not None:
             from langcode.permission.pipeline import PermissionGate
 
-            broker = approval_broker or AllowAllStub()
+            broker = approval_broker or DenyAllStub()
             self.gate = PermissionGate(permission_service, broker)
         self.graph: CompiledStateGraph = build_agent_graph(
             model,
