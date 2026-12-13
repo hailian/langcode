@@ -153,6 +153,9 @@ class WorkflowEngine:
             compaction_config=self.config.compaction,
             # 检查点清理失败上报（step_error 事件），不静默吞掉
             cleanup_error_notifier=self._notify_cleanup_failure,
+            # 与 command 步骤同口径：注入引擎权限服务（REPL 注入时为活动实例），
+            # 会话级「总是允许」对 agent 步骤内的子代理同样生效
+            permission_service=self.permission_service,
         )
         ctx = ToolContext(
             working_dir=parent_ctx.working_dir,

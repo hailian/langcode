@@ -712,6 +712,8 @@ class REPLApp:
             compaction_config=self.config.compaction,
             event_forwarder=self._forward_subagent_event,
             cleanup_error_notifier=self._notify_checkpoint_cleanup_failure,
+            # 注入父会话活动权限服务：会话级「总是允许」与子代理双向互通
+            permission_service=self.permission_service,
         )
         return await runner.run(profile, prompt, parent_ctx)
 

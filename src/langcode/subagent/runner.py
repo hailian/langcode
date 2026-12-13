@@ -37,6 +37,7 @@ class SubagentRunner:
         event_forwarder: ToolEventForwarder | None = None,
         compaction_config: Any | None = None,
         cleanup_error_notifier: CleanupErrorNotifier | None = None,
+        permission_service: Any | None = None,
     ) -> None:
         self.config = config
         self.registry = registry
@@ -47,6 +48,9 @@ class SubagentRunner:
         self.event_forwarder = event_forwarder
         self.compaction_config = compaction_config
         self.cleanup_error_notifier = cleanup_error_notifier
+        # 父会话活动权限服务（可选注入）：会话级「总是允许」规则与子代理互通。
+        # 未注入时（headless/测试）退化为一次性服务，行为与旧版一致
+        self.permission_service = permission_service
 
     def _default_model_factory(self, profile: AgentProfile) -> BaseChatModel:
         config = self.config.model_copy(deep=True)
@@ -76,7 +80,21 @@ class SubagentRunner:
             child_ctx.extra["skill_loader"] = parent_ctx.extra["skill_loader"]
 
         mode = "plan" if profile.permission_mode == "plan" else self.parent_mode
-        service = PermissionService(config=self.config.permission, mode=mode)
+        if profile.permission_mode == "plan":
+            # plan 子代理强制只读判定（判定序第 2 步直接 DENY 非只读，不能改
+            # 父服务的 mode）：包一层 plan 服务，会话规则共享（plan 下非只读
+            # 规则本就不触达）；未注入父服务时会话规则为空，行为不变
+            shared_rules = self.permission_service.session_rules if self.permission_service is not None else None
+            service = PermissionService(config=self.config.permission, mode="plan", session_rules=shared_rules)
+        elif self.permission_service is not None:
+            # 注入父会话活动服务：mode 即父会话当前模式，会话级「总是允许」
+            # 双向互通——父会话批准的 always 在子代理内同样放行，子代理内
+            # 批准的 always 写回父服务而非随一次性服务丢弃（与 workflow
+            # command 步骤同口径）；旧实现每次派发新建服务，父会话批准的
+            # 规则在子代理内失效（重复弹确认/被拒），子代理内的批准直接丢弃
+            service = self.permission_service
+        else:
+            service = PermissionService(config=self.config.permission, mode=mode)
         gate = PermissionGate(service, self.approval_broker).check
         child_graph = build_agent_graph(
             self.model_factory(profile),

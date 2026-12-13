@@ -362,3 +362,128 @@ def test_discover_agents_reports_invalid_max_turns(tmp_path):
     assert {"zero", "neg", "str"}.isdisjoint(profiles) and "ok" in profiles
     assert profiles["ok"].max_turns == 5
     assert len([e for e in errors if "max_turns" in e]) == 3
+
+
+async def test_subagent_shares_parent_session_rules(parent_ctx, tmp_path):
+    """注入父会话权限服务：会话级「总是允许」双向互通。
+
+    旧实现每次派发新建 PermissionService——父会话批准的 always 在子代理内
+    失效（重复弹确认，headless 下被拒），子代理内批准的 always 随一次性
+    服务丢弃。与 workflow command 步骤的既有修复同口径。
+    """
+    from langcode.config.models import langcodeConfig
+    from langcode.permission.service import PermissionService
+
+    config = langcodeConfig(provider={"mock": True}, permission={"mode": "build"})
+    parent_service = PermissionService(config=config.permission, mode="build")
+    # 父会话已批准「总是允许」
+    parent_service.session_rules.grant("bash", {"command": "pytest tests/"})
+
+    captured: dict = {}
+
+    def fake_model_factory(profile):
+        return MockModel.reply("子代理结论")
+
+    runner = SubagentRunner(
+        config=config,
+        registry=create_default_registry(),
+        approval_broker=None,
+        parent_mode="build",
+        model_factory=fake_model_factory,
+        permission_service=parent_service,
+    )
+    # 通过 spy 捕获子代理图内的权限服务
+    import langcode.subagent.runner as runner_mod
+
+    real_build_graph = runner_mod.build_agent_graph
+
+    def spy_build_graph(model, registry_arg, ctx, **kwargs):
+        captured["gate"] = kwargs.get("gate")
+        return real_build_graph(model, registry_arg, ctx, **kwargs)
+
+    runner_mod.build_agent_graph = spy_build_graph
+    try:
+        profile = builtin_profiles()[0]  # general-purpose（auto）
+        result = await runner.run(profile, "跑测试", parent_ctx)
+        assert "子代理结论" in result
+        gate = captured["gate"]
+        assert gate.__self__.service is parent_service  # 子代理判定直接用父服务
+        # 父会话批准的规则在子代理内放行（不再重复弹确认）
+        from langcode.tools.bash import bash_tool
+
+        outcome = await gate(bash_tool(), {"command": "pytest tests/"})
+        assert outcome is None  # None = 放行
+    finally:
+        runner_mod.build_agent_graph = real_build_graph
+
+
+async def test_subagent_granted_always_rules_flow_back_to_parent(parent_ctx, tmp_path):
+    """子代理内批准的「总是允许」写回父会话服务，不随派发结束丢弃。"""
+    from langcode.config.models import langcodeConfig
+    from langcode.permission.service import PermissionService
+
+    config = langcodeConfig(provider={"mock": True}, permission={"mode": "build"})
+    parent_service = PermissionService(config=config.permission, mode="build")
+
+    class ApproveAlwaysBroker:
+        async def request_approval(self, tool_name, args, reason):
+            return "always"
+
+    runner = SubagentRunner(
+        config=config,
+        registry=create_default_registry(),
+        approval_broker=ApproveAlwaysBroker(),
+        parent_mode="build",
+        model_factory=lambda profile: MockModel.from_steps(
+            [
+                AIMessage(content="", tool_calls=[{"name": "bash", "args": {"command": "echo hi"}, "id": "c1"}]),
+                AIMessage(content="done"),
+            ]
+        ),
+        permission_service=parent_service,
+    )
+    profile = builtin_profiles()[0]
+    await runner.run(profile, "做事", parent_ctx)
+    # 子代理图内的判定经父服务：always 批准写进的就是父服务的会话规则
+    entries = parent_service.session_rules.list_entries()
+    assert entries, f"子代理内的 always 批准未写回父服务: {entries}"
+
+
+async def test_subagent_plan_profile_forces_readonly_with_shared_rules(parent_ctx, tmp_path):
+    """plan profile 子代理强制只读判定（写文件被拒），会话规则共享但不改父服务 mode。"""
+    from langcode.config.models import langcodeConfig
+    from langcode.permission.service import PermissionService
+
+    config = langcodeConfig(provider={"mock": True}, permission={"mode": "build"})
+    parent_service = PermissionService(config=config.permission, mode="build")
+    parent_service.session_rules.grant("bash", {"command": "anything"})
+
+    runner = SubagentRunner(
+        config=config,
+        registry=create_default_registry(),
+        approval_broker=None,
+        parent_mode="build",
+        model_factory=lambda profile: MockModel.reply("done"),
+        permission_service=parent_service,
+    )
+    profile = builtin_profiles()[1]  # explore（permission_mode="plan"）
+    import langcode.subagent.runner as runner_mod
+
+    real_build_graph = runner_mod.build_agent_graph
+    captured: dict = {}
+
+    def spy_build_graph(model, registry_arg, ctx, **kwargs):
+        captured["gate"] = kwargs.get("gate")
+        return real_build_graph(model, registry_arg, ctx, **kwargs)
+
+    runner_mod.build_agent_graph = spy_build_graph
+    try:
+        await runner.run(profile, "探索", parent_ctx)
+    finally:
+        runner_mod.build_agent_graph = real_build_graph
+    gate = captured["gate"]
+    service = gate.__self__.service
+    assert service.mode == "plan"
+    assert service is not parent_service  # 独立 plan 服务（父服务 mode 不被改写）
+    assert parent_service.mode == "build"
+    assert service.session_rules is parent_service.session_rules  # 会话规则共享
