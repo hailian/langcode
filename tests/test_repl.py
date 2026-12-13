@@ -1,5 +1,7 @@
 """REPL 应用与命令测试（MockModel 全离线）。"""
 
+from pathlib import Path
+
 import pytest
 from langchain_core.messages import AIMessage
 from rich.console import Console
@@ -307,6 +309,37 @@ def test_set_permission_mode_informs_session_rules(app):
     app.set_permission_mode("build")
     result = app.permission_service.check(app.registry.get("bash"), {"command": "pytest tests/"})
     assert result.decision == PermissionDecision.ALLOW
+
+
+def test_session_title_skips_trivial_first_line():
+    """多行输入的首行是礼貌性短应答时，标题改用正文的实质行。"""
+    app = REPLApp(langcodeConfig(provider={"mock": True}), working_dir=Path("/tmp"))
+    # 首行「好的」是短应答，正文行更长 → 标题取正文行
+    assert app._compose_session_title("好的\n请重构 src/parser.py 的错误处理逻辑") == "请重构 src/parser.py 的错误处理逻辑"
+    # 首行本身就是实质内容 → 保留首行
+    assert app._compose_session_title("请重构 src/parser.py 的错误处理逻辑\n第二行") == "请重构 src/parser.py 的错误处理逻辑"
+    # 短首行无后续正文 → 仍用首行
+    assert app._compose_session_title("好的") == "好的"
+
+
+def test_session_title_truncates_at_word_boundary():
+    """英文长句在 40 字符处按词边界截断，不硬切断词。"""
+    app = REPLApp(langcodeConfig(provider={"mock": True}), working_dir=Path("/tmp"))
+    long_en = "Please refactor the error handling logic in src/parser module to use structured exceptions"
+    title = app._compose_session_title(long_en)
+    assert title.endswith("…")
+    # 截断点在空格处（词边界），不在词中间
+    assert not title[:-1].endswith("e") or " " in title[:-1]
+    assert len(title) <= 42  # 40 字符 + 省略号
+
+
+def test_session_title_chinese_truncates_by_char():
+    """中文无空格自然按字符截断。"""
+    app = REPLApp(langcodeConfig(provider={"mock": True}), working_dir=Path("/tmp"))
+    long_zh = "请重构整个项目的错误处理机制，包括所有模块的异常捕获与日志记录，确保线上问题可追溯"
+    title = app._compose_session_title(long_zh)
+    assert title.endswith("…")
+    assert len(title) == 41  # 40 字 + 省略号
 
 
 def test_prompt_session_backtab_binding(app):

@@ -438,15 +438,40 @@ class REPLApp:
                 )
             )
 
+    def _compose_session_title(self, prompt: str) -> str:
+        """从首个 prompt 生成会话标题：跳过无意义短行、按词边界截断。
+
+        此前固定取首行前 40 字——多行输入的礼貌性短应答（「好的」「继续」）
+        会占掉标题，正文任务行丢失；英文长句在 40 字符处硬切断词。
+        现在：首行过短（<8 字符）且后续有更长行时改用最长行；截断优先在
+        空格/词边界断开（中文无空格则按字符截断）。
+        """
+        lines = [line.strip() for line in prompt.splitlines() if line.strip()]
+        if not lines:
+            return "新会话"
+        first = lines[0]
+        chosen = first
+        if len(first) < 8:
+            # 首行是短应答：找后续最实质的行（含长英文句或较长中文行）
+            for line in lines[1:]:
+                if len(line) > len(chosen):
+                    chosen = line
+        if len(chosen) <= 40:
+            return chosen
+        cut = chosen[:40]
+        # 词边界截断：40 字符内最后一个空格处断开（中文无空格自然按字符）
+        space = cut.rfind(" ")
+        if space > 20:  # 前段太短（<20 字符）时不截断，宁可断词
+            cut = cut[:space]
+        return cut.rstrip() + "…"
+
     async def _maybe_title_session(self, prompt: str) -> None:
         """首个用户输入作为会话标题（截断 40 字符）。走异步门面。"""
         if (
             self._fresh_session
             and await self.store.aget(self.ctx.session_id) is not None
         ):
-            # 标题去换行并加省略号：多行输入截断到 40 字时保留首行语义
-            first_line = prompt.splitlines()[0]
-            title = first_line[:40] + ("…" if len(first_line) > 40 else "")
+            title = self._compose_session_title(prompt)
             await self.store.atouch(self.ctx.session_id, title)
             self._fresh_session = False
 
