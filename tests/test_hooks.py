@@ -42,6 +42,45 @@ async def test_hook_exit_2_blocks(tmp_path):
     assert outcome.blocked and "阻断" in outcome.reason or outcome.reason == ""
 
 
+async def test_hook_crash_downgrade_not_block(tmp_path):
+    """bash 钩子语法错误（exit 2 + stderr 崩溃特征）→ 降级 failure 放行，
+    不再把全部调用 fail-closed 拦死（坏钩子误伤所有工具调用）。
+    Python 钩子的语法错误退出码为 1（不阻塞），此用例锁定 bash 形态。"""
+    bash_hook = tmp_path / "bad.sh"
+    bash_hook.write_text("#!/bin/bash\necho 'unclosed quote\n", encoding="utf-8")
+    bash_hook.chmod(0o755)
+    from langcode.config.models import HookDefinition
+
+    hook = HookDefinition(command="/bin/bash", args=[str(bash_hook)])
+    runner = _runner(tmp_path, {"PreToolUse": [_group(None, [hook])]})
+    outcome = await runner.run_event("PreToolUse", {"tool_name": "bash", "args": {}})
+    assert not outcome.blocked, "bash 语法错误钩子不应阻断"
+    assert any("脚本崩溃" in f for f in outcome.failures), outcome.failures
+
+
+async def test_hook_python_crash_exit_1_tolerated(tmp_path):
+    """Python 钩子语法错误真实退出码为 1：记为 failure 放行（不阻断）。"""
+    crashed = "import sys\nthis is not valid python syntax !!!\n"
+    hook = _echo_hook(tmp_path, crashed, "crasher")
+    runner = _runner(tmp_path, {"PreToolUse": [_group(None, [hook])]})
+    outcome = await runner.run_event("PreToolUse", {"tool_name": "bash", "args": {}})
+    assert not outcome.blocked, "Python 崩溃不应阻断"
+    assert outcome.failures, "崩溃应记录 failure"
+
+
+async def test_hook_explicit_exit2_with_reason_still_blocks(tmp_path):
+    """显式 sys.exit(2) + stderr 策略消息 → 仍按协议阻断（不被崩溃降级误伤）。"""
+    script = (
+        "import sys\n"
+        "sys.stderr.write('项目策略：禁止该命令')\n"
+        "sys.exit(2)\n"
+    )
+    hook = _echo_hook(tmp_path, script, "policy")
+    runner = _runner(tmp_path, {"PreToolUse": [_group(None, [hook])]})
+    outcome = await runner.run_event("PreToolUse", {"tool_name": "bash", "args": {}})
+    assert outcome.blocked and "项目策略" in outcome.reason
+
+
 async def test_hook_json_deny(tmp_path):
     script = (
         "import json,sys\n"

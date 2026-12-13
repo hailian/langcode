@@ -34,6 +34,19 @@ _EVENT_SUBJECT_KEYS = {
     "Stop": "reason",
 }
 
+# exit 2 的「脚本崩溃」特征：解释器 traceback、语法错误、shell 解析错误。
+# 与显式策略阻断共用退出码，靠 stderr 内容区分——崩溃的钩子不应把全部
+# 工具调用拦死（fail-closed 误伤），降级为 failure 记录真实错误。
+_CRASH_SIGNATURES = (
+    "SyntaxError",
+    "IndentationError",
+    "TabError",
+    "NameError",
+    "Traceback (most recent call last)",
+)
+# bash 语法错误形态：`脚本: 行 N: syntax error: ...`（行号任意）
+_BASH_SYNTAX_ERROR_RE = re.compile(r": line \d+: syntax error")
+
 
 @dataclass
 class HookOutcome:
@@ -142,10 +155,22 @@ class HookRunner:
         # 超限的合法 JSON 必被切成残串记「非 JSON」。communicate 已把输出
         # 读进内存，字节截断并不省内存；超限的失败原因单独标注。
         stdout_text = stdout.decode("utf-8", errors="replace").strip()
+        stderr_text = stderr.decode("utf-8", errors="replace")
         if proc.returncode == 2:
+            # 脚本崩溃特征（解释器/SyntaxError/bash 语法错误）与显式策略阻断
+            # 共用 exit 2：崩溃的钩子会把全部调用 fail-closed 拦死，且原因显示
+            # 为「hook 阻断」误导诊断（像策略决定实为脚本坏了）。崩溃降级为
+            # failure 记录真实错误、工具照常放行；显式 sys.exit(2)+策略消息
+            # 仍按协议阻断。
+            if any(sig in stderr_text for sig in _CRASH_SIGNATURES) or _BASH_SYNTAX_ERROR_RE.search(stderr_text):
+                outcome.failures.append(
+                    f"hook 脚本崩溃（降级放行）: {hook.command} ({event}): "
+                    f"{stderr_text.strip()[:300]}"
+                )
+                return outcome
             # 显式阻断：stderr 作为原因
             outcome.blocked = True
-            outcome.reason = stderr.decode("utf-8", errors="replace").strip()[:500] or "hook 阻断"
+            outcome.reason = stderr_text.strip()[:500] or "hook 阻断"
             return outcome
         if proc.returncode != 0:
             outcome.failures.append(f"hook 退出码 {proc.returncode}: {hook.command} ({event})")
