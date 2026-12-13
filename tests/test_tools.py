@@ -189,6 +189,20 @@ async def test_bash_runs_and_reports_exit(ctx):
     assert outcome.ok and "hello" in outcome.output and "err" in outcome.output and "exit code: 0" in outcome.output
 
 
+async def test_bash_streams_output_lines_during_execution(ctx):
+    """执行期间逐行推送 on_output 回调（长命令实时可见），最终结果仍完整。"""
+    streamed: list[str] = []
+    ctx.extra["on_output"] = streamed.append
+    outcome = await run(
+        "bash", create_default_registry(),
+        {"command": "echo first; sleep 0.1; echo second; echo oops >&2"}, ctx,
+    )
+    # 每个非空输出行都被推送（含 stderr 前缀；stdout/stderr 并发泵送顺序不定，用集合比较）
+    assert set(streamed) == {"first", "second", "[stderr] oops"}
+    # 最终结果完整（含 exit code），供模型分析
+    assert "first" in outcome.output and "second" in outcome.output and "exit code: 0" in outcome.output
+
+
 async def test_bash_failure_returns_ok_outcome_with_exit_code(ctx):
     outcome = await run("bash", create_default_registry(), {"command": "exit 3"}, ctx)
     assert outcome.ok is False or "exit code: 3" in outcome.output

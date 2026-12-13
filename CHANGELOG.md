@@ -69,6 +69,7 @@
 - 子代理检查点清理失败静默吞掉：`SubagentRunner.run` 的 finally 块 `except Exception: pass`——清理失败（如数据库锁）时子代理数据在库中只增不减且无任何线索，长期使用库膨胀完全无感。现在清理失败经 `cleanup_error_notifier` 回调上报给父级（REPL 渲染为警告；workflow 引擎经新增 step_error 事件并在 `_render_step_event` 渲染；未接线时降级为 logging.warning），子代理结果不受影响。补回归测试锁定失败上报且不阻断结果（`subagent/runner.py`、`repl/app.py`、`workflow/engine.py`、`tests/test_subagent.py`）。
 - workflow 步骤无重试机制：`_run_agent_step`/`_run_command_step` 失败后直接返回错误文本，瞬时故障（LLM 网络抖动、子代理崩溃）一次失败即终局，上游无感知也无自愈机会。现在新增 `_execute_with_retry`：瞬时异常按 `workflow.step_retries`（默认 1，0=关闭）重试，间隔线性递增（0.5s×attempt）；逻辑性失败（权限拒绝、超时提示等返回的错误文本）不重试——确定性结果重试无意义；重试发出 step_retry 事件供 UI 呈现（REPL 渲染「第 n/m 次重试」）；非 fan-out 步骤重试耗尽后转错误文本继续流程。补两例回归（前 N 次失败后成功 / retries=0 单次失败即终局）（`workflow/engine.py`、`config/models.py`、`repl/app.py`、`tests/test_workflow.py`）。
 - webfetch 响应体无字节上限：MB 级页面先全量下载进内存（`resp.text`）再被 run_tool 的 64K 截断——峰值内存与 HTML 转换开销都浪费，防线形同虚设。现在流式读取 `_read_body_capped`：按 `aiter_bytes` 累积，达 `_MAX_BODY_BYTES`（5MB）即停止下载并附截断说明，正文预处理（去标签）只作用于截断后的文本。补回归测试锁定超限截断与正常响应原样读完（`tools/webfetch.py`、`tests/test_tools.py`）。
+- bash 工具输出无流式：`_run_bash` 等 `communicate()` 一次性返回全部 stdout/stderr，长命令（npm install 等）执行期间对用户完全不可见。现在双流并发逐行泵送（stdout/stderr 并行读，各自收集保序），每行经 `ctx.extra["on_output"]` 回调实时推送（同步/异步回调皆可，异常不影响命令执行）；最终返回完整文本供模型分析。REPL 接线 `_on_tool_output` 实时渲染暗色输出行。补回归测试锁定逐行推送与结果完整（双重泵送修正了此前 `returncode` 为 None 的回归——gather 需含 `proc.wait()`）（`tools/bash.py`、`repl/app.py`、`tests/test_tools.py`）。
 
 ## [0.2.0] - 2026-12-12
 

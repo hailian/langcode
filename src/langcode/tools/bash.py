@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import os
 import signal
 import sys
@@ -58,6 +59,10 @@ async def _run_bash(args: dict, ctx) -> str:
     if sys.platform == "linux":
         # C.UTF-8 在 macOS/Windows 上通常不存在，只在 Linux 下固定 locale
         env.setdefault("LC_ALL", "C.UTF-8")
+    # 流式输出回调：长命令（npm install 等）执行期间实时推送输出给用户，
+    # 而非等 communicate() 一次性返回（此前完成前对用户完全不可见）。
+    # 工具最终仍返回完整文本（供模型分析），回调只负责 UI 侧的实时性。
+    on_output = ctx.extra.get("on_output")
     proc = await asyncio.create_subprocess_shell(
         args["command"],
         cwd=str(ctx.working_dir),
@@ -67,8 +72,36 @@ async def _run_bash(args: dict, ctx) -> str:
         env=env,
         start_new_session=(sys.platform != "win32"),
     )
+
+    stdout_lines: list[str] = []
+    stderr_lines: list[str] = []
+
+    async def _pump_collect(stream, sink: list[str], is_stderr: bool) -> None:
+        while True:
+            line = await stream.readline()
+            if not line:
+                break
+            text = line.decode("utf-8", errors="replace").rstrip("\n")
+            sink.append(text)
+            if is_stderr:
+                text = f"[stderr] {text}"
+            if on_output is not None and text:
+                try:
+                    result = on_output(text)
+                    if inspect.isawaitable(result):
+                        await result
+                except Exception:  # noqa: BLE001 —— UI 回调失败不影响命令执行
+                    pass
+
     try:
-        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=args["timeout_ms"] / 1000)
+        await asyncio.wait_for(
+            asyncio.gather(
+                _pump_collect(proc.stdout, stdout_lines, False),
+                _pump_collect(proc.stderr, stderr_lines, True),
+                proc.wait(),  # 流读完等进程退出，returncode 才有值（communicate 语义）
+            ),
+            timeout=args["timeout_ms"] / 1000,
+        )
     except asyncio.TimeoutError:
         _kill_process_tree(proc)
         await proc.wait()
@@ -82,10 +115,10 @@ async def _run_bash(args: dict, ctx) -> str:
             pass
         raise
     parts = []
-    if stdout:
-        parts.append(stdout.decode("utf-8", errors="replace"))
-    if stderr:
-        parts.append("[stderr]\n" + stderr.decode("utf-8", errors="replace"))
+    if stdout_lines:
+        parts.append("\n".join(stdout_lines))
+    if stderr_lines:
+        parts.append("[stderr]\n" + "\n".join(stderr_lines))
     parts.append(f"[exit code: {proc.returncode}]")
     return "\n".join(parts)
 

@@ -58,6 +58,9 @@ class REPLApp:
             session_id=thread_id or uuid.uuid4().hex,
             extra={"todo_store": []},
         )
+        # bash 流式输出：长命令（npm install 等）执行期间实时推送输出行，
+        # 而非等工具返回一次性显示（完成前完全不可见）
+        self.ctx.extra["on_output"] = self._on_tool_output
         self.renderer = Renderer(self.console, verbose=verbose)
         self.verbose = verbose
         self.headless = headless
@@ -626,6 +629,14 @@ class REPLApp:
             self.renderer.on_tool_call(f"{agent_name}·{payload['name']}", payload)
         else:
             self.renderer.on_tool_result(f"{agent_name}·{payload['name']}", payload)
+
+    def _on_tool_output(self, line: str) -> None:
+        """bash 流式输出行渲染：执行期间实时显示（暗色，不带工具卡片前缀）。
+
+        同步渲染即可——回调在图节点的事件循环内被 await 调用，rich 打印
+        对短行不会阻塞；每行自成一个 print，保持滚动历史。
+        """
+        self.console.print(f"[dim]{line}[/dim]", markup=False, highlight=False)
 
     # ---- workflow ----
 
