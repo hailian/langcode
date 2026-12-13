@@ -98,15 +98,15 @@ def _cmd_mode(app: REPLApp, args: str) -> None:
     app.set_permission_mode(target)
 
 
-def _cmd_sessions(app: REPLApp, args: str) -> None:
-    parts = args.split()
-    if parts and parts[0] in ("delete", "rm"):
-        if len(parts) < 2:
-            app.renderer.info("用法: /sessions delete <id 前缀>（检查点数据与元数据一并删除）")
-            return
-        app._pending_async = app.delete_session_async(parts[1])
-        return
-    # 列表读取走异步门面：同步 sqlite 不进事件循环
+def _list_sessions_coro(app: REPLApp):
+    """会话列表协程（异步门面读库：同步 sqlite 不进事件循环）。
+
+    独立构造协程供调用方直接 `app._pending_async = _list_sessions_coro(app)`：
+    旧写法把列表逻辑内联在 _cmd_sessions 里，`/resume` 无参时经
+    `_cmd_sessions(app, "")` 间接调用——函数内部先挂上协程、返回值 None
+    又把 `_pending_async` 覆盖掉，列表不显示且协程从未被 await。
+    """
+
     async def _list() -> None:
         sessions = await app.store.alist_sessions()
         if not sessions:
@@ -117,13 +117,25 @@ def _cmd_sessions(app: REPLApp, args: str) -> None:
             current = " ←" if record.id == app.ctx.session_id else ""
             app.console.print(f"  {record.id[:8]}  {record.updated_at}  {record.title}{current}")
 
-    app._pending_async = _list()
+    return _list()
+
+
+def _cmd_sessions(app: REPLApp, args: str) -> None:
+    parts = args.split()
+    if parts and parts[0] in ("delete", "rm"):
+        if len(parts) < 2:
+            app.renderer.info("用法: /sessions delete <id 前缀>（检查点数据与元数据一并删除）")
+            return
+        app._pending_async = app.delete_session_async(parts[1])
+        return
+    app._pending_async = _list_sessions_coro(app)
 
 
 def _cmd_resume(app: REPLApp, args: str) -> None:
     target = args.strip()
     if not target:
-        app._pending_async = _cmd_sessions(app, "")
+        # 无参：列出会话供挑选（协程直接挂载，不经中间函数二次赋值）
+        app._pending_async = _list_sessions_coro(app)
         return
 
     async def _resume() -> None:

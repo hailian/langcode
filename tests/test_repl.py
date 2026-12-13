@@ -937,3 +937,29 @@ async def test_stop_hook_extra_round_error_does_not_crash_repl(tmp_path, monkeyp
         assert "connection reset by peer" in app.console.export_text()  # 错误已渲染
     finally:
         await app.aclose()
+
+
+async def test_resume_without_args_lists_sessions(tmp_path):
+    """/resume 无参：挂载会话列表协程而非被覆盖为 None。
+
+    旧实现 `_pending_async = _cmd_sessions(app, "")`——右侧调用内部先挂上
+    协程，函数返回值 None 又把 _pending_async 覆盖掉：列表不显示，且产生
+    "coroutine was never awaited" 警告。
+    """
+    from langcode.config.models import langcodeConfig
+    from langcode.repl.app import REPLApp
+    from langcode.repl.commands import _cmd_resume
+    from langcode.session.store import SessionStore
+
+    app = REPLApp(
+        langcodeConfig(provider={"mock": True}), working_dir=tmp_path,
+        console=Console(record=True, width=120), headless=True,
+        session_store=SessionStore(tmp_path / "r.db"),
+    )
+    try:
+        _cmd_resume(app, "")
+        assert app._pending_async is not None, "/resume 无参后 _pending_async 被覆盖为 None"
+        await app._pending_async  # 可正常等待执行（不再有 never-awaited 协程）
+        assert "（暂无会话）" in app.console.export_text()
+    finally:
+        app.store.close()
