@@ -49,6 +49,11 @@ def render_template(template: str, values: dict[str, str]) -> str:
 # 可能撑爆模型窗口（压缩只作用于会话消息，不管 workflow prompt）
 MAX_INTERP_CHARS = 20_000
 
+# fan-out 步骤输出拼接总量上限：每项经 clip_value 已限 20K，但 max_fanout_items
+# 默认 50，拼接仍可达 1M 字符——存进 result.outputs 后无界的值会占用内存、
+# final_report 全量打印终端（无流式）等场景直接输出；总量封顶防级联放大
+MAX_FANOUT_TOTAL_CHARS = 100_000
+
 
 def clip_value(value: str) -> str:
     if len(value) <= MAX_INTERP_CHARS:
@@ -228,6 +233,16 @@ class WorkflowEngine:
                     else:
                         sections.append(f"### 项 {i}\n{out}")
                 joined = "\n\n".join(sections)
+                # 拼接总量封顶：逐项有上限但项数放大仍可产出超大输出，
+                # 封顶防级联放大（见 MAX_FANOUT_TOTAL_CHARS 注释）
+                if len(joined) > MAX_FANOUT_TOTAL_CHARS:
+                    included = joined[:MAX_FANOUT_TOTAL_CHARS].count("### 项")
+                    kept = included if included else 1
+                    joined = (
+                        joined[:MAX_FANOUT_TOTAL_CHARS]
+                        + f"\n…[fan-out 输出超过 {MAX_FANOUT_TOTAL_CHARS} 字符总量上限，"
+                        f"仅保留前 {kept}/{len(items)} 项；请收紧前序步骤输出或调大上限]"
+                    )
                 if truncation_note:
                     joined += f"\n{truncation_note}"
                 step_output = joined

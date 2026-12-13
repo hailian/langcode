@@ -219,6 +219,33 @@ async def test_engine_parallel_fanout(engine_env):
     assert "复核完成" in result.get("review")
 
 
+async def test_engine_fanout_total_char_cap(engine_env):
+    """fan-out 输出拼接总量封顶：单项有上限但项数放大仍可产出超大输出。"""
+    config, registry, profiles, tmp_path, ctx = engine_env
+
+    def model_factory(profile):
+        if profile.name == "explore":
+            # 30 行 → fan-out 30 项
+            return MockModel.reply("\n".join(f"发现 第{i}项" for i in range(30)))
+        # 每项 4000 字符，30 项拼接 120K > 100K 总量上限
+        return MockModel.reply("复" * 4000)
+
+    engine = WorkflowEngine(config, registry, profiles, tmp_path, model_factory=model_factory)
+    wf = WorkflowDef.model_validate(
+        _wf_dict([
+            {"id": "scan", "type": "agent", "agent": "explore", "prompt": "扫描"},
+            {"id": "review", "type": "agent", "agent": "general-purpose", "prompt": "复核 {item}", "parallel_for": "scan"},
+        ])
+    )
+    result = await engine.run(wf, {}, ctx)
+    fan = result.get("review")
+    assert "总量上限" in fan
+    # 封顶在总量附近，不随项数线性增长（未封顶时约 120K+）
+    assert len(fan) < 120_000
+    # 截断说明标注保留项数
+    assert "30 项" in fan
+
+
 async def test_engine_command_step_and_output_file(engine_env):
     config, registry, profiles, tmp_path, ctx = engine_env
     engine = WorkflowEngine(
