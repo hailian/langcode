@@ -998,3 +998,115 @@ def test_esc_watch_disabled_in_headless(tmp_path, monkeypatch):
             app2.store.close()
     finally:
         app.store.close()
+
+
+async def test_esc_sequence_split_across_reads_does_not_interrupt(app, monkeypatch):
+    """转义序列跨读到达（慢终端/ssh）：宽限窗拼齐后按序列丢弃，不误触中断。
+
+    旧实现读到孤立 0x1b 字节立即中断——ESC 与 [A 分两次读到达时方向键
+    被误判为中断请求。
+    """
+    import asyncio as _asyncio
+    import os as _os
+    import select as _select_mod
+    import termios as _termios
+    import tty as _tty_mod
+
+    class OneShotRunner:
+        last_values: dict = {}
+
+        def run(self, *args, **kwargs):
+            async def _inner():
+                await _asyncio.sleep(0.4)  # 留足轮询时间消化跨读序列
+                from langchain_core.messages import AIMessage
+
+                return AIMessage(content="完成")
+
+            return _inner()
+
+    app._runner = OneShotRunner()  # type: ignore[assignment]
+    app._esc_watch_enabled = lambda: True  # type: ignore[method-assign]
+
+    r, w = _os.pipe()
+    _os.set_blocking(r, False)
+    app._esc_stdin_fd = lambda: r  # type: ignore[method-assign]
+
+    pending = bytearray(b"\x1b[A")  # 每次读只回 1 字节：ESC、[、A 三读分离
+    real_read = _os.read
+
+    def fake_read(fd, n):
+        if fd == r and pending:
+            return bytes([pending.pop(0)])
+        return real_read(fd, n)
+
+    def fake_select(rlist, *_a, **_k):
+        return ([fd for fd in rlist if fd == r], [], [])
+
+    monkeypatch.setattr(_os, "read", fake_read)
+    monkeypatch.setattr(_select_mod, "select", fake_select)
+    monkeypatch.setattr(_termios, "tcgetattr", lambda fd: [0, 0, 0, 0, 0, 0, {}])
+    monkeypatch.setattr(_termios, "tcsetattr", lambda *a: None)
+    monkeypatch.setattr(_tty_mod, "tcgetattr", lambda fd: [0, 0, 0, 0, 0, 0, {}])
+    monkeypatch.setattr(_tty_mod, "tcsetattr", lambda *a: None)
+
+    try:
+        result = await _asyncio.wait_for(app.process_input("普通问题"), timeout=5)
+        assert result is not None and result.content == "完成"  # 回合正常完成，未中断
+        assert "Esc 中断" not in app.console.export_text()
+        assert app._drain_esc_queued() is None  # 序列字节不进输入队列（无垃圾字符）
+    finally:
+        _os.close(r)
+        _os.close(w)
+        await app.aclose()
+
+
+async def test_mixed_read_queues_only_prefix_before_escape(app, monkeypatch):
+    """普通按键与转义序列同一读到达（先敲 a 再快速按↑）：只入队 ESC 前缀。
+
+    旧实现整块入队——"a\\x1b[A" 会把 "[A" 垃圾字符拼进下一轮输入。
+    """
+    import asyncio as _asyncio
+    import os as _os
+    import select as _select_mod
+    import termios as _termios
+    import tty as _tty_mod
+
+    class OneShotRunner:
+        last_values: dict = {}
+
+        def run(self, *args, **kwargs):
+            async def _inner():
+                await _asyncio.sleep(0.3)
+                from langchain_core.messages import AIMessage
+
+                return AIMessage(content="完成")
+
+            return _inner()
+
+    app._runner = OneShotRunner()  # type: ignore[assignment]
+    app._esc_watch_enabled = lambda: True  # type: ignore[method-assign]
+
+    r, w = _os.pipe()
+    _os.set_blocking(r, False)
+    app._esc_stdin_fd = lambda: r  # type: ignore[method-assign]
+
+    def fake_select(rlist, *_a, **_k):
+        return ([fd for fd in rlist if fd == r], [], [])
+
+    monkeypatch.setattr(_select_mod, "select", fake_select)
+    monkeypatch.setattr(_termios, "tcgetattr", lambda fd: [0, 0, 0, 0, 0, 0, {}])
+    monkeypatch.setattr(_termios, "tcsetattr", lambda *a: None)
+    monkeypatch.setattr(_tty_mod, "tcgetattr", lambda fd: [0, 0, 0, 0, 0, 0, {}])
+    monkeypatch.setattr(_tty_mod, "tcsetattr", lambda *a: None)
+
+    try:
+        _os.write(w, b"a\x1b[A")  # 同一读：字符 a + 方向键序列
+        result = await _asyncio.wait_for(app.process_input("普通问题"), timeout=5)
+        assert result is not None and result.content == "完成"
+        assert "Esc 中断" not in app.console.export_text()
+        queued = app._drain_esc_queued()
+        assert queued == "a", f"应只入队 ESC 前缀 'a'，实际: {queued!r}"
+    finally:
+        _os.close(r)
+        _os.close(w)
+        await app.aclose()

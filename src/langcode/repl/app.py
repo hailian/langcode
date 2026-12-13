@@ -38,6 +38,36 @@ MAX_STOP_HOOK_CONTINUES = 3
 # 此上限兜底防配置失误的多层嵌套失控（正常任务远达不到）
 MAX_SUBAGENT_DEPTH = 3
 
+# 孤立 ESC 判定的宽限窗（秒）：转义序列的字节几乎总与 ESC 同读到达（内核
+# 一次性上送）；跨读是慢终端/ssh 的极端情况，30ms 足以覆盖读间隔，又不让
+# 真实 Esc 中断有可感知延迟
+_ESC_SEQ_GRACE_S = 0.03
+
+
+def _escape_sequence_complete(seq: bytes) -> bool:
+    """以 ESC 开头的字节序列是否已收齐（方向键等常见终端转义序列的最小判定）。
+
+    - ESC [（CSI）：起始符之后出现终结字节（0x40-0x7E）即收齐；期间的参数/
+      中间字节（0x20-0x3F）继续等待；越界字节按收齐兜底防残留
+    - ESC O（SS3）：共 3 字节
+    - 其他：ESC + 1 字节视为收齐
+    - 超过 32 字节强制收齐（残流保护）
+    """
+    if len(seq) >= 32:
+        return True
+    if len(seq) < 2:
+        return False  # 只有孤立 ESC：等待后续字节（宽限窗内没有则按真实 Esc）
+    if seq[1] == ord("["):
+        for byte in seq[2:]:
+            if 0x40 <= byte <= 0x7E:
+                return True
+            if not (0x20 <= byte <= 0x3F):
+                return True  # 越界（异常序列）：按收齐丢弃
+        return False
+    if seq[1] == ord("O"):
+        return len(seq) >= 3
+    return True
+
 
 class REPLApp:
     """一个应用实例对应一个会话；交互循环与 -p 单轮模式共用。"""
@@ -252,9 +282,10 @@ class REPLApp:
         """agent 回合运行期间的裸 ESC 监听器。
 
         prompt_toolkit 此刻不在读输入，SIGINT 交给 asyncio.run 的信号处理去取消
-        主任务，Esc 则完全无感知——这里用 cbreak + select 轮询 stdin 补上 Esc：
-        终端一次只发 1 字节 0x1b（方向键等以 Esc 开头的转义序列会在同一读里带
-        后续字节），读到孤立 0x1b 即取消回合任务。
+        主任务，Esc 则完全无感知——这里用 cbreak + select 轮询 stdin 补上 Esc。
+        ESC 判定带转义序列状态机：以 ESC 开头的读块按 CSI/SS3 形态判定是否
+        收齐（方向键等序列无论与 ESC 同读还是跨读到达都整体丢弃、不误触）；
+        孤立 0x1b 经 _ESC_SEQ_GRACE_S 宽限窗确认无后续字节才取消回合任务。
 
         监听期间捕获的普通按键不丢弃：缓存进 _esc_queued_input，回合结束后
         作为下一轮输入提交（见 _drain_esc_queued）——此前直接 read 消费后无视，
@@ -293,6 +324,7 @@ class REPLApp:
             return
         try:
             loop = asyncio.get_running_loop()
+            seq = b""  # 以 ESC 开头的跨读累积序列（未收齐时等待后续字节）
             while not task.done():
                 # select 轮询：有字节才读，避免阻塞事件循环
                 readable, _, _ = await loop.run_in_executor(
@@ -300,16 +332,52 @@ class REPLApp:
                 )
                 if not readable:
                     continue
-                data = await loop.run_in_executor(None, lambda: os.read(fd, 32))
+                try:
+                    data = os.read(fd, 32)
+                except BlockingIOError:
+                    continue  # select 误报（非阻塞 fd 无数据）：回到轮询
                 if not data:
-                    continue
-                if data[0] == 0x1B and len(data) == 1:
-                    self._esc_interrupt.set()
-                    task.cancel("Esc 中断")
-                    return
+                    return  # EOF（终端关闭）：放弃监听，回合照常运行
+                if seq:
+                    data = seq + data
+                    seq = b""
                 if data[0] != 0x1B:
-                    # 普通按键：队列化，回合结束后提交下一轮
-                    self._esc_queued_input.append(data.decode("utf-8", errors="replace"))
+                    # 普通按键块可能混入转义序列（先敲字符再快速按方向键，
+                    # 同一读到达）：只把首个 ESC 之前的前缀入队，序列部分
+                    # 走下方判定丢弃——旧实现整块入队，"a\x1b[A" 会把 "[A"
+                    # 垃圾字符拼进下一轮输入
+                    prefix, esc, tail = data.partition(b"\x1b")
+                    if prefix:
+                        self._esc_queued_input.append(prefix.decode("utf-8", errors="replace"))
+                    data = esc + tail
+                    if not data:
+                        continue
+                # data 以 ESC 开头：序列已收齐 → 整体丢弃（不误触中断）
+                if _escape_sequence_complete(data):
+                    continue
+                if data != b"\x1b":
+                    seq = data  # 未收齐的多段序列（罕见）：继续等待后续字节
+                    continue
+                # 孤立 ESC：宽限窗内确认无后续字节才中断（跨读的转义序列
+                # 后续字节在窗内到达；select 误报读出 EAGAIN 同样按无后续）
+                follow_up, _, _ = await loop.run_in_executor(
+                    None, lambda: select.select([fd], [], [], _ESC_SEQ_GRACE_S)
+                )
+                follow_data = b""
+                if follow_up:
+                    try:
+                        follow_data = os.read(fd, 32)
+                    except BlockingIOError:
+                        follow_data = b""
+                if follow_data:
+                    data += follow_data
+                    if _escape_sequence_complete(data):
+                        continue  # 序列拼齐：整体丢弃
+                    seq = data  # 仍未收齐（罕见多段跨读）：继续等待
+                    continue
+                self._esc_interrupt.set()
+                task.cancel("Esc 中断")
+                return
         except (asyncio.CancelledError, KeyboardInterrupt):
             raise
         except OSError:
