@@ -1,5 +1,6 @@
 """内置工具集测试（全部离线，bash/read/write/edit/glob/grep/todo/webfetch）。"""
 
+import re as _re
 import sys
 from pathlib import Path
 
@@ -597,17 +598,26 @@ def test_pin_registry_same_host_concurrent_never_prematurely_popped():
     infos = [("< family >", "< type >", "< proto >", "< canonname >", ("< sockaddr >", 0))]
 
     class FakeClient:
-        async def send(self, request, follow_redirects=False):
+        def __init__(self):
+            self.send_kwargs: dict = {}
+
+        async def send(self, request, stream=False, follow_redirects=False):
+            self.send_kwargs = {"stream": stream, "follow_redirects": follow_redirects}
             return "done"
 
     async def scenario():
         wf.resolve_public_host = lambda url: asyncio.sleep(0, result=infos)
         try:
             # 三个同 host 请求并发：各自 pin，用 id(infos) 作 token 隔离
+            clients = [FakeClient() for _ in range(3)]
             results = await asyncio.gather(
-                *[wf._send_with_pinned_dns(FakeClient(), None, "https://same.example/x") for _ in range(3)]
+                *[wf._send_with_pinned_dns(c, None, "https://same.example/x") for c in clients]
             )
             assert results == ["done"] * 3
+            # 必须以 stream=True 发送：默认 stream=False 会在返回前把响应体
+            # 全量预读进内存，后续 5MB 截断只作用于已缓冲内容，防线失效
+            assert all(c.send_kwargs["stream"] is True for c in clients)
+            assert all(c.send_kwargs["follow_redirects"] is False for c in clients)
             # 全部完成后注册表清理
             with wf._PINS_LOCK:
                 assert wf._PIN_REGISTRY.get("same.example") is None
@@ -625,3 +635,71 @@ def test_pin_registry_same_host_concurrent_never_prematurely_popped():
                 wf._PIN_REGISTRY.clear()
 
     asyncio.run(scenario())
+
+
+async def test_webfetch_streaming_real_server_caps_download(ctx, monkeypatch):
+    """端到端：本机服务器 20MB 响应，流式读取在 5MB 上限停止并附截断说明。
+
+    send 以 stream=True 发出（响应体不随 send 预读进内存），读取侧封顶后
+    aclose 释放连接；重定向跳的未读响应同样显式关闭。
+    """
+    import asyncio
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    from langcode.tools import webfetch as wf
+
+    big_total = 20 * 1024 * 1024
+    chunk = 64 * 1024
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_GET(self):
+            if self.path == "/redirect":
+                self.send_response(302)
+                self.send_header("Location", "/big")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(big_total))
+            self.end_headers()
+            try:  # 客户端达上限即断开：写入侧以异常退出，不影响测试
+                for _ in range(big_total // chunk):
+                    self.wfile.write(b"x" * chunk)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+        def log_message(self, *a):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    port = server.server_address[1]
+    # SSRF 校验只挡内网段：本测试目标是回环服务器，钉死真实回环 addrinfo 绕过校验
+    loop = asyncio.get_running_loop()
+    real_infos = await loop.getaddrinfo("127.0.0.1", None)
+    monkeypatch.setattr(wf, "resolve_public_host", lambda url: asyncio.sleep(0, result=real_infos))
+    try:
+        reg = ToolRegistry()
+        reg.register(wf.webfetch_tool())
+        outcome = await run("webfetch", reg, {"url": f"http://127.0.0.1:{port}/big"}, ctx)
+        assert outcome.ok, outcome.output
+        # webfetch 层封顶在先（约 5MB），随后 run_tool 的 64K 字符截断会把
+        # webfetch 层说明裁掉——用「原始 N 字符」锁定封顶后长度：20MB 响应
+        # 若未在上限停止下载，该值会接近 20MB 而非 5MB
+        m = _re.search(r"原始 (\d+) 字符", outcome.output)
+        assert m, outcome.output
+        original_chars = int(m.group(1))
+        assert wf._MAX_BODY_BYTES <= original_chars < wf._MAX_BODY_BYTES + 100_000, (
+            f"下载未在 5MB 上限停止（原始 {original_chars} 字符）"
+        )
+
+        # 重定向路径：302 跳的响应未读体，须正确关闭后跟随
+        outcome = await run("webfetch", reg, {"url": f"http://127.0.0.1:{port}/redirect"}, ctx)
+        assert outcome.ok, outcome.output
+        assert "已截断" in outcome.output
+    finally:
+        server.shutdown()

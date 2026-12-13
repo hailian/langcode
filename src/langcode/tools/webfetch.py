@@ -143,6 +143,9 @@ async def resolve_public_host(url: str) -> list[tuple]:
 async def _send_with_pinned_dns(client: httpx.AsyncClient, request: httpx.Request, url: str) -> httpx.Response:
     """校验并连接使用同一次解析结果：登记 pin 后发送，请求结束精确注销自己的 pin。
 
+    以 stream=True 发送：响应体不随 send 预读进内存（默认 stream=False 会在
+    返回前把整个响应体读完，后续的 5MB 截断只作用于已缓冲内容，「停止下载」
+    形同虚设），读取侧由 _read_body_capped 流式封顶，调用方负责 aclose。
     注册表方案下不同主机的并发请求互不阻塞；同主机并发时各自 pin 独立
     存放（token 隔离，互不覆盖），先完成者只注销自己的 token——不会
     出现"pin 被提前 pop、后发请求回退真实 DNS"的 TOCTOU 窗口。
@@ -154,7 +157,7 @@ async def _send_with_pinned_dns(client: httpx.AsyncClient, request: httpx.Reques
     with _PINS_LOCK:
         _PIN_REGISTRY.setdefault(host, {})[token] = (infos, 1)
     try:
-        return await client.send(request, follow_redirects=False)
+        return await client.send(request, stream=True, follow_redirects=False)
     finally:
         with _PINS_LOCK:
             entries = _PIN_REGISTRY.get(host)
@@ -165,10 +168,10 @@ async def _send_with_pinned_dns(client: httpx.AsyncClient, request: httpx.Reques
 
 
 async def _read_body_capped(resp: httpx.Response) -> str:
-    """流式读取响应体，达 _MAX_BODY_BYTES 即停（防 MB 级页面全量入内存）。
+    """流式读取响应体，达 _MAX_BODY_BYTES 即停止下载（send 以 stream=True 发出）。
 
     达到上限时附截断说明——正文本身后续还会被 run_tool 按 max_chars 截断，
-    此处先拦内存峰值。
+    此处先拦内存峰值与下载量。调用方负责 resp.aclose()（含未读完即停止的路径）。
     """
     chunks: list[bytes] = []
     total = 0
@@ -199,13 +202,19 @@ async def _run_webfetch(args: dict, ctx: ToolContext) -> str:
             resp = await _send_with_pinned_dns(client, request, current_url)
             if resp.is_redirect and resp.has_redirect_location:
                 current_url = str(resp.next_request.url)
+                # 流式响应未读体：显式关闭释放连接，不留悬挂流
+                await resp.aclose()
                 continue
             break
         else:
             return f"错误: 重定向超过 {MAX_REDIRECTS} 跳，已中止: {url}"
-    resp.raise_for_status()
-    content_type = resp.headers.get("content-type", "")
-    body = await _read_body_capped(resp)
+        # 流式读体封顶后必须关闭响应（含异常路径），否则连接池挂悬挂流
+        try:
+            resp.raise_for_status()
+            content_type = resp.headers.get("content-type", "")
+            body = await _read_body_capped(resp)
+        finally:
+            await resp.aclose()
     if "html" in content_type:
         body = _html_to_text(body)
     return f"[{url}]（{resp.status_code}，content-type: {content_type or '未知'}）\n{body}"
