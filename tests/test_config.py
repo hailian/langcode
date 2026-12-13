@@ -231,3 +231,33 @@ def test_dotenv_parser_empty_and_malformed_lines():
     values = _parse_dotenv("EMPTY=\njust_a_key\n#comment\n")
     assert values == {"EMPTY": ""}
     assert "just_a_key" not in values
+
+
+def test_unknown_key_rejected_with_source(tmp_path, monkeypatch):
+    """配置未知键加载期报错（带来源路径），不再静默忽略。
+
+    pydantic 默认忽略未知键：顶层拼错（persmission）或块内写错字段名
+    都无声失效——与 hooks 事件名拼错加载期报错的标准不一致。
+    """
+    import pytest as _pytest
+
+    from langcode.config.loader import load_config
+
+    cfg_dir = tmp_path / ".langcode"
+    cfg_dir.mkdir()
+    cfg_path = cfg_dir / "config.json"
+
+    # 顶层键拼错
+    cfg_path.write_text('{"persmission": {"mode": "yolo"}}', encoding="utf-8")
+    with _pytest.raises(ValueError, match="persmission"):
+        load_config(cwd=tmp_path, home_config=tmp_path / "none.json", env={})
+
+    # 块内字段拼错
+    cfg_path.write_text('{"provider": {"modle": "glm-4.7"}}', encoding="utf-8")
+    with _pytest.raises(ValueError, match="modle"):
+        load_config(cwd=tmp_path, home_config=tmp_path / "none.json", env={})
+
+    # 合法配置不受影响
+    cfg_path.write_text('{"provider": {"model": "glm-4.7"}}', encoding="utf-8")
+    config = load_config(cwd=tmp_path, home_config=tmp_path / "none.json", env={})
+    assert config.provider.model == "glm-4.7"

@@ -9,14 +9,26 @@ from __future__ import annotations
 from typing import Literal
 
 import pydantic
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
+
+
+class StrictBaseModel(BaseModel):
+    """配置模型基类：未知键加载期报错。
+
+    pydantic 默认忽略未知键——config.json 把 `permission` 拼成
+    `persmission`、或在块里写错字段名都会静默失效，且与 0.2.0
+    「hooks 事件名拼错加载期报错」的标准不一致。forbid 后未知键
+    走既有 ValidationError → ValueError（带来源路径）通道。
+    """
+
+    model_config = ConfigDict(extra="forbid")
 
 PermissionMode = Literal["plan", "build", "edit", "yolo"]
 # 模式的唯一事实来源：合法性校验与 Shift+Tab 循环顺序共用（按此顺序逐一切换）
 PERMISSION_MODES: tuple[PermissionMode, ...] = ("plan", "build", "edit", "yolo")
 
 
-class ProviderConfig(BaseModel):
+class ProviderConfig(StrictBaseModel):
     """OpenAI 兼容模型提供方配置，默认指向智谱 GLM。"""
 
     base_url: str = "https://open.bigmodel.cn/api/paas/v4/"
@@ -33,7 +45,7 @@ class ProviderConfig(BaseModel):
     mock: bool = False
 
 
-class PermissionConfig(BaseModel):
+class PermissionConfig(StrictBaseModel):
     """权限模式与规则（规则在权限功能提交中生效）。"""
 
     mode: PermissionMode = "build"
@@ -64,7 +76,7 @@ class PermissionConfig(BaseModel):
     )
 
 
-class CompactionConfig(BaseModel):
+class CompactionConfig(StrictBaseModel):
     """上下文压缩阈值。"""
 
     enabled: bool = True
@@ -80,13 +92,13 @@ class CompactionConfig(BaseModel):
     estimate_scale: float = Field(default=1.0, gt=0)
 
 
-class SessionConfig(BaseModel):
+class SessionConfig(StrictBaseModel):
     """会话存储位置；None 时落到 ~/.langcode/state/。"""
 
     store_path: str | None = None
 
 
-class WorkflowConfig(BaseModel):
+class WorkflowConfig(StrictBaseModel):
     # parallel_for fan-out 单步最多派发的项数；超出截断并提示，防一行异常输出放大成上百次 LLM 调用
     max_fanout_items: int = Field(default=50, ge=1)
     # 步骤执行失败（瞬时异常：LLM 网络抖动、子代理崩溃等）的重试次数；
@@ -94,14 +106,14 @@ class WorkflowConfig(BaseModel):
     step_retries: int = Field(default=1, ge=0, le=5)
 
 
-class HookDefinition(BaseModel):
+class HookDefinition(StrictBaseModel):
     type: Literal["process"] = "process"
     command: str
     args: list[str] = Field(default_factory=list)
     timeout_ms: int | None = None
 
 
-class HookMatcherGroup(BaseModel):
+class HookMatcherGroup(StrictBaseModel):
     matcher: str | None = None
     hooks: list[HookDefinition] = Field(min_length=1)
 
@@ -110,7 +122,7 @@ class HookMatcherGroup(BaseModel):
 HOOK_EVENTS = ("SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop")
 
 
-class HooksConfig(BaseModel):
+class HooksConfig(StrictBaseModel):
     enabled: bool = False
     timeout_ms: int = 60_000
     max_output_bytes: int = 32_768
@@ -130,7 +142,7 @@ class HooksConfig(BaseModel):
         return self
 
 
-class McpServerConfig(BaseModel):
+class McpServerConfig(StrictBaseModel):
     type: Literal["stdio", "http", "sse"] = "stdio"
     command: str | None = None
     args: list[str] = Field(default_factory=list)
@@ -149,12 +161,12 @@ class McpServerConfig(BaseModel):
     tool_timeout_ms: int = 120_000
 
 
-class McpConfig(BaseModel):
+class McpConfig(StrictBaseModel):
     enabled: bool = True
     servers: dict[str, McpServerConfig] = Field(default_factory=dict)
 
 
-class langcodeConfig(BaseModel):
+class langcodeConfig(StrictBaseModel):
     provider: ProviderConfig = Field(default_factory=ProviderConfig)
     permission: PermissionConfig = Field(default_factory=PermissionConfig)
     compaction: CompactionConfig = Field(default_factory=CompactionConfig)
