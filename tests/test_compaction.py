@@ -459,3 +459,34 @@ async def test_counter_not_inflated_after_auto_compact():
     # 第二轮：状态已不含大工具结果（被摘要移出），远低于预算——不应新增提示
     await runner.run("继续")
     assert len(notifications) == first_turn_notifications, f"第二轮误报正在压缩: {notifications}"
+
+
+async def test_repl_compact_uses_configured_compaction_model(tmp_path, monkeypatch):
+    """/compact 手动压缩与 auto compact 同口径：优先用配置的独立摘要模型。
+
+    旧实现手动压缩直接用主模型——配置了 compaction.model 的用户手动压缩
+    照样烧主模型，两种压缩两套口径。
+    """
+    from rich.console import Console
+
+    from langcode.agent.runner import AgentRunner
+    from langcode.config.models import langcodeConfig
+    from langcode.llm.mock import MockModel
+    from langcode.repl.app import REPLApp
+    from langcode.tools.base import ToolContext
+    from langcode.tools.registry import create_default_registry
+
+    config = langcodeConfig(provider={"mock": True}, compaction={"keep_recent_messages": 1})
+    app = REPLApp(config, working_dir=tmp_path, console=Console(record=True, width=100))
+    try:
+        app._runner = AgentRunner(MockModel.reply("x"), create_default_registry(), ToolContext(working_dir=tmp_path))
+        sentinel_model = MockModel.reply("[独立摘要模型生成的摘要]")
+        calls = []
+        monkeypatch.setattr(app, "_build_compaction_model", lambda: calls.append(1) or sentinel_model)
+        await app.process_input("第一轮")
+        await app.process_input("第二轮")
+        await app.process_input("/compact")
+        assert calls, "compact_now 未调用 _build_compaction_model"
+        assert app.history and "[独立摘要模型生成的摘要]" in str(app.history[0].content)
+    finally:
+        await app.aclose()

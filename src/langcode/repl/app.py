@@ -831,7 +831,12 @@ class REPLApp:
         if len(messages) <= config.keep_recent_messages:
             self.renderer.info("上下文不足，无需压缩")
             return False
-        model = self._model or build_model(self.config, cwd=self.working_dir)
+        # 与 auto compact 同口径：优先用配置的独立摘要模型（生产可配更便宜的
+        # 模型），未配置时随主模型——旧实现手动压缩直接用主模型，配置了
+        # compaction.model 的用户手动压缩照样烧主模型，两种压缩两套口径
+        model = self._build_compaction_model()
+        if model is None:
+            model = self._model or build_model(self.config, cwd=self.working_dir)
         # 手动压缩跳过阈值判断：直接摘要替换（大上下文同样走分块摘要，防请求超窗）
         old, recent = split_for_compaction(messages, config.keep_recent_messages)
         if not old:
