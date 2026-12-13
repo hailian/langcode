@@ -50,6 +50,23 @@ def test_updated_at_millisecond_precision(tmp_path):
     store.close()
 
 
+def test_sync_methods_guarded_inside_running_loop(tmp_path):
+    """事件循环内直接调同步方法报错（守卫把约定变强制），异步门面不受影响。"""
+    import asyncio
+
+    store = SessionStore(tmp_path / "s4.sqlite3")
+
+    async def _probe():
+        with pytest.raises(RuntimeError, match="异步门面"):
+            store.get("sess1")
+        # 异步门面在循环内正常工作
+        await store.acreate_session("sess1", "标题", "/tmp", "m")
+        assert (await store.aget("sess1")).id == "sess1"
+
+    asyncio.run(_probe())
+    store.close()
+
+
 # ---- checkpointer 跨轮持久化 ----
 
 async def test_checkpointer_carries_history_across_runs(tmp_path):
@@ -136,7 +153,7 @@ async def test_repl_session_registered_and_titled(repl_config, tmp_path):
     app = REPLApp(repl_config, working_dir=tmp_path, console=Console(record=True, width=100))
     try:
         await app._ensure_session()
-        sessions = app.store.list_sessions()
+        sessions = await app.store.alist_sessions()
         assert len(sessions) == 1 and sessions[0].title == "新会话"
 
 
@@ -154,7 +171,7 @@ async def test_repl_session_registered_and_titled(repl_config, tmp_path):
             checkpointer=app.checkpointer,
         )
         await app.process_input("帮我做某事")
-        record = app.store.get(app.ctx.session_id)
+        record = await app.store.aget(app.ctx.session_id)
         assert record.title.startswith("帮我做某事")
     finally:
         await app.aclose()
@@ -175,7 +192,7 @@ async def test_repl_new_and_resume(repl_config, tmp_path):
         await app._pending_async
         app._pending_async = None
         assert app.ctx.session_id != first_id
-        assert app.store.get(app.ctx.session_id) is not None
+        assert (await app.store.aget(app.ctx.session_id)) is not None
         app.handle_command("/sessions")
         assert app._pending_async is not None
         await app._pending_async
@@ -258,8 +275,8 @@ async def test_repl_delete_session_removes_metadata_and_checkpoint(repl_config, 
         await app._pending_async
         app._pending_async = None
 
-        assert app.store.get(first_id) is None  # 元数据已删
-        assert app.store.get(second_id) is not None
+        assert (await app.store.aget(first_id)) is None  # 元数据已删
+        assert (await app.store.aget(second_id)) is not None
         # 检查点 thread 数据已清：切回该 thread 后无消息
         app._runner.switch_thread(first_id)
         state = await app.runner.graph.aget_state(app.runner.config)
@@ -271,7 +288,7 @@ async def test_repl_delete_session_removes_metadata_and_checkpoint(repl_config, 
         app.handle_command(f"/sessions delete {second_id[:8]}")
         await app._pending_async
         app._pending_async = None
-        assert app.store.get(second_id) is None
+        assert (await app.store.aget(second_id)) is None
         assert app.ctx.session_id != second_id
     finally:
         await app.aclose()

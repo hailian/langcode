@@ -43,6 +43,24 @@ CREATE TABLE IF NOT EXISTS sessions (
 """
 
 
+def _assert_no_running_loop() -> None:
+    """同步方法运行守卫：事件循环内调用直接报错。
+
+    异步门面（aget 系列）是事件循环内唯一安全入口；同步方法在循环内
+    执行会阻塞循环（sqlite 操作可能达数十毫秒）。CLI 等无循环场景
+    （argparse 同步路径）不受影响。此前靠调用点「自觉包 to_thread」，
+    新增调用点漏包即回归——守卫把约定变强制，从报错里给出门面指引。
+    """
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    raise RuntimeError(
+        "SessionStore 同步方法不能在事件循环内调用（会阻塞事件循环）："
+        "请改用异步门面 aget/afind/alist_sessions/acreate_session/atouch/adelete"
+    )
+
+
 class SessionStore:
     def __init__(self, db_path: Path | None = None) -> None:
         path = Path(db_path) if db_path else default_store_path()
@@ -62,6 +80,7 @@ class SessionStore:
         return datetime.datetime.now().isoformat(timespec="milliseconds")
 
     def create_session(self, session_id: str, title: str, working_dir: str, model: str) -> SessionRecord:
+        _assert_no_running_loop()
         now = self._now()
         with self._lock:
             self.conn.execute(
@@ -72,6 +91,7 @@ class SessionStore:
         return SessionRecord(session_id, title, working_dir, model, now, now)
 
     def touch(self, session_id: str, title: str | None = None) -> None:
+        _assert_no_running_loop()
         with self._lock:
             if title is not None:
                 self.conn.execute(
@@ -84,6 +104,7 @@ class SessionStore:
             self.conn.commit()
 
     def get(self, session_id: str) -> SessionRecord | None:
+        _assert_no_running_loop()
         with self._lock:
             row = self.conn.execute("SELECT * FROM sessions WHERE id=?", (session_id,)).fetchone()
         return SessionRecord(**dict(row)) if row else None
@@ -94,6 +115,7 @@ class SessionStore:
         LIKE 的 %/_ 是通配符：前缀含这些字符（如 ab_12）会被放大匹配，
         先转义再拼模式，ESCAPE '\\' 保证原样匹配。
         """
+        _assert_no_running_loop()
         escaped = id_prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
         with self._lock:
             rows = self.conn.execute(
@@ -105,6 +127,7 @@ class SessionStore:
         return SessionRecord(**dict(rows[0]))
 
     def list_sessions(self, limit: int = 20) -> list[SessionRecord]:
+        _assert_no_running_loop()
         with self._lock:
             rows = self.conn.execute(
                 "SELECT * FROM sessions ORDER BY updated_at DESC LIMIT ?", (limit,)
@@ -112,6 +135,7 @@ class SessionStore:
         return [SessionRecord(**dict(row)) for row in rows]
 
     def delete(self, session_id: str) -> bool:
+        _assert_no_running_loop()
         with self._lock:
             cursor = self.conn.execute("DELETE FROM sessions WHERE id=?", (session_id,))
             self.conn.commit()

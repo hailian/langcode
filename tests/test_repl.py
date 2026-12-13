@@ -653,9 +653,9 @@ async def test_updated_at_refreshed_each_turn(tmp_path, monkeypatch):
     try:
         await app._ensure_session()
         await app.process_input("第一问")
-        after_first = app.store.get(app.ctx.session_id).updated_at
+        after_first = (await app.store.aget(app.ctx.session_id)).updated_at
         await app.process_input("第二问")
-        after_second = app.store.get(app.ctx.session_id).updated_at
+        after_second = (await app.store.aget(app.ctx.session_id)).updated_at
     finally:
         await app.aclose()  # 释放 checkpointer 的 aiosqlite 连接，否则后台线程挂住事件循环
 
