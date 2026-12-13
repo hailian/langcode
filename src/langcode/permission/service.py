@@ -35,6 +35,9 @@ class DecisionResult:
     decision: PermissionDecision
     reason: str = ""
     rule_id: str | None = None
+    # 决策源于 critical always-ask 门（压过 yolo），供 gate 对不可交互
+    # broker 做 fail-closed 拦截——该标记不改变决策本身，只描述决策来源
+    critical: bool = False
 
 
 class SessionPermissionRules:
@@ -129,12 +132,15 @@ class PermissionService:
             return DecisionResult(PermissionDecision.DENY, f"plan 模式禁止 {spec.name}（非只读）")
         # 3. critical：工具声明 critical，或 bash 命中危险命令模式（都压过 yolo）
         if spec.risk_level == RiskLevel.CRITICAL:
-            return DecisionResult(PermissionDecision.ASK, f"{spec.name} 属 critical 风险，需要确认")
+            return DecisionResult(
+                PermissionDecision.ASK, f"{spec.name} 属 critical 风险，需要确认", critical=True
+            )
         critical_hit = self._critical_bash_hit(spec.name, args)
         if critical_hit:
             return DecisionResult(
                 PermissionDecision.ASK,
                 f"bash 命令命中危险操作模式「{critical_hit}」，即使 yolo 也需要确认",
+                critical=True,
             )
         # 4. yolo 直通
         if mode == "yolo":

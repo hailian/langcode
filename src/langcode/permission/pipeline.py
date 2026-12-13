@@ -22,6 +22,12 @@ class PermissionGate:
             return None
         if result.decision == PermissionDecision.DENY:
             return ToolOutcome(ok=False, output=f"权限拒绝: {result.reason}")
+        # critical 决策必须在真实交互下确认：yolo 的 AllowAllBroker 只会自动
+        # 放行、headless 的 DenyAllBroker 只会自动拒绝，都征求不到用户决策，
+        # 一律 fail-closed 拦截（文档承诺「critical always-ask 压过 yolo」在
+        # 执行层成立，而不只是 service 决策层）
+        if result.critical and not self.broker.is_interactive():
+            return ToolOutcome(ok=False, output=f"权限拦截: {result.reason}（当前模式无法交互确认）")
         answer = await self.broker.request_approval(spec.name, args, result.reason)
         if answer == "always":
             self.service.session_rules.grant(spec.name, args)

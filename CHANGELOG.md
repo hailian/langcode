@@ -5,6 +5,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- yolo 模式下 critical 危险命令被端到端静默放行（README「critical 除外」承诺失效）：`PermissionService` 的 always-ask 门只实现在决策层（返回 ASK），但 `PermissionGate` 把 ASK 交给 broker 后，yolo 装配的 `AllowAllBroker` 无条件返回 allow，`rm -rf /`、`dd of=/dev/sda` 等不经任何确认直接执行（deny 因在 gate 层短路不受影响，critical 无此保护；workflow 引擎透传同一 broker，同样受影响）。修复：`DecisionResult` 增加 `critical` 标记描述决策来源；broker 协议增加 `is_interactive()` 能力标记（Interactive=True、AllowAll/DenyAll=False、SerializedApprovalBroker 透传内层）；gate 对「critical ASK + 非交互 broker」组合 fail-closed 拦截——自动放行/自动拒绝的 broker 都征求不到用户决策，critical 一律不放行。交互模式弹层行为不变，yolo 下普通命令不受影响。补端到端回归测试（真实 bash spec + 完整 gate+broker 链路，旧代码实测失败；`test_critical_risk_always_asks_even_yolo` 只断言 service 层正是漏测根因）（`permission/service.py`、`permission/broker.py`、`permission/pipeline.py`、`tests/test_permission.py`）。
+
 ## [0.3.0] - 2026-12-13
 
 ### Added

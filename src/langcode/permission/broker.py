@@ -16,12 +16,19 @@ class ApprovalBroker(Protocol):
         """返回 "allow" / "always" / "deny"。"""
         ...
 
+    def is_interactive(self) -> bool:
+        """是否真的会向用户征求决策（False 表示只会自动放行/拒绝）。"""
+        ...
+
 
 class InteractiveApprovalBroker:
     """REPL 弹层：rich Confirm 确认（在线程里跑同步输入，避免阻塞事件循环）。"""
 
     def __init__(self, console: Console) -> None:
         self.console = console
+
+    def is_interactive(self) -> bool:
+        return True
 
     async def request_approval(self, tool_name: str, args: dict[str, Any], reason: str) -> str:
         from rich.prompt import Confirm
@@ -45,12 +52,18 @@ class AllowAllBroker:
     async def request_approval(self, tool_name: str, args: dict[str, Any], reason: str) -> str:
         return "allow"
 
+    def is_interactive(self) -> bool:
+        return False
+
 
 class DenyAllBroker:
     """headless 非交互模式：一律拒绝并说明原因。"""
 
     async def request_approval(self, tool_name: str, args: dict[str, Any], reason: str) -> str:
         return "deny"
+
+    def is_interactive(self) -> bool:
+        return False
 
 
 class SerializedApprovalBroker:
@@ -67,3 +80,7 @@ class SerializedApprovalBroker:
     async def request_approval(self, tool_name: str, args: dict[str, Any], reason: str) -> str:
         async with self._lock:
             return await self._inner.request_approval(tool_name, args, reason)
+
+    def is_interactive(self) -> bool:
+        # 串行壳的交互性取决于被包装的真实 broker（如 InteractiveApprovalBroker）
+        return self._inner.is_interactive()

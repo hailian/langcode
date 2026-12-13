@@ -1,5 +1,6 @@
 """权限系统测试：规则匹配、判定顺序、审批 broker、执行管线接入。"""
 
+import pydantic
 import pytest
 from langchain_core.messages import AIMessage
 
@@ -14,7 +15,7 @@ from langcode.permission.service import (
     PermissionDecision,
     PermissionService,
 )
-from langcode.tools.base import ToolContext
+from langcode.tools.base import ToolContext, ToolSpec
 from langcode.tools.registry import create_default_registry
 
 
@@ -434,3 +435,77 @@ def test_plan_mode_critical_bash_denied():
         args_model=WebFetchArgs, read_only=True,
     )
     assert service.check(read_spec, {"url": "https://example.com"}).decision == "allow"
+
+
+# ---- critical always-ask 在 gate+broker 链路成立（#1 回归） ----
+
+class _CmdArgs(pydantic.BaseModel):
+    command: str = ""
+
+
+def _bash_spec() -> ToolSpec:
+    def _handler(args, ctx):
+        return ""
+
+    return ToolSpec(
+        name="bash", description="d", handler=_handler,
+        args_model=_CmdArgs, read_only=False,
+    )
+
+
+@pytest.mark.asyncio
+async def test_yolo_allowall_broker_cannot_silently_allow_critical(registry):
+    """端到端：yolo 的 AllowAllBroker 不得静默放行 critical bash。
+
+    service 层返回 ask（always-ask 门），但 AllowAllBroker 只会自动放行，
+    gate 必须对这种「非交互 broker + critical」组合 fail-closed 拦截。
+    """
+    gate = PermissionGate(PermissionService(mode="yolo"), AllowAllBroker())
+    outcome = await gate.check(_bash_spec(), {"command": "rm -rf /"})
+    assert outcome is not None and outcome.ok is False
+    assert "权限拦截" in outcome.output
+
+
+@pytest.mark.asyncio
+async def test_yolo_allowall_broker_cannot_silently_allow_critical_tool():
+    """端到端：声明 critical 的工具同样不得被 AllowAllBroker 放行。"""
+    from langcode.tools.base import RiskLevel, SideEffectScope
+
+    def _handler(args, ctx):
+        return ""
+
+    class _X(pydantic.BaseModel):
+        x: int = 1
+
+    spec = ToolSpec(
+        name="nuke", description="d", handler=_handler, args_model=_X,
+        risk_level=RiskLevel.CRITICAL, side_effect_scope=SideEffectScope.SYSTEM,
+    )
+    gate = PermissionGate(PermissionService(mode="yolo"), AllowAllBroker())
+    outcome = await gate.check(spec, {"x": 1})
+    assert outcome is not None and outcome.ok is False
+
+
+@pytest.mark.asyncio
+async def test_yolo_allowall_broker_still_allows_non_critical(registry):
+    """yolo 下普通命令不受影响，仍自动放行（不误伤 yolo 的初衷）。"""
+    gate = PermissionGate(PermissionService(mode="yolo"), AllowAllBroker())
+    assert await gate.check(_bash_spec(), {"command": "ls -la"}) is None
+
+
+@pytest.mark.asyncio
+async def test_interactive_broker_wrapped_in_serialized_stays_interactive():
+    """SerializedApprovalBroker 的交互性透传自内层 broker。"""
+    from langcode.permission.broker import SerializedApprovalBroker
+
+    class _FakeInteractive:
+        def is_interactive(self) -> bool:
+            return True
+
+        async def request_approval(self, tool_name, args, reason):
+            return "allow"
+
+    broker = SerializedApprovalBroker(_FakeInteractive())
+    assert broker.is_interactive() is True
+    assert AllowAllBroker().is_interactive() is False
+    assert DenyAllBroker().is_interactive() is False
