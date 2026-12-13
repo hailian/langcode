@@ -57,7 +57,8 @@ class WorkflowStep(pydantic.BaseModel):
     # fan-out
     parallel_for: str | None = None
     max_concurrency: int = pydantic.Field(default=4, ge=1, le=64)
-    # 显式依赖（只能是更早声明的步骤）
+    # 显式依赖：可引用任意已声明步骤（引擎按 depends_on 拓扑排序执行，
+    # 不要求声明序）；parallel_for/skip_if_empty 才要求引用更早声明的步骤
     depends_on: list[str] = pydantic.Field(default_factory=list)
     # 条件跳过：引用的前序步骤输出为空则跳过本步骤
     skip_if_empty: str | None = None

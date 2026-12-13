@@ -7,6 +7,7 @@
 
 ### Fixed
 
+- workflow schema 的 `depends_on` 字段注释与实现矛盾：注释写「只能是更早声明的步骤」，实现与模块 docstring 是「可引用任意已声明步骤，引擎按 depends_on 拓扑排序执行」（0.2.0 的伪 DAG 修复引入拓扑排序后注释漏改）——照注释写 YAML 的用户会误判可用性。注释按实现对齐，并说明 `parallel_for/skip_if_empty` 才要求声明序（纯注释修正，`workflow/schema.py`）。
 - 死代码清理：① `IncrementalTokenCounter._by_id` 字段声明与 reset 清理俱全、从无任何写入（`fcc5b3a` 引入时的遗留，实际去重靠 `_counted_ids`），删除；② `permission/service.py` 的 `if TYPE_CHECKING: pass` 空块与对应 import 删除。无行为变化（`agent/compaction.py`、`permission/service.py`）。
 - 配置未知键静默忽略：pydantic 默认忽略未知键，config.json 把 `permission` 拼成 `persmission`、或在块里写错字段名（如 `modle`）都无声失效——与 0.2.0「hooks 事件名拼错加载期报错」的标准不一致（同一项目两类拼写错误两种待遇）。现在全部配置模型继承 `StrictBaseModel`（`extra="forbid"`），未知键走既有 ValidationError → ValueError 通道，报错信息含非法键名与来源路径（`/reload` 同样受益：拼错键重载失败保持旧配置并提示）。全部配置类改基类，合法配置不受影响；补顶层/块内拼错两例报错与合法配置回归测试（`config/models.py`、`tests/test_config.py`）。
 - Esc 监听对转义序列的两个边界缺陷：① 孤立 `0x1b` 与序列尾跨读到达（慢终端/ssh 下方向键的 ESC 与 `[A` 分两次读）时，旧实现读到孤立 ESC 字节立即中断——方向键被误判为中断请求；② 普通按键与转义序列同一读到达（先敲 `a` 再快速按 `↑`，读到 `a\x1b[A`）时，旧实现整块按「普通按键」入队，`[A` 垃圾字符拼进下一轮输入。现在 ESC 判定带最小转义序列状态机（CSI/SS3 形态收齐判定，`_escape_sequence_complete`）：以 ESC 开头的读块无论同读还是跨读到达都整体丢弃；孤立 ESC 经 30ms 宽限窗确认无后续字节（含 select 误报读出 EAGAIN 的形态）才中断；混读块只把首个 ESC 之前的前缀入队。顺带修复 watcher 的两处健壮性问题：非阻塞 fd 的 BlockingIOError 不再把监听器整个打死（此前落进通用 OSError 分支静默退出）；EOF（终端关闭）明确退出监听而非空转。补两例回归：三读分离的 `\x1b[A` 不中断且无垃圾入队、混读只入队前缀 `a`（旧代码实测均失败，既有「裸 ESC 中断生效 / 同读序列不误触」两例保持通过）（`repl/app.py`、`tests/test_repl.py`）。
