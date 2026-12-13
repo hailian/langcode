@@ -674,6 +674,10 @@ class REPLApp:
             self.console.print(f"[dim]步骤 {payload['step']} 完成:\n{preview}[/dim]")
         elif kind == "step_skip":
             self.renderer.info(f"跳过步骤 {payload['step']}: {payload['reason']}")
+        elif kind == "step_retry":
+            self.renderer.info(
+                f"步骤 {payload['step']} 第 {payload['attempt']}/{payload['max']} 次重试: {payload['error']}"
+            )
         elif kind == "step_error":
             self.renderer.error(str(payload.get("message", "")))
         elif kind == "artifact":

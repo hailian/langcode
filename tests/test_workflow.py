@@ -593,6 +593,68 @@ async def test_engine_parallel_all_fail_isolated_without_hang(engine_env):
     assert fanout.count("错误: RuntimeError") == 4
 
 
+async def test_engine_step_retry_recovers_transient_failure(engine_env):
+    """瞬时异常按配置重试：前 N 次抛异常、之后成功的步骤最终正常产出。"""
+    config, registry, profiles, tmp_path, ctx = engine_env
+    config.workflow.step_retries = 2
+    attempts = {"n": 0}
+
+    class OnceFlakyModel(MockModel):
+        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+            attempts["n"] += 1
+            if attempts["n"] <= 2:
+                raise RuntimeError("瞬时网络抖动")
+            return super()._generate(messages, stop, run_manager, **kwargs)
+
+        def _stream(self, messages, stop=None, run_manager=None, **kwargs):
+            attempts["n"] += 1
+            if attempts["n"] <= 2:
+                raise RuntimeError("瞬时网络抖动")
+            yield from super()._stream(messages, stop, run_manager, **kwargs)
+
+    engine = WorkflowEngine(
+        config, registry, profiles, tmp_path,
+        model_factory=lambda profile: OnceFlakyModel.reply("恢复后的结论"),
+    )
+    wf = WorkflowDef.model_validate(
+        _wf_dict([
+            {"id": "work", "type": "agent", "agent": "explore", "prompt": "探索 {target}"},
+        ])
+    )
+    result = await asyncio.wait_for(engine.run(wf, {"target": "src"}, ctx), timeout=10)
+    assert "恢复后的结论" in result.get("work")
+    assert attempts["n"] == 3  # 前两次失败 + 第三次成功
+
+
+async def test_engine_step_retries_disabled_keeps_single_attempt(engine_env):
+    """step_retries=0 时不重试：失败一次即产出错误文本（与旧行为一致）。"""
+    config, registry, profiles, tmp_path, ctx = engine_env
+    config.workflow.step_retries = 0
+    attempts = {"n": 0}
+
+    class FlakyOnce(MockModel):
+        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+            attempts["n"] += 1
+            raise RuntimeError("只失败一次")
+
+        def _stream(self, messages, stop=None, run_manager=None, **kwargs):
+            attempts["n"] += 1
+            raise RuntimeError("只失败一次")
+
+    engine = WorkflowEngine(
+        config, registry, profiles, tmp_path,
+        model_factory=lambda profile: FlakyOnce.reply("不应到达"),
+    )
+    wf = WorkflowDef.model_validate(
+        _wf_dict([
+            {"id": "work", "type": "agent", "agent": "explore", "prompt": "探索 {target}"},
+        ])
+    )
+    result = await asyncio.wait_for(engine.run(wf, {"target": "src"}, ctx), timeout=10)
+    assert attempts["n"] == 1  # 不重试
+    assert "执行失败" in result.get("work")  # 错误文本供下游感知
+
+
 async def test_engine_fanout_capped_by_max_items(engine_env):
     """fan-out 项数受 config.workflow.max_fanout_items 上限约束并提示截断。"""
     config, registry, profiles, tmp_path, ctx = engine_env

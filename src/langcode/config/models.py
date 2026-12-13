@@ -89,6 +89,9 @@ class SessionConfig(BaseModel):
 class WorkflowConfig(BaseModel):
     # parallel_for fan-out 单步最多派发的项数；超出截断并提示，防一行异常输出放大成上百次 LLM 调用
     max_fanout_items: int = Field(default=50, ge=1)
+    # 步骤执行失败（瞬时异常：LLM 网络抖动、子代理崩溃等）的重试次数；
+    # 0 = 关闭。逻辑性失败（返回的错误文本，如权限拒绝、超时提示）不重试
+    step_retries: int = Field(default=1, ge=0, le=5)
 
 
 class HookDefinition(BaseModel):

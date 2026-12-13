@@ -184,6 +184,29 @@ class WorkflowEngine:
         # command 步骤：prompt 字段作为模板渲染进 command
         return await self._run_command_step(step, command, parent_ctx)
 
+    async def _execute_with_retry(self, step: WorkflowStep, task: str, parent_ctx: ToolContext) -> str:
+        """执行步骤，瞬时异常（LLM 抖动/子代理崩溃等）按配置重试。
+
+        只对异常重试：逻辑性失败（权限拒绝、超时提示等返回的错误文本）
+        是确定性结果，重试无意义。重试间隔线性递增（0.5s * attempt），
+        每次重试发 step_retry 事件供 UI 呈现。
+        """
+        max_retries = self.config.workflow.step_retries
+        last_exc: BaseException | None = None
+        for attempt in range(max_retries + 1):
+            try:
+                return await self._execute_once(step, task, parent_ctx)
+            except Exception as exc:  # noqa: BLE001 —— 记录最后异常，全部重试耗尽后抛出
+                last_exc = exc
+                if attempt < max_retries:
+                    await self._emit(
+                        "step_retry",
+                        {"step": step.id, "attempt": attempt + 1, "max": max_retries, "error": f"{type(exc).__name__}: {exc}"},
+                    )
+                    await asyncio.sleep(0.5 * (attempt + 1))
+        assert last_exc is not None
+        raise last_exc
+
     async def run(self, workflow: WorkflowDef, inputs: dict[str, str], parent_ctx: ToolContext) -> WorkflowResult:
         workflow.validate_graph()
         result = WorkflowResult(workflow=workflow.name)
@@ -226,7 +249,7 @@ class WorkflowEngine:
                     async with _sem:
                         local_values = build_interp_values(values, {**result.outputs, "item": item, "item_index": str(idx)})
                         task = render_template(_tpl, local_values)
-                        return await self._execute_once(_step, task, parent_ctx)
+                        return await self._execute_with_retry(_step, task, parent_ctx)
 
                 # 单项失败不拖垮整步：异常转为该项的错误文本，汇总步骤可见
                 outcomes = await asyncio.gather(
@@ -255,7 +278,10 @@ class WorkflowEngine:
             else:
                 local_values = build_interp_values(values, result.outputs)
                 task = render_template(template, local_values)
-                step_output = await self._execute_once(step, task, parent_ctx)
+                try:
+                    step_output = await self._execute_with_retry(step, task, parent_ctx)
+                except Exception as exc:  # noqa: BLE001 —— 重试耗尽后转错误文本，下游步骤拿到的就是错误信息
+                    step_output = f"错误: 步骤 {step.id} 执行失败（已重试 {self.config.workflow.step_retries} 次）: {type(exc).__name__}: {exc}"
             if step.type == "command":
                 step_output = strip_exit_code(step_output)
 

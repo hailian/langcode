@@ -67,6 +67,7 @@
 - AgentRunner 无 broker 兜底方向与其他路径相反：嵌入方传入 permission_service 但忘记传 broker 时，AgentRunner 默认注入 AllowAllStub（放行），而 REPL headless（DenyAllBroker）与 workflow 引擎都是「宁拒勿放」——同一套权限系统两种兜底口径，放行会静默放大授权。现在统一为 fail-closed：删除 AllowAllStub，兜底改 DenyAllStub（拒绝），嵌入方必须显式接线审批通道。补回归测试锁定无 broker 时工具被拒（`agent/runner.py`、`tests/test_permission.py`）。
 - SessionStore 同步方法仍可被直接调用绕过异步门面：虽然提供了 aget 系列异步门面，但 create_session/get/find/list_sessions/delete/touch 同步方法公开可调——CLI sessions 子命令（同步 argparse 路径豁免）与新增调用点漏包 to_thread 即阻塞事件循环，约定靠自觉。现在同步方法加运行守卫 `_assert_no_running_loop`：事件循环内直接调用抛 RuntimeError 并指引改用异步门面（to_thread 工作线程无循环，不受误伤）；REPL 与测试的循环内同步调用点全部改走门面。补回归测试锁定守卫报错与门面可用（`session/store.py`、`tests/test_session.py`、`tests/test_repl.py`）。
 - 子代理检查点清理失败静默吞掉：`SubagentRunner.run` 的 finally 块 `except Exception: pass`——清理失败（如数据库锁）时子代理数据在库中只增不减且无任何线索，长期使用库膨胀完全无感。现在清理失败经 `cleanup_error_notifier` 回调上报给父级（REPL 渲染为警告；workflow 引擎经新增 step_error 事件并在 `_render_step_event` 渲染；未接线时降级为 logging.warning），子代理结果不受影响。补回归测试锁定失败上报且不阻断结果（`subagent/runner.py`、`repl/app.py`、`workflow/engine.py`、`tests/test_subagent.py`）。
+- workflow 步骤无重试机制：`_run_agent_step`/`_run_command_step` 失败后直接返回错误文本，瞬时故障（LLM 网络抖动、子代理崩溃）一次失败即终局，上游无感知也无自愈机会。现在新增 `_execute_with_retry`：瞬时异常按 `workflow.step_retries`（默认 1，0=关闭）重试，间隔线性递增（0.5s×attempt）；逻辑性失败（权限拒绝、超时提示等返回的错误文本）不重试——确定性结果重试无意义；重试发出 step_retry 事件供 UI 呈现（REPL 渲染「第 n/m 次重试」）；非 fan-out 步骤重试耗尽后转错误文本继续流程。补两例回归（前 N 次失败后成功 / retries=0 单次失败即终局）（`workflow/engine.py`、`config/models.py`、`repl/app.py`、`tests/test_workflow.py`）。
 
 ## [0.2.0] - 2026-12-12
 
