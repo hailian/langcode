@@ -52,6 +52,8 @@ def build_agent_graph(
     compaction_config 提供 auto compact（摘要替换旧消息）与 microcompact；
     compaction_model 用于摘要生成，缺省复用主模型（生产可配更便宜的模型）。
     system_prefix 前置身份提示词（子代理 profile），并进系统提示词组装。
+    token_counter 参数由调用方构造；缺省由 runner 自建，本函数经 holder
+    引用每轮 call_model 读取最新实例。
     """
     from langcode.agent.compaction import (
         IncrementalTokenCounter,
@@ -78,8 +80,14 @@ def build_agent_graph(
 
     # 增量 token 计数器：call_model 每轮只算新增消息的估算，替代全量遍历
     # （长上下文下每轮对全部消息做 CJK 字符分类是 O(n) 纯浪费；add_messages
-    # 累积语义下消息列表是单调超集，按 id 缓存即可）
-    token_counter = IncrementalTokenCounter(compaction_config.estimate_scale if compaction_config else 1.0)
+    # 累积语义下消息列表是单调超集，按 id 缓存即可）。经 holder 间接引用：
+    # 手动 /compact、切换会话线程后外部（runner.rebuild_token_counter）会
+    # 整体换掉实例，闭包若直接捕获旧对象，重建就落空——每轮调用取最新。
+    counter_holder: dict[str, Any] = {
+        "current": IncrementalTokenCounter(
+            compaction_config.estimate_scale if compaction_config else 1.0
+        )
+    }
 
     async def call_model(state: AgentState) -> dict[str, Any]:
         if state.get("turns", 0) >= max_turns:
@@ -95,6 +103,7 @@ def build_agent_graph(
         compact_delta: dict[str, Any] | None = None
         if compaction_config is not None:
             overhead = estimate_tokens(system.content, compaction_config.estimate_scale)
+            token_counter = counter_holder["current"]
             # 增量计数替代全量估算：触发判断用缓存总量（压缩改写过状态时
             # apply_auto_compact 的 chunk 切分仍按全量算——只发生在触发后）
             if token_counter.add_messages(messages) > (
@@ -127,6 +136,7 @@ def build_agent_graph(
                 token_counter.add_messages(
                     [m for m in messages if getattr(m, "id", None) not in removed_ids]
                 )
+                counter_holder["current"] = token_counter
                 # 摘要消息在增量里；本轮发模型用压缩后的视图
                 from langcode.agent.compaction import split_for_compaction
 
@@ -204,4 +214,9 @@ def build_agent_graph(
     graph.add_edge(START, "call_model")
     graph.add_conditional_edges("call_model", should_continue, {"run_tools": "run_tools", END: END})
     graph.add_edge("run_tools", "call_model")
-    return graph.compile(checkpointer=checkpointer)
+    compiled = graph.compile(checkpointer=checkpointer)
+    # 挂编译图实例 + holder 引用：REPL 手动 /compact、runner 切换会话时经
+    # runner.rebuild_token_counter() 换掉 holder 里的实例，下一轮 call_model
+    # 即用新计数器（auto 路径内的重建只覆盖自动压缩场景）
+    compiled.token_counter = counter_holder  # type: ignore[attr-defined]
+    return compiled

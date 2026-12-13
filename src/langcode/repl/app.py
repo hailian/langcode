@@ -920,7 +920,13 @@ class REPLApp:
             return False
         self.renderer.info(f"压缩中：{len(old)} 条旧消息生成摘要…")
         summary = await summarize_messages_chunked(
-            model, old, chunk_budget_tokens=max(config.context_window_tokens // 4, 8_000)
+            model,
+            old,
+            chunk_budget_tokens=max(config.context_window_tokens // 4, 8_000),
+            # 与 auto compact 同口径：非 OpenAI tokenizer 的分块预算要按
+            # estimate_scale 校准，否则手动压缩的每块转写比自动压缩的更
+            # 容易撑爆真实窗口
+            scale=config.estimate_scale,
         )
 
         delta_messages = [*[RemoveMessage(id=m.id) for m in old if m.id], summary]
@@ -930,6 +936,10 @@ class REPLApp:
         else:
             self.history = [summary, *recent]
             self.runner.last_values = {"messages": self.history}
+        # 旧消息已被真删，计数器里按消息 id 缓存的估算全部失效——不重建
+        # 的话累计估算停在虚高处，之后每轮误触发 auto compact（与 auto
+        # 路径压缩后的重建同口径）
+        self.runner.rebuild_token_counter()
         self.renderer.info(f"已压缩：保留最近 {len(recent)} 条消息")
         return True
 

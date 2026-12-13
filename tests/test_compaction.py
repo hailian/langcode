@@ -11,6 +11,7 @@ from langcode.agent.compaction import (
     split_for_compaction,
     summarize_messages,
 )
+from langcode.agent.runner import AgentRunner
 from langcode.config.models import CompactionConfig
 from langcode.llm.mock import MockModel
 
@@ -379,6 +380,7 @@ def test_repl_wires_configured_compaction_model(tmp_path, monkeypatch):
 async def test_repl_compact_command(tmp_path):
     from rich.console import Console
 
+    from langcode.agent.runner import AgentRunner
     from langcode.config.models import langcodeConfig
     from langcode.repl.app import REPLApp
 
@@ -490,3 +492,143 @@ async def test_repl_compact_uses_configured_compaction_model(tmp_path, monkeypat
         assert app.history and "[独立摘要模型生成的摘要]" in str(app.history[0].content)
     finally:
         await app.aclose()
+
+
+# ---- 手动 /compact 与 auto 同口径（#3/#4 回归） ----
+
+
+async def test_counter_rebuilt_after_manual_compact(tmp_path):
+    """/compact 后计数器必须重建：否则缓存的旧消息估算虚高，之后每轮误触发压缩。
+
+    旧实现 compact_now 绕过图内 auto 路径的计数器重建（那只覆盖自动压缩），
+    手动压缩后短对话也会一直触发 on_compaction。
+    """
+    from rich.console import Console
+
+    from langcode.agent.runner import AgentRunner
+    from langcode.config.models import langcodeConfig
+    from langcode.repl.app import REPLApp
+    from langcode.tools.base import ToolContext
+    from langcode.tools.registry import create_default_registry
+
+    notifications: list[str] = []
+    # 小窗口：手动压缩后接近预算，但压缩后的状态本身远低于预算——
+    # 若计数器没重建（残留被删消息的估算），第二轮会误触发压缩
+    config = langcodeConfig(
+        provider={"mock": True},
+        compaction={
+            "keep_recent_messages": 1,
+            "context_window_tokens": 900,
+            "buffer_tokens": 50,
+            "reserve_output_tokens": 50,
+        },
+    )
+    app = REPLApp(config, working_dir=tmp_path, console=Console(record=True, width=100))
+    try:
+        app._runner = AgentRunner(
+            MockModel.from_steps(
+                [
+                    AIMessage(content="一"),
+                    AIMessage(content="二"),
+                    AIMessage(content="三"),
+                ]
+            ),
+            create_default_registry(),
+            ToolContext(working_dir=tmp_path, session_id="t", extra={"todo_store": []}),
+            on_compaction=notifications.append,
+        )
+        await app.process_input("第一轮")
+        await app.process_input("第二轮")
+        await app.process_input("/compact")
+        assert app.history and "上下文摘要" in str(app.history[0].content)
+        notifications.clear()
+        # 压缩后只剩摘要 + 1 条 keep，远低于预算；计数器已重建的话不再触发
+        await app.process_input("第三轮")
+        assert not notifications, f"手动压缩后误报正在压缩: {notifications}"
+    finally:
+        await app.aclose()
+
+
+async def test_manual_compact_uses_estimate_scale(tmp_path, monkeypatch):
+    """/compact 的摘要分块预算须按 estimate_scale 校准（与 auto 同口径）。
+
+    旧实现不透传 scale（默认 1.0）：estimate_scale>1（非 OpenAI tokenizer
+    校准）时手动压缩每块转写预算虚高，真实请求容易超窗。
+    """
+    from rich.console import Console
+
+    import langcode.agent.compaction as comp_mod
+    from langcode.agent.runner import AgentRunner
+    from langcode.config.models import langcodeConfig
+    from langcode.repl.app import REPLApp
+    from langcode.tools.base import ToolContext
+    from langcode.tools.registry import create_default_registry
+
+    captured: list[float] = []
+    real = comp_mod.summarize_messages_chunked
+
+    async def spy(model, messages, **kwargs):
+        captured.append(float(kwargs.get("scale", 1.0)))
+        return await real(model, messages, **kwargs)
+
+    monkeypatch.setattr(comp_mod, "summarize_messages_chunked", spy)
+    config = langcodeConfig(
+        provider={"mock": True},
+        compaction={"keep_recent_messages": 1, "estimate_scale": 2.5},
+    )
+    app = REPLApp(config, working_dir=tmp_path, console=Console(record=True, width=100))
+    try:
+        app._runner = AgentRunner(
+            MockModel.from_steps([AIMessage(content="一"), AIMessage(content="二")]),
+            create_default_registry(),
+            ToolContext(working_dir=tmp_path, session_id="t", extra={"todo_store": []}),
+        )
+        await app.process_input("第一轮")
+        await app.process_input("第二轮")
+        await app.process_input("/compact")
+        assert captured, "compact_now 未调用 summarize_messages_chunked"
+        assert captured[-1] == 2.5, f"手动压缩 scale={captured[-1]}，未透传 estimate_scale"
+    finally:
+        await app.aclose()
+
+
+async def test_switch_thread_rebuilds_counter(tmp_path):
+    """切换会话线程后计数器必须重建：旧线程缓存与新线程消息无关。
+
+    旧实现 switch_thread 只换 thread_id/config，token 估算跨会话残留累加。
+    """
+    from pathlib import Path
+
+    from langcode.tools.base import ToolContext
+    from langcode.tools.registry import create_default_registry
+
+    tmp = Path(__file__).parent / "_tmp_counter_test"
+    tmp.mkdir(exist_ok=True)
+    (tmp / "a.txt").write_text(PAD_TEXT * 40, encoding="utf-8")  # ~1.4k token
+    model = MockModel.from_steps(
+        [
+            AIMessage(content="", tool_calls=[{"name": "read_file", "args": {"file_path": str(tmp / "a.txt")}, "id": "c1"}]),
+            AIMessage(content="读完"),
+            AIMessage(content="新会话第一条回答"),
+            AIMessage(content="新会话第二条回答"),
+        ]
+    )
+    config = CompactionConfig(
+        context_window_tokens=2000, buffer_tokens=100, reserve_output_tokens=50, keep_recent_messages=2
+    )
+    runner = AgentRunner(
+        model,
+        create_default_registry(),
+        ToolContext(working_dir=tmp, session_id="t", extra={"todo_store": []}),
+        thread_id="th-a",
+        compaction_config=config,
+        compaction_model=MockModel.reply("摘要"),
+    )
+    await runner.run("读文件")  # 线程 A 累计约 1.4k+ token
+    holder = runner.graph.token_counter
+    before_a = holder["current"]._total
+    assert before_a > 500
+    runner.switch_thread("th-b")  # 新线程：估算必须从零开始
+    after_switch = holder["current"]._total
+    assert after_switch < 100, f"切换线程后计数残留 {after_switch}（旧实现跨会话累加）"
+    await runner.run("继续")  # 新线程小对话不应因残留估算触发压缩

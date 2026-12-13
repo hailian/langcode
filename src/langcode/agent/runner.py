@@ -81,6 +81,8 @@ class AgentRunner:
 
             broker = approval_broker or DenyAllStub()
             self.gate = PermissionGate(permission_service, broker)
+        # 外部注入计数器实例：图闭包内外共用，手动压缩/切换会话后可重建
+        self._compaction_config = compaction_config
         self.graph: CompiledStateGraph = build_agent_graph(
             model,
             registry,
@@ -97,12 +99,31 @@ class AgentRunner:
             post_tool_hook=post_tool_hook,
             on_compaction=on_compaction,
         )
+        self._token_counter = getattr(self.graph, "token_counter", None)
         self.config = {"configurable": {"thread_id": self.thread_id}}
+
+    def rebuild_token_counter(self) -> None:
+        """重建增量 token 计数器（清空按消息 id 的缓存估算）。
+
+        手动 /compact 真删了旧消息、/resume 切换到另一条会话线程——两种
+        场景下旧缓存全部失效，不清会让累计估算虚高，之后每轮误触发
+        auto compact（与图内 auto 压缩后的重建同口径）。
+        """
+        from langcode.agent.compaction import IncrementalTokenCounter
+
+        scale = self._compaction_config.estimate_scale if self._compaction_config else 1.0
+        holder = getattr(self.graph, "token_counter", None)
+        if isinstance(holder, dict) and "current" in holder:
+            holder["current"] = IncrementalTokenCounter(scale)
+        else:
+            self.graph.token_counter = IncrementalTokenCounter(scale)  # type: ignore[attr-defined]
 
     def switch_thread(self, thread_id: str) -> None:
         """切换会话线程（/resume 用）。"""
         self.thread_id = thread_id
         self.config = {"configurable": {"thread_id": thread_id}}
+        # 另一条线程的消息与旧计数缓存无关，残留会累加出虚高估算
+        self.rebuild_token_counter()
 
     def set_broker(self, broker: Any) -> None:
         """切换审批 broker（/mode 切换权限模式时同步）。"""
