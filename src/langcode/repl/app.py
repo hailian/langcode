@@ -149,6 +149,7 @@ class REPLApp:
             InteractiveApprovalBroker,
         )
 
+        old = self.permission_service.mode
         self.config.permission.mode = mode
         self.permission_service.mode = mode
         if mode == "yolo":
@@ -159,6 +160,20 @@ class REPLApp:
             self.approval_broker = InteractiveApprovalBroker(self.console)
         if self._runner is not None:
             self._runner.set_broker(self.approval_broker)
+        # 切换提示显式告知会话级「总是允许」规则的去向：切到 plan 时规则不再参与
+        # 判定（plan 只读闸门在第 2 步直接 DENY 非只读工具），其它模式切换规则延续生效
+        entries = self.permission_service.session_rules.list_entries()
+        if entries:
+            if mode == "plan":
+                self.renderer.info(
+                    f"权限模式: {old} → {mode}；{len(entries)} 条会话内「总是允许」规则在 plan 下不再生效（切回可恢复）"
+                )
+            else:
+                self.renderer.info(
+                    f"权限模式: {old} → {mode}；{len(entries)} 条会话内「总是允许」规则继续生效（/permissions 查看）"
+                )
+        else:
+            self.renderer.info(f"权限模式: {old} → {mode}")
 
     def cycle_permission_mode(self) -> str:
         """Shift+Tab 入口：按 PERMISSION_MODES 顺序切到下一个权限模式。"""

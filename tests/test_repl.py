@@ -6,6 +6,7 @@ from rich.console import Console
 
 from langcode.config.models import langcodeConfig
 from langcode.llm.mock import MockModel
+from langcode.permission.service import PermissionDecision
 from langcode.repl.app import REPLApp
 from langcode.repl.commands import parse_command
 
@@ -288,6 +289,24 @@ def test_set_permission_mode_rejects_invalid(app):
     with pytest.raises(ValueError, match="sudo"):
         app.set_permission_mode("sudo")
     assert app.permission_service.mode == "build"
+
+
+def test_set_permission_mode_informs_session_rules(app):
+    """切换提示显式告知会话级「总是允许」规则的去向：
+    切到 plan 不再生效（plan 只读闸门先行），其它模式切换延续生效且规则不清除。"""
+    app.permission_service.session_rules.grant("bash", {"command": "pytest tests/"})
+    # build → yolo：规则延续生效
+    app.set_permission_mode("yolo")
+    assert app.permission_service.session_rules.match("bash", {"command": "pytest tests/"})
+    # yolo → plan：plan 判定中规则不再参与（非只读直接 DENY，规则位不触达）
+    app.set_permission_mode("plan")
+    assert app.permission_service.session_rules.list_entries()  # 规则保留未清除
+    result = app.permission_service.check(app.registry.get("bash"), {"command": "pytest tests/"})
+    assert result.decision == PermissionDecision.DENY  # plan 只读闸门先行，规则不豁免
+    # plan → build：切回后规则恢复生效
+    app.set_permission_mode("build")
+    result = app.permission_service.check(app.registry.get("bash"), {"command": "pytest tests/"})
+    assert result.decision == PermissionDecision.ALLOW
 
 
 def test_prompt_session_backtab_binding(app):

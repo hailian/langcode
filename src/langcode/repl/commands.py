@@ -94,9 +94,8 @@ def _cmd_mode(app: REPLApp, args: str) -> None:
     if target not in PERMISSION_MODES:
         app.renderer.info(f"未知模式 {target}（可选: {' / '.join(PERMISSION_MODES)}）")
         return
-    old = app.permission_service.mode
+    # 切换提示（含会话规则去向说明）由 set_permission_mode 统一输出，此处不再重复打印
     app.set_permission_mode(target)
-    app.renderer.info(f"权限模式: {old} → {target}")
 
 
 def _cmd_sessions(app: REPLApp, args: str) -> None:

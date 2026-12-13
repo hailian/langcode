@@ -63,6 +63,7 @@
 - bash 危险模式子串误报：`_critical_bash_hit` 对含空白的模式（如 `rm -rf /`）做裸子串匹配——`rm -rf /` 误命中 `rm -rf /tmp`、`rm -rf /*` 误命中 `rm -rf /tmp/*`、`rm -rf ~` 误命中 `rm -rf ~/backup`，安全命令被升级为 critical always-ask。现在模式以路径字符（`/` 或 `~`）结尾时，匹配后要求命令边界（空白/行尾/shell 操作符 `; & |` 等）；其他模式（如 `dd if=`、`chmod -R 777 /`）子串命中即算——其后的参数本身就是危险目标。补回归测试锁定安全路径不误报 + 尾随操作符仍命中（`permission/service.py`、`tests/test_permission.py`）。
 - workflow fan-out 输出拼接无总量上限：逐项有 `MAX_INTERP_CHARS`（20K）但 `max_fanout_items` 默认 50，拼接可达 1M 字符——无界值存进 `result.outputs` 占内存、`final_report` 全量打印终端无流式，级联进后续步骤 prompt 时还撑爆窗口。现在 fan-out 输出拼接总量封顶 `MAX_FANOUT_TOTAL_CHARS`（100K），超限截断并附「仅保留前 N/总数」说明，与项数上限提示并行生效。补回归测试锁定总量封顶（`workflow/engine.py`、`tests/test_workflow.py`）。
 - MCP schema 组合类型（anyOf/oneOf）塌缩为 str：`_annotation_of` 只处理字符串/整数等原始类型与 array/object，遇到 anyOf/oneOf 直接回退 str——「字符串或数字的 id」「字符串或布尔的选择」这类参数下发给模型的 schema 失真（模型可传任意类型）。现在合成 Union（成员类型去重；单成员 anyOf 等价直接取该类型；`|` 运算符构建联合），保住组合语义。补回归测试覆盖 anyOf/oneOf/单成员三形态（`mcp_client.py`、`tests/test_mcp.py`）。
+- 权限模式切换后会话级「总是允许」规则的去向用户不可见：切换模式不改变已批准规则（延续生效是合理语义），但 plan 下这些规则实际不参与判定——plan 的只读闸门在判定顺序第 2 步直接 DENY 非只读工具，规则位（步骤 7）根本不触达，用户以为「切回 build 就恢复规则」却看到误判。现在 `set_permission_mode` 统一输出切换提示：有会话规则时显式说明去向——切到 plan「不再生效（切回可恢复）」，其它模式「继续生效（/permissions 查看）」；`/mode` 命令的重复输出移除。补回归测试锁定三态行为（规则延续/plan 下不被豁免/切回恢复）（`repl/app.py`、`repl/commands.py`、`tests/test_repl.py`）。
 
 ## [0.2.0] - 2026-12-12
 
