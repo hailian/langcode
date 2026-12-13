@@ -113,9 +113,20 @@ def build_agent_graph(
                 compaction_model, messages, compaction_config, overhead_tokens=overhead
             )
             if compact_delta is not None:
-                # 状态被压缩改写（RemoveMessage + 摘要注入）：计数器作废重建
+                # 状态被压缩改写（RemoveMessage + 摘要注入）：计数器按压缩后的
+                # 新状态重建。旧实现 reset 后重新计入压缩前全量——而 delta 里的
+                # RemoveMessage 随后把旧消息从状态删掉，计数器没有移除接口，
+                # 被删消息的估算永久留在总数里，触发条件每轮恒真：之后每轮都
+                # 误报「正在压缩」并白跑一次全量重算（apply_auto_compact 返回 None）
+                from langchain_core.messages import RemoveMessage as _RemoveMessage
+
+                removed_ids = {
+                    m.id for m in compact_delta["messages"] if isinstance(m, _RemoveMessage)
+                }
                 token_counter.reset()
-                token_counter.add_messages(messages)
+                token_counter.add_messages(
+                    [m for m in messages if getattr(m, "id", None) not in removed_ids]
+                )
                 # 摘要消息在增量里；本轮发模型用压缩后的视图
                 from langcode.agent.compaction import split_for_compaction
 

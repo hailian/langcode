@@ -406,3 +406,56 @@ async def test_repl_compact_command(tmp_path):
         assert app.history and "上下文摘要" in str(app.history[0].content)
     finally:
         await app.aclose()
+
+
+async def test_counter_not_inflated_after_auto_compact():
+    """auto compact 后计数器按压缩后的新状态重建：后续轮次不再误报「正在压缩」。
+
+    旧实现 reset 后重新计入压缩前全量——RemoveMessage 从状态删掉的旧消息
+    永久留在计数里，触发条件每轮恒真：即使状态已远低于预算，on_compaction
+    也每轮误触发、白跑一次全量重算（apply_auto_compact 返回 None）。
+    回归锁定不变量：第一轮真实压缩后（大工具结果已被摘要移出状态），
+    第二轮不新增任何压缩提示。
+    """
+    from pathlib import Path
+
+    from langcode.agent.runner import AgentRunner
+    from langcode.tools.base import ToolContext
+    from langcode.tools.registry import create_default_registry
+
+    notifications: list[str] = []
+    config = CompactionConfig(
+        context_window_tokens=3000, buffer_tokens=100, reserve_output_tokens=50, keep_recent_messages=2
+    )
+    tmp = Path(__file__).parent / "_tmp_counter_test"
+    tmp.mkdir(exist_ok=True)
+    big_file = tmp / "big.txt"
+    big_file.write_text(PAD_TEXT * 300, encoding="utf-8")  # ~10k token，读入必触发压缩
+    small_file = tmp / "small.txt"
+    small_file.write_text("ok", encoding="utf-8")
+    model = MockModel.from_steps(
+        [
+            AIMessage(content="", tool_calls=[{"name": "read_file", "args": {"file_path": str(big_file)}, "id": "c1"}]),
+            AIMessage(content="", tool_calls=[{"name": "read_file", "args": {"file_path": str(small_file)}, "id": "c2"}]),
+            AIMessage(content="第一轮完成"),
+            AIMessage(content="第二轮完成"),
+        ]
+    )
+    ctx = ToolContext(working_dir=tmp, session_id="t4", extra={"todo_store": []})
+    runner = AgentRunner(
+        model,
+        create_default_registry(),
+        ctx,
+        thread_id="comp4",
+        compaction_config=config,
+        compaction_model=MockModel.reply("已读取大文件的全部内容。"),
+        on_compaction=notifications.append,
+    )
+    await runner.run("读两个文件")
+    # 第一轮可能经历多次真实压缩（大结果被逐轮挤出 keep 窗口），均为合法触发
+    first_turn_notifications = len(notifications)
+    assert first_turn_notifications >= 1
+    assert runner.last_values.get("messages"), "第一轮应产出状态"
+    # 第二轮：状态已不含大工具结果（被摘要移出），远低于预算——不应新增提示
+    await runner.run("继续")
+    assert len(notifications) == first_turn_notifications, f"第二轮误报正在压缩: {notifications}"

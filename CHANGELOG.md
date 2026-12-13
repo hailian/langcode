@@ -5,6 +5,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- auto compact 后 token 计数器永久虚高，后续每轮误报「正在压缩」：`fcc5b3a` 引入的增量计数器在压缩发生时 reset 后重新计入的是**压缩前全量消息**（`graph.call_model`），而 delta 里的 RemoveMessage 随后把旧消息从状态删掉——计数器没有移除接口，被删消息的估算永久留在总数里，触发条件每轮恒真：之后每轮都误触发 `on_compaction`（UI 反复提示「正在压缩」）并白跑一次全量重算（`apply_auto_compact` 全量重算后返回 None），增量优化对压缩后场景完全失效。现在压缩发生后按**压缩后的新状态**（剔除被 RemoveMessage 删除的消息）重建计数器，摘要消息在下一轮按新 id 正常计入。补图级集成回归测试：第一轮真实压缩后（大工具结果已被摘要移出状态），第二轮不再新增任何压缩提示（旧代码实测该测试失败）（`agent/graph.py`、`tests/test_compaction.py`）。
+
 ### Added
 
 - Shift+Tab 实时切换权限模式：REPL 输入栈从 rich `Console.input()`（builtins.input + readline，无按键绑定机制）迁移到 prompt_toolkit `PromptSession`，`Shift+Tab`（Keys.BackTab）在输入任何内容时即时按 `plan → build → edit → yolo → plan` 循环切换（无需回车，缓冲区文本保留），提示符右侧实时显示当前模式（plan 青/build 绿/edit 黄/yolo 红），启动横幅与 `/mode` 无参输出附带切换提示。`set_permission_mode` 入口补非法模式校验（ValueError），模式常量上移为 `config.models.PERMISSION_MODES` 供命令表/循环共用；输入调用抽象为可注入 `_input_fn` 供测试替换（Ctrl+C/Ctrl+D 异常契约与 input() 一致，REPL 主循环与中断语义不变）（`repl/app.py`、`repl/commands.py`、`config/models.py`、`pyproject.toml`）。
