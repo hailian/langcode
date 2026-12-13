@@ -73,6 +73,7 @@
 - keep_recent_messages 固定值不随消息大小调整：最近 6 条本身很大（如一条 64K 字符的 bash 输出全在保留窗口内）时，microcompact 后视图仍超窗口预算，上游以超限拒绝——静态 keep 对「巨消息」场景没有防御。现在 graph 的视图构建改用 `adaptive_microcompact`：按预算逐步收缩保留窗口（每次 -1，下限 1），保证视图不超窗口；收缩只影响本轮发送视图，不改持久状态。补回归测试锁定「静态视图超预算 → 自适应视图达标且 user 消息保留」（`agent/compaction.py`、`agent/graph.py`、`tests/test_compaction.py`）。
 - auto compact 摘要生成期间 UI 无反馈：摘要是一次可能很慢的 LLM 请求（摘要模型响应慢时用户感知卡顿），此前在图节点内静默 await，用户不知道在压缩。现在 call_model 在触发压缩前经 `on_compaction` 回调告知 UI「正在压缩」，REPL 接线渲染提示行；回调兼容同步/异步两种形态。补回归测试锁定压缩触发时回调被调用（`agent/graph.py`、`agent/runner.py`、`repl/app.py`、`tests/test_compaction.py`）。
 - 会话标题固定取首行前 40 字：多行输入的礼貌性短应答（「好的」「继续」）会占掉标题，正文任务行丢失；英文长句在 40 字符处硬切断词。现在 `_compose_session_title`：首行过短（<8 字符）且后续有更长行时改用最长行；截断优先在词边界（40 字符内最后空格，前段 <20 字符不断词），中文无空格自然按字符截断。补三例回归（短应答跳过/词边界截断/中文按字符）（`repl/app.py`、`tests/test_repl.py`）。
+- .env 加载的 venv 回退失效：`_load_dotenv` 是「venv 根 or cwd」二选一——venv 根被检测到（pyvenv.cfg 存在）但其下没有 .env 时直接返回空，即使 cwd 有 .env 也不加载。自定义 venv 路径（venv 不在项目同级）时配置静默丢失，API key 找不到却无线索。现在按序尝试两个候选：venv 同级优先（README 声明语义），无 .env 时回退 cwd，都不存在才返回空。补回归测试锁定回退生效（`config/loader.py`、`tests/test_config.py`）。
 
 ## [0.2.0] - 2026-12-12
 

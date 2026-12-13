@@ -141,11 +141,18 @@ def _parse_dotenv(content: str) -> dict[str, str]:
 
 
 def _load_dotenv(cwd: Path | None) -> dict[str, str]:
-    """从 .venv 同级目录读取 .env，非 venv 回退到 cwd。"""
-    path = (_venv_project_root() or (cwd or Path.cwd())) / ".env"
-    if not path.is_file():
-        return {}
-    return _parse_dotenv(path.read_text(encoding="utf-8"))
+    """按优先级读取 .env：venv 同级目录优先，缺失时回退 cwd。
+
+    此前是二选一（`venv_root or cwd`）：venv 根被检测到但其下没有 .env
+    时直接返回空——即使 cwd 有 .env 也不加载，自定义 venv 路径场景
+    （venv 不在项目同级）静默丢失配置。现在 venv 同级优先（README
+    声明的语义），无 .env 时回退 cwd，两个候选都不存在才返回空。"""
+    base = cwd or Path.cwd()
+    venv_root = _venv_project_root()
+    for path in ((venv_root / ".env") if venv_root else None, base / ".env"):
+        if path is not None and path.is_file():
+            return _parse_dotenv(path.read_text(encoding="utf-8"))
+    return {}
 
 
 def _effective_env(env: dict[str, str] | None, cwd: Path | None) -> dict[str, str]:

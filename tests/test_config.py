@@ -157,6 +157,19 @@ def test_dotenv_uses_venv_root_not_cwd(tmp_path, monkeypatch):
     assert config.provider.model == "from-venv-root"
 
 
+def test_dotenv_falls_back_to_cwd_when_venv_root_empty(tmp_path, monkeypatch):
+    """venv 根被检测到但其下无 .env 时回退 cwd（此前直接返回空，配置静默丢失）。"""
+    venv_root = tmp_path / "project"
+    venv_root.mkdir()  # venv 根存在但无 .env
+    cwd_dir = tmp_path / "other"
+    cwd_dir.mkdir()
+    (cwd_dir / ".env").write_text("langcode_MODEL=from-cwd\n", encoding="utf-8")
+    monkeypatch.setattr(loader, "_venv_project_root", lambda: venv_root)
+    monkeypatch.delenv("langcode_MODEL", raising=False)
+    config = load_config(cwd=cwd_dir)
+    assert config.provider.model == "from-cwd"
+
+
 def test_hooks_config_rejects_unknown_event_names():
     """hooks.events 事件名拼错在加载期报错，而非静默不执行。"""
     import pytest
