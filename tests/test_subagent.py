@@ -581,3 +581,34 @@ async def test_repl_dispatch_depth_limit(tmp_path):
         assert "深度已达上限" not in result2
     finally:
         await app.aclose()
+
+
+async def test_subagent_bash_output_streams_to_parent(parent_ctx):
+    """子代理 bash 输出实时镜像父 UI：child_ctx 接线父 ctx 的 on_output。
+
+    此前子代理的长命令执行期间对用户完全不可见（父会话有流式、子代理没有）。
+    """
+    from langchain_core.messages import AIMessage
+
+    from langcode.config.models import langcodeConfig
+
+    lines: list[str] = []
+    parent_ctx.extra["on_output"] = lines.append
+
+    config = langcodeConfig(provider={"mock": True})
+    runner = SubagentRunner(
+        config=config,
+        registry=create_default_registry(),
+        approval_broker=None,
+        parent_mode="yolo",
+        model_factory=lambda profile: MockModel.from_steps(
+            [
+                AIMessage(content="", tool_calls=[{"name": "bash", "args": {"command": "echo hello-sub"}, "id": "c1"}]),
+                AIMessage(content="done"),
+            ]
+        ),
+    )
+    profile = builtin_profiles()[0]
+    result = await runner.run(profile, "跑命令", parent_ctx)
+    assert "done" in result or result
+    assert any("hello-sub" in line for line in lines), f"子代理 bash 输出未流式回传: {lines}"

@@ -706,3 +706,16 @@ async def test_webfetch_streaming_real_server_caps_download(ctx, monkeypatch):
         assert "已截断" in outcome.output
     finally:
         server.shutdown()
+
+
+async def test_glob_exact_limit_no_false_truncation(ctx, tmp_path):
+    """恰好命中上限（200 条）不误报「已截断」：区分「满额」与「真超限」。
+
+    旧实现用 len >= 上限判定，恰好 200 条真实匹配也附截断说明。
+    """
+    for i in range(200):
+        (tmp_path / f"e{i:03d}.txt").write_text("x\n", encoding="utf-8")
+    outcome = await run("glob", create_default_registry(), {"pattern": "*.txt"}, ctx)
+    assert outcome.ok
+    assert outcome.output.count(".txt") == 200
+    assert "已截断" not in outcome.output  # 恰好满额 ≠ 截断

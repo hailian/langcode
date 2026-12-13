@@ -113,6 +113,11 @@ async def run_tool(
 
     错误路径同样截断：校验错误含完整入参 dump、异常消息可能极长，
     不截断会让超大参数原样进上下文。
+
+    超时的取消边界：wait_for 能真正取消异步 handler；经 asyncio.to_thread
+    下放的同步 I/O（glob 遍历、纯 Python grep、fs 读写）无法被取消——超时
+    只是「不再等待」，线程会跑到自然结束。进程类工具（bash/rg）有进程组/
+    子进程级回收，是真取消。
     """
     try:
         validated = spec.args_model.model_validate(args)

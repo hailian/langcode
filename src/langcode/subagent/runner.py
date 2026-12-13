@@ -90,6 +90,10 @@ class SubagentRunner:
             # skill 工具按需读 SKILL.md：子代理保留该工具就必须接线 loader，
             # 否则是必然失败的死路径（skill_loader 无状态，跨 ctx 共享安全）
             child_ctx.extra["skill_loader"] = parent_ctx.extra["skill_loader"]
+        if "on_output" in parent_ctx.extra:
+            # bash 流式输出镜像到父 UI（同一回调，实时暗色行渲染）——
+            # 此前子代理的长命令执行期间对用户完全不可见
+            child_ctx.extra["on_output"] = parent_ctx.extra["on_output"]
 
         mode = "plan" if profile.permission_mode == "plan" else self.parent_mode
         if profile.permission_mode == "plan":

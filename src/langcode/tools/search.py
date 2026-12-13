@@ -84,23 +84,26 @@ async def _run_glob(args: dict, ctx: ToolContext) -> str:
     pattern = args["pattern"]
     working_dir = ctx.working_dir
 
-    def _glob_sync() -> list[str]:
+    def _glob_sync() -> tuple[list[str], bool]:
+        """返回 (匹配列表, 是否确有超限)。多读一条区分「恰好满额」与「真截断」：
+        旧实现用 len >= 上限判定，恰好命中 200 条时误报「已截断」。"""
         matches: list[str] = []
+        truncated = False
         for path in sorted(root.glob(pattern)):
             # 与 grep 同口径：跳过常见噪音目录（node_modules/.git 等），
             # 避免海量依赖文件顶掉真实结果占满上限
             rel_parts = path.relative_to(root).parts if path != root else ()
             if any(part in SKIP_DIRS for part in rel_parts):
                 continue
+            if len(matches) >= GLOB_MAX_RESULTS:
+                truncated = True  # 第 上限+1 个真实命中：确有超限
+                break
             rel = path.relative_to(working_dir) if path.is_relative_to(working_dir) else path
             matches.append(f"{rel}/" if path.is_dir() else str(rel))
-            if len(matches) >= GLOB_MAX_RESULTS:
-                break
-        return matches
+        return matches, truncated
 
     # 目录遍历是同步阻塞 I/O：放线程池执行，避免大目录树卡住事件循环
-    matches = await asyncio.to_thread(_glob_sync)
-    truncated = len(matches) >= GLOB_MAX_RESULTS
+    matches, truncated = await asyncio.to_thread(_glob_sync)
     if not matches:
         return f"无匹配: {pattern}（根目录 {root}）"
     out = "\n".join(matches)
