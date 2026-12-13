@@ -91,7 +91,6 @@ class IncrementalTokenCounter:
     def __init__(self, scale: float = 1.0) -> None:
         self._scale = scale
         self._total = 0
-        self._by_id: dict[str, int] = {}
         self._counted_ids: set[str] = set()
 
     def add_messages(self, messages: list[BaseMessage]) -> int:
@@ -108,7 +107,6 @@ class IncrementalTokenCounter:
     def reset(self) -> None:
         """作废缓存（压缩改写了状态后调用）。"""
         self._total = 0
-        self._by_id.clear()
         self._counted_ids.clear()
 
 

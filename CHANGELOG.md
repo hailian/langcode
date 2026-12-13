@@ -7,6 +7,7 @@
 
 ### Fixed
 
+- 死代码清理：① `IncrementalTokenCounter._by_id` 字段声明与 reset 清理俱全、从无任何写入（`fcc5b3a` 引入时的遗留，实际去重靠 `_counted_ids`），删除；② `permission/service.py` 的 `if TYPE_CHECKING: pass` 空块与对应 import 删除。无行为变化（`agent/compaction.py`、`permission/service.py`）。
 - 配置未知键静默忽略：pydantic 默认忽略未知键，config.json 把 `permission` 拼成 `persmission`、或在块里写错字段名（如 `modle`）都无声失效——与 0.2.0「hooks 事件名拼错加载期报错」的标准不一致（同一项目两类拼写错误两种待遇）。现在全部配置模型继承 `StrictBaseModel`（`extra="forbid"`），未知键走既有 ValidationError → ValueError 通道，报错信息含非法键名与来源路径（`/reload` 同样受益：拼错键重载失败保持旧配置并提示）。全部配置类改基类，合法配置不受影响；补顶层/块内拼错两例报错与合法配置回归测试（`config/models.py`、`tests/test_config.py`）。
 - Esc 监听对转义序列的两个边界缺陷：① 孤立 `0x1b` 与序列尾跨读到达（慢终端/ssh 下方向键的 ESC 与 `[A` 分两次读）时，旧实现读到孤立 ESC 字节立即中断——方向键被误判为中断请求；② 普通按键与转义序列同一读到达（先敲 `a` 再快速按 `↑`，读到 `a\x1b[A`）时，旧实现整块按「普通按键」入队，`[A` 垃圾字符拼进下一轮输入。现在 ESC 判定带最小转义序列状态机（CSI/SS3 形态收齐判定，`_escape_sequence_complete`）：以 ESC 开头的读块无论同读还是跨读到达都整体丢弃；孤立 ESC 经 30ms 宽限窗确认无后续字节（含 select 误报读出 EAGAIN 的形态）才中断；混读块只把首个 ESC 之前的前缀入队。顺带修复 watcher 的两处健壮性问题：非阻塞 fd 的 BlockingIOError 不再把监听器整个打死（此前落进通用 OSError 分支静默退出）；EOF（终端关闭）明确退出监听而非空转。补两例回归：三读分离的 `\x1b[A` 不中断且无垃圾入队、混读只入队前缀 `a`（旧代码实测均失败，既有「裸 ESC 中断生效 / 同读序列不误触」两例保持通过）（`repl/app.py`、`tests/test_repl.py`）。
 - `-p` 单轮模式在 tty 下 Esc 中断监听实际启用，与 README「非交互模式（-p）与无 tty 环境无此能力」的声明相反：`_esc_watch_enabled` 只判「未注入 input_fn 且 stdin 是 tty」，从终端跑 `-p` 时两者皆真，watcher 照常挂载——Esc 会取消 `-p` 的单轮（文档声称不可能），且执行期间用户预敲的按键被 watcher 消费后无处排空（`run_once` 从不读 `_esc_queued_input`），按键静默丢失。现在 headless 显式关闭监听（`not headless` 进入判定），交互模式行为不变。补回归测试：tty + 无注入输入组合下 headless 关闭、交互模式保持启用（旧代码实测失败）（`repl/app.py`、`tests/test_repl.py`）。

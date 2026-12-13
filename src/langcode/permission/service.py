@@ -17,14 +17,11 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from enum import Enum
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from langcode.config.models import PermissionConfig, PermissionMode
 from langcode.permission.rules import PermissionRules, prefix_tail_has_shell_meta, subject_of
 from langcode.tools.base import RiskLevel, SideEffectScope, ToolSpec
-
-if TYPE_CHECKING:
-    pass
 
 
 class PermissionDecision(str, Enum):
