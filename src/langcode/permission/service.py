@@ -95,7 +95,10 @@ class PermissionService:
         操作符），防止 ``rm -rf /`` 误命中 ``rm -rf /tmp``、``rm -rf ~``
         误命中 ``rm -rf ~/backup`` 等安全命令。其他模式（如 ``dd if=``、
         ``chmod -R 777 /``）子串命中即算——其后的参数本身就是危险目标。
-        单词模式（如 ``halt``）按词边界匹配——``echo halted`` 不再误报。
+        单词模式（如 ``halt``）按词边界匹配——``echo halted`` 不再误报；
+        含标点的**前缀模式**（如 ``mkfs.``、``of=/dev/``、``dd if=``）按
+        前缀匹配——其后接字母/数字即危险目标（``mkfs.ext4 /dev/sda``），
+        词边界负向字符类含 ``.``/``/`` 会让这类模式永远匹配不上。
         配置可覆盖默认列表；命中即升级为 critical always-ask。
         """
         if tool_name != "bash" or not self.critical_bash_patterns:
@@ -114,6 +117,12 @@ class PermissionService:
                     if end >= len(command) or command[end] in " \t\n\r;&|`$()<>":
                         return pattern
                     idx = command.find(needle, idx + 1)
+            elif any(c in needle for c in "./=:-"):
+                # 前缀模式：模式本身就是前缀（如 mkfs. / of=/dev/ / dd if= /
+                # > /dev/sd），其后跟字母/数字/路径符即视为命中——这就是
+                # 它要匹配的危险目标。纯标点无意义，要求后随词字符。
+                if re.search(rf"{re.escape(needle)}[a-z0-9~/]", command):
+                    return pattern
             elif re.search(rf"(?<![a-z0-9_/.-]){re.escape(needle)}(?![a-z0-9_/.-])", command):
                 return pattern
         return None

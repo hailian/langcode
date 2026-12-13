@@ -509,3 +509,46 @@ async def test_interactive_broker_wrapped_in_serialized_stays_interactive():
     assert broker.is_interactive() is True
     assert AllowAllBroker().is_interactive() is False
     assert DenyAllBroker().is_interactive() is False
+
+
+# ---- 前缀型危险模式失效（#2 回归） ----
+
+@pytest.mark.parametrize(
+    ("command", "expect_ask"),
+    [
+        # 旧代码失效案例：词边界负向字符类含 . / 导致前缀模式永不匹配
+        ("mkfs.ext4 /dev/sda", True),
+        ("mkfs.vfat /dev/sdb", True),
+        ("sudo mkfs.ntfs /dev/sdc1", True),
+        ("echo of=/dev/sda > /tmp/x", True),
+        # 正确对照（此前已工作的路径行为不得回退）
+        ("dd if=/dev/zero of=/dev/sda", True),
+        ("git push && reboot", True),
+        ("halt", True),
+        ("rm -rf /", True),
+        ("rm -rf / && echo done", True),
+        # 不误伤的安全命令（既有边界保持）
+        ("ls -la", False),
+        ("echo mkfs", False),
+        ("cat /tmp/ofs/dev_notes.txt", False),
+        ("echo halted at noon", False),
+        ("x rm -rf /tmp/y", False),
+    ],
+)
+@pytest.mark.asyncio
+async def test_prefix_critical_patterns_match(registry, command, expect_ask):
+    """前缀模式（mkfs./of=/dev/）与其后字母相连也必须命中危险模式。"""
+    service = PermissionService(mode="yolo")
+    result = service.check(_spec_of(registry, "bash"), {"command": command})
+    assert (result.decision == PermissionDecision.ASK) is expect_ask
+
+
+@pytest.mark.asyncio
+async def test_prefix_critical_patterns_block_at_gate_with_yolo(registry):
+    """端到端：yolo + AllowAllBroker 下前缀命中必须被 gate 拦截。"""
+    from langcode.permission.broker import AllowAllBroker
+    from langcode.permission.pipeline import PermissionGate
+
+    gate = PermissionGate(PermissionService(mode="yolo"), AllowAllBroker())
+    outcome = await gate.check(_spec_of(registry, "bash"), {"command": "mkfs.ext4 /dev/sda"})
+    assert outcome is not None and outcome.ok is False

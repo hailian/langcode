@@ -7,6 +7,7 @@
 
 ### Fixed
 
+- 危险命令前缀模式（`mkfs.`、`of=/dev/` 等）整条失效（已复现）：无空白模式走词边界正则，但负向字符类含 `.`/`/`，前缀模式后接字母/数字时永远匹配不上——yolo 下 `mkfs.ext4 /dev/sda`、`echo of=/dev/sda > /tmp/x` 直接 ALLOW。修复：无空白模式中含标点（`.`/`/`/`=`/`:`/`-`）的按前缀匹配（其后跟词字符/路径符即命中，这正是模式要匹配的危险目标），纯单词模式仍走词边界（`halt` 不误报 `halted`）。含空白模式（`rm -rf /`）的命令边界逻辑不变。补参数化回归（旧代码实测 5 failed），并补 yolo+gate 端到端拦截断言（`permission/service.py`、`tests/test_permission.py`）。
 - yolo 模式下 critical 危险命令被端到端静默放行（README「critical 除外」承诺失效）：`PermissionService` 的 always-ask 门只实现在决策层（返回 ASK），但 `PermissionGate` 把 ASK 交给 broker 后，yolo 装配的 `AllowAllBroker` 无条件返回 allow，`rm -rf /`、`dd of=/dev/sda` 等不经任何确认直接执行（deny 因在 gate 层短路不受影响，critical 无此保护；workflow 引擎透传同一 broker，同样受影响）。修复：`DecisionResult` 增加 `critical` 标记描述决策来源；broker 协议增加 `is_interactive()` 能力标记（Interactive=True、AllowAll/DenyAll=False、SerializedApprovalBroker 透传内层）；gate 对「critical ASK + 非交互 broker」组合 fail-closed 拦截——自动放行/自动拒绝的 broker 都征求不到用户决策，critical 一律不放行。交互模式弹层行为不变，yolo 下普通命令不受影响。补端到端回归测试（真实 bash spec + 完整 gate+broker 链路，旧代码实测失败；`test_critical_risk_always_asks_even_yolo` 只断言 service 层正是漏测根因）（`permission/service.py`、`permission/broker.py`、`permission/pipeline.py`、`tests/test_permission.py`）。
 
 ## [0.3.0] - 2026-12-13
