@@ -108,6 +108,32 @@ async def test_system_message_prepended(registry, ctx):
     assert isinstance(first[-1], HumanMessage)
 
 
+async def test_system_prompt_assembled_once_per_graph(registry, ctx, monkeypatch):
+    """多轮循环中系统提示词只组装一次（此前每轮 call_model 重新组装）。"""
+    import langcode.agent.graph as graph_mod
+    from langcode.agent.runner import AgentCallbacks, AgentRunner
+
+    original = graph_mod.build_system_prompt
+    calls = []
+
+    def counting_build(*args, **kwargs):
+        calls.append(1)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(graph_mod, "build_system_prompt", counting_build)
+
+    model = MockModel.from_steps(
+        [
+            AIMessage(content="", tool_calls=[{"name": "glob", "args": {"pattern": "*"}, "id": "c1"}]),
+            AIMessage(content="done"),
+        ]
+    )
+    runner = AgentRunner(model, registry, ctx, thread_id="t_prompt_once")
+    await runner.run("你好", AgentCallbacks())
+    # 两轮 call_model（首轮调工具 + 收尾）只组装一次
+    assert len(calls) == 1
+
+
 async def test_unknown_tool_returns_error_to_model(registry, ctx):
     model = MockModel.from_steps(
         [

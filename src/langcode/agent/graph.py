@@ -65,6 +65,16 @@ def build_agent_graph(
     specs = {spec.name: spec for spec in registry.all()}
     lc_tools = registry.to_langchain_tools(ctx)
     model_with_tools = model.bind_tools(lc_tools)
+    # 系统提示词在图构建时组装一次：依赖项（工作目录/模型名/agent/skill 目录）
+    # 全部在构建期固定，call_model 每轮重新组装是纯浪费（长任务数百轮
+    # 每轮重复拼接 + 读 .git/HEAD）。日期跨天才变，会话内忽略。
+    system_content = build_system_prompt(
+        ctx.working_dir,
+        getattr(model, "model_name", "unknown"),
+        system_prefix=system_prefix,
+        agent_catalog=agent_catalog,
+        skill_catalog=skill_catalog,
+    )
 
     async def call_model(state: AgentState) -> dict[str, Any]:
         if state.get("turns", 0) >= max_turns:
@@ -74,15 +84,7 @@ def build_agent_graph(
                 "turns": state.get("turns", 0),
             }
         messages = list(state["messages"])
-        system = SystemMessage(
-            content=build_system_prompt(
-                ctx.working_dir,
-                getattr(model, "model_name", "unknown"),
-                system_prefix=system_prefix,
-                agent_catalog=agent_catalog,
-                skill_catalog=skill_catalog,
-            )
-        )
+        system = SystemMessage(content=system_content)
         # auto compact：上下文逼近窗口时用摘要替换旧消息（RemoveMessage 持久化删除）
         # 系统提示词每次请求都占窗口但不随消息持久化，作为固定开销计入触发判断
         compact_delta: dict[str, Any] | None = None
