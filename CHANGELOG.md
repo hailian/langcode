@@ -71,6 +71,7 @@
 - webfetch 响应体无字节上限：MB 级页面先全量下载进内存（`resp.text`）再被 run_tool 的 64K 截断——峰值内存与 HTML 转换开销都浪费，防线形同虚设。现在流式读取 `_read_body_capped`：按 `aiter_bytes` 累积，达 `_MAX_BODY_BYTES`（5MB）即停止下载并附截断说明，正文预处理（去标签）只作用于截断后的文本。补回归测试锁定超限截断与正常响应原样读完（`tools/webfetch.py`、`tests/test_tools.py`）。
 - bash 工具输出无流式：`_run_bash` 等 `communicate()` 一次性返回全部 stdout/stderr，长命令（npm install 等）执行期间对用户完全不可见。现在双流并发逐行泵送（stdout/stderr 并行读，各自收集保序），每行经 `ctx.extra["on_output"]` 回调实时推送（同步/异步回调皆可，异常不影响命令执行）；最终返回完整文本供模型分析。REPL 接线 `_on_tool_output` 实时渲染暗色输出行。补回归测试锁定逐行推送与结果完整（双重泵送修正了此前 `returncode` 为 None 的回归——gather 需含 `proc.wait()`）（`tools/bash.py`、`repl/app.py`、`tests/test_tools.py`）。
 - keep_recent_messages 固定值不随消息大小调整：最近 6 条本身很大（如一条 64K 字符的 bash 输出全在保留窗口内）时，microcompact 后视图仍超窗口预算，上游以超限拒绝——静态 keep 对「巨消息」场景没有防御。现在 graph 的视图构建改用 `adaptive_microcompact`：按预算逐步收缩保留窗口（每次 -1，下限 1），保证视图不超窗口；收缩只影响本轮发送视图，不改持久状态。补回归测试锁定「静态视图超预算 → 自适应视图达标且 user 消息保留」（`agent/compaction.py`、`agent/graph.py`、`tests/test_compaction.py`）。
+- auto compact 摘要生成期间 UI 无反馈：摘要是一次可能很慢的 LLM 请求（摘要模型响应慢时用户感知卡顿），此前在图节点内静默 await，用户不知道在压缩。现在 call_model 在触发压缩前经 `on_compaction` 回调告知 UI「正在压缩」，REPL 接线渲染提示行；回调兼容同步/异步两种形态。补回归测试锁定压缩触发时回调被调用（`agent/graph.py`、`agent/runner.py`、`repl/app.py`、`tests/test_compaction.py`）。
 
 ## [0.2.0] - 2026-12-12
 

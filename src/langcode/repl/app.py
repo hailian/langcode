@@ -554,6 +554,7 @@ class REPLApp:
                 skill_catalog=self._skill_catalog,
                 pre_tool_hook=self._pre_tool_hook,
                 post_tool_hook=self._post_tool_hook,
+                on_compaction=self._on_compaction,
             )
         return self._runner
 
@@ -637,6 +638,11 @@ class REPLApp:
         对短行不会阻塞；每行自成一个 print，保持滚动历史。
         """
         self.console.print(f"[dim]{line}[/dim]", markup=False, highlight=False)
+
+    async def _on_compaction(self, message: str) -> None:
+        """auto compact 摘要生成前的 UI 提示：压缩是一次可能很慢的 LLM 请求，
+        静默等待会让用户以为卡死。"""
+        self.renderer.info(message)
 
     # ---- workflow ----
 

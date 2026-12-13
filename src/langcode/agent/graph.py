@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 from collections.abc import Awaitable, Callable
 from typing import Any
 
@@ -40,6 +41,7 @@ def build_agent_graph(
     skill_catalog: list[tuple[str, str]] | None = None,
     pre_tool_hook: Callable[[str, dict[str, Any]], Awaitable[Any]] | None = None,
     post_tool_hook: Callable[[str, dict[str, Any], str], Awaitable[str | None]] | None = None,
+    on_compaction: Callable[[str], Awaitable[None]] | None = None,
 ) -> CompiledStateGraph:
     """构建 agent 图。
 
@@ -55,6 +57,7 @@ def build_agent_graph(
         adaptive_microcompact,
         apply_auto_compact,
         estimate_tokens,
+        should_auto_compact,
     )
 
     compaction_model = compaction_model or model
@@ -85,6 +88,13 @@ def build_agent_graph(
         compact_delta: dict[str, Any] | None = None
         if compaction_config is not None:
             overhead = estimate_tokens(system.content, compaction_config.estimate_scale)
+            if should_auto_compact(messages, compaction_config, overhead_tokens=overhead):
+                # 压缩摘要是一次可能很慢的 LLM 请求（摘要模型响应慢时用户感知卡顿），
+                # 先经回调告知 UI「正在压缩」，避免静默等待
+                if on_compaction is not None:
+                    result = on_compaction(f"上下文逼近窗口，正在压缩（摘要 {len(messages)} 条旧消息）…")
+                    if inspect.isawaitable(result):
+                        await result
             compact_delta = await apply_auto_compact(
                 compaction_model, messages, compaction_config, overhead_tokens=overhead
             )

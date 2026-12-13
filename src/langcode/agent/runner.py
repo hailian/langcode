@@ -69,6 +69,7 @@ class AgentRunner:
         skill_catalog: list[tuple[str, str]] | None = None,
         pre_tool_hook: Any | None = None,
         post_tool_hook: Any | None = None,
+        on_compaction: Any | None = None,
     ) -> None:
         self.thread_id = thread_id or uuid.uuid4().hex
         self._callbacks: AgentCallbacks | None = None
@@ -94,6 +95,7 @@ class AgentRunner:
             skill_catalog=skill_catalog,
             pre_tool_hook=pre_tool_hook,
             post_tool_hook=post_tool_hook,
+            on_compaction=on_compaction,
         )
         self.config = {"configurable": {"thread_id": self.thread_id}}
 

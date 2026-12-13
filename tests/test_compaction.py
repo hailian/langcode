@@ -269,6 +269,52 @@ async def test_graph_auto_compact_integration():
     assert any(isinstance(m, HumanMessage) and "上下文摘要" in str(m.content) for m in second)
 
 
+async def test_graph_compaction_notifies_before_summarizing():
+    """auto compact 摘要生成前经 on_compaction 回调告知 UI（此前静默阻塞）。"""
+    from pathlib import Path
+
+    from langcode.agent.runner import AgentRunner
+    from langcode.tools.base import ToolContext
+    from langcode.tools.registry import create_default_registry
+
+    notifications: list[str] = []
+    seen = []
+
+    class Inspect(MockModel):
+        def _stream(self, messages, stop=None, run_manager=None, **kwargs):
+            seen.append(list(messages))
+            yield from super()._stream(messages, stop, run_manager, **kwargs)
+
+    config = CompactionConfig(
+        context_window_tokens=1500, buffer_tokens=50, reserve_output_tokens=50, keep_recent_messages=2
+    )
+    import tempfile
+
+    tmp = tempfile.mkdtemp()
+    big_file = Path(tmp) / "big.txt"
+    big_file.write_text(PAD_TEXT * 200, encoding="utf-8")
+    model2 = Inspect.from_steps(
+        [
+            AIMessage(content="", tool_calls=[{"name": "read_file", "args": {"file_path": str(big_file)}, "id": "c1"}]),
+            AIMessage(content="读完了"),
+        ]
+    )
+    ctx2 = ToolContext(working_dir=Path(tmp), session_id="t3", extra={"todo_store": []})
+    runner2 = AgentRunner(
+        model2,
+        create_default_registry(),
+        ctx2,
+        thread_id="comp3",
+        compaction_config=config,
+        compaction_model=MockModel.reply("已读取大文件的全部内容。"),
+        on_compaction=notifications.append,
+    )
+    final = await runner2.run("读大文件")
+    assert final.content == "读完了"
+    # 压缩触发时 UI 收到提示（而非静默等待摘要 LLM 请求）
+    assert len(notifications) >= 1 and "压缩" in notifications[0]
+
+
 def test_repl_wires_configured_compaction_model(tmp_path, monkeypatch):
     """配置 compaction.model 时，REPL 用独立模型做压缩摘要；未配置则随主模型。"""
     import langcode.repl.app as repl_app
