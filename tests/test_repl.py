@@ -963,3 +963,38 @@ async def test_resume_without_args_lists_sessions(tmp_path):
         assert "（暂无会话）" in app.console.export_text()
     finally:
         app.store.close()
+
+
+def test_esc_watch_disabled_in_headless(tmp_path, monkeypatch):
+    """headless（-p 单轮 / workflow 子命令）显式关闭 Esc 监听。
+
+    旧实现只判「未注入 input_fn 且 stdin 是 tty」：从终端跑 -p 时监听
+    照常挂载，Esc 会取消单轮，与 README「-p 无此能力」的声明相反。
+    """
+    import sys
+
+    from langcode.config.models import langcodeConfig
+    from langcode.repl.app import REPLApp
+    from langcode.session.store import SessionStore
+
+    app = REPLApp(
+        langcodeConfig(provider={"mock": True}), working_dir=tmp_path,
+        console=Console(record=True, width=100), headless=True,
+        session_store=SessionStore(tmp_path / "e.db"),
+    )
+    try:
+        # 模拟真实终端（stdin 是 tty）+ 无注入输入：旧代码此组合会启用监听
+        monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+        assert app._esc_watch_enabled() is False
+        # 交互模式同条件下保持启用
+        app2 = REPLApp(
+            langcodeConfig(provider={"mock": True}), working_dir=tmp_path,
+            console=Console(record=True, width=100),
+            session_store=SessionStore(tmp_path / "e2.db"),
+        )
+        try:
+            assert app2._esc_watch_enabled() is True
+        finally:
+            app2.store.close()
+    finally:
+        app.store.close()

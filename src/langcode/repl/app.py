@@ -232,8 +232,14 @@ class REPLApp:
     # ---- ESC 中断 ----
 
     def _esc_watch_enabled(self) -> bool:
-        """是否启用裸 ESC 中断监听：仅真实交互会话（测试注入与 stdin 非 tty 时关闭）。"""
-        return self._input_fn is None and sys.stdin.isatty()
+        """是否启用裸 ESC 中断监听：仅真实交互会话。
+
+        headless（`-p` 单轮 / CLI workflow 子命令）显式关闭——此前只判
+        「未注入 input_fn 且 stdin 是 tty」，从终端跑 `-p` 时两者皆真，
+        监听照常挂载：Esc 会取消单轮（与 README「-p 无此能力」的声明相反），
+        且执行期间预敲的按键被 watcher 消费后无处排空。
+        """
+        return not self.headless and self._input_fn is None and sys.stdin.isatty()
 
     def _esc_stdin_fd(self) -> int | None:
         """ESC 监听读取的 fd；pytest 捕获模式下 stdin 无 fileno，返回 None 跳过。"""

@@ -7,6 +7,7 @@
 
 ### Fixed
 
+- `-p` 单轮模式在 tty 下 Esc 中断监听实际启用，与 README「非交互模式（-p）与无 tty 环境无此能力」的声明相反：`_esc_watch_enabled` 只判「未注入 input_fn 且 stdin 是 tty」，从终端跑 `-p` 时两者皆真，watcher 照常挂载——Esc 会取消 `-p` 的单轮（文档声称不可能），且执行期间用户预敲的按键被 watcher 消费后无处排空（`run_once` 从不读 `_esc_queued_input`），按键静默丢失。现在 headless 显式关闭监听（`not headless` 进入判定），交互模式行为不变。补回归测试：tty + 无注入输入组合下 headless 关闭、交互模式保持启用（旧代码实测失败）（`repl/app.py`、`tests/test_repl.py`）。
 - `/resume`（无参）什么都不显示且产生 never-awaited 协程警告：`app._pending_async = _cmd_sessions(app, "")` 的求值顺序是先执行右侧函数——`_cmd_sessions` 内部已把列表协程挂进 `_pending_async`，函数返回值 None 随后把它覆盖掉（实测挂载值为 None + `RuntimeWarning: coroutine '_list' was never awaited`），无参 `/resume` 本应列出会话供挑选，实际什么都不发生。现在列表逻辑抽为 `_list_sessions_coro(app)` 返回协程，`/resume` 无参与 `/sessions` 列表两条路径都直接表达式赋值，无中间函数二次赋值。补回归测试锁定协程挂载且可正常等待执行（旧代码实测失败）（`repl/commands.py`、`tests/test_repl.py`）。
 - Stop hook 补充轮的执行异常击穿整个 REPL：首轮异常在 `process_input` 被捕获渲染（REPL 存活），补充轮的 `runner.run` 却没有同样的 try/except——异常穿透 `process_input` 后，`run_interactive` 主循环只捕 `CancelledError/KeyboardInterrupt`，`cli.main` 也没有通用兜底，LLM 网络错误等会让 REPL 带裸 traceback 崩退。现在补充轮与首轮同一错误通道：异常渲染为错误行后返回 None，REPL 存活可继续输入。补回归测试：补充轮抛连接类异常时 `process_input` 返回 None、错误已渲染、不向上抛（旧代码实测失败）（`repl/app.py`、`tests/test_repl.py`）。
 - 手动 `/compact` 忽略 `compaction.model` 配置：auto compact 用配置的独立摘要模型（`_build_compaction_model`），手动压缩却直接用主模型（`self._model or build_model(...)`）——配置了更便宜摘要模型（如 glm-4.7-air）的用户手动压缩照样烧主模型，同一配置两种压缩两套口径。现在 `compact_now` 与 auto compact 同口径：优先独立摘要模型，未配置回退主模型。补回归测试锁定 `compact_now` 经 `_build_compaction_model` 取模型且摘要由该模型生成（旧代码实测失败）（`repl/app.py`、`tests/test_compaction.py`）。
