@@ -34,6 +34,10 @@ _MODE_PROMPT_STYLES = {
 # （持续守护类场景），但不可无限续——防 hook 死循环
 MAX_STOP_HOOK_CONTINUES = 3
 
+# task 派发深度上限：allow_subagents=true 的 profile 逐层声明才可再派发，
+# 此上限兜底防配置失误的多层嵌套失控（正常任务远达不到）
+MAX_SUBAGENT_DEPTH = 3
+
 
 class REPLApp:
     """一个应用实例对应一个会话；交互循环与 -p 单轮模式共用。"""
@@ -697,9 +701,19 @@ class REPLApp:
     async def _dispatch_subagent(
         self, prompt: str, profile_name: str, parent_ctx: ToolContext
     ) -> str:
-        """task 工具的派发入口：按 profile 构建子代理并跑到完成。"""
+        """task 工具的派发入口：按 profile 构建子代理并跑到完成。
+
+        派发深度在此检查（而非 SubagentRunner）：每层 ctx 记录 subagent_depth，
+        allow_subagents=true 的 profile 逐层声明才可能继续派发，深度上限兜底
+        防配置失误导致的多层嵌套失控。
+        """
         from langcode.subagent.runner import SubagentRunner
 
+        if int(parent_ctx.extra.get("subagent_depth", 0)) >= MAX_SUBAGENT_DEPTH:
+            return (
+                f"错误: 子代理派发深度已达上限（{MAX_SUBAGENT_DEPTH}），"
+                "停止继续派发；请在当前层完成任务后返回结论"
+            )
         profile = self.agent_profiles.get(profile_name)
         if profile is None:
             return f"错误: 未知子代理类型 {profile_name}（可用: {', '.join(self.agent_profiles)}）"
@@ -714,6 +728,9 @@ class REPLApp:
             cleanup_error_notifier=self._notify_checkpoint_cleanup_failure,
             # 注入父会话活动权限服务：会话级「总是允许」与子代理双向互通
             permission_service=self.permission_service,
+            # allow_subagents=true 的子代理用同一入口再派发（防递归由
+            # profile 显式声明 + 深度上限两层兜底）
+            dispatcher=self._dispatch_subagent,
         )
         return await runner.run(profile, prompt, parent_ctx)
 

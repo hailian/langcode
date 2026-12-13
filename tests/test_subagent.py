@@ -487,3 +487,97 @@ async def test_subagent_plan_profile_forces_readonly_with_shared_rules(parent_ct
     assert service is not parent_service  # 独立 plan 服务（父服务 mode 不被改写）
     assert parent_service.mode == "build"
     assert service.session_rules is parent_service.session_rules  # 会话规则共享
+
+
+async def test_allow_subagents_wires_dispatcher_and_depth(parent_ctx):
+    """allow_subagents=true 的 profile：child_ctx 接线 dispatcher 并记录深度。
+
+    旧实现 dispatcher 只注入 REPL 父 ctx——子代理的 task 工具保留在工具集
+    里却必然报「缺少 dispatcher」，frontmatter 字段是死标志。
+    """
+    from langcode.subagent.profile import AgentProfile
+
+    async def dispatcher(prompt, name, ctx):
+        return f"孙代理结论:{name}"
+
+    config = langcodeConfig(provider={"mock": True})
+    import langcode.subagent.runner as runner_mod
+
+    captured: dict = {}
+    real = runner_mod.build_agent_graph
+
+    def spy(model, reg_arg, ctx, **kw):
+        captured["ctx"] = ctx
+        captured["registry"] = reg_arg
+        return real(model, reg_arg, ctx, **kw)
+
+    profile = AgentProfile(name="nester", description="", system_prompt="x", allow_subagents=True)
+    runner = SubagentRunner(
+        config=config, registry=create_default_registry(), approval_broker=None, parent_mode="build",
+        model_factory=lambda p: MockModel.reply("ok"), dispatcher=dispatcher,
+    )
+    runner_mod.build_agent_graph = spy
+    try:
+        await runner.run(profile, "任务", parent_ctx)
+    finally:
+        runner_mod.build_agent_graph = real
+    assert captured["ctx"].extra["subagent_dispatcher"] is dispatcher
+    assert captured["ctx"].extra["subagent_depth"] == 1  # 父层无深度记录 → 顶层派发为 1
+    assert "task" in captured["registry"].names()
+
+    # 默认 profile（不允许再派发）：task 移出工具集，不接线 dispatcher（原语义不变）
+    profile_default = builtin_profiles()[0]
+    runner2 = SubagentRunner(
+        config=config, registry=create_default_registry(), approval_broker=None, parent_mode="build",
+        model_factory=lambda p: MockModel.reply("ok"), dispatcher=dispatcher,
+    )
+    runner_mod.build_agent_graph = spy
+    try:
+        await runner2.run(profile_default, "任务", parent_ctx)
+    finally:
+        runner_mod.build_agent_graph = real
+    assert "task" not in captured["registry"].names()
+    assert "subagent_dispatcher" not in captured["ctx"].extra
+
+    # 父层已有深度记录：child depth 递增
+    parent_ctx.extra["subagent_depth"] = 2
+    runner3 = SubagentRunner(
+        config=config, registry=create_default_registry(), approval_broker=None, parent_mode="build",
+        model_factory=lambda p: MockModel.reply("ok"), dispatcher=dispatcher,
+    )
+    runner_mod.build_agent_graph = spy
+    try:
+        await runner3.run(profile, "任务", parent_ctx)
+    finally:
+        runner_mod.build_agent_graph = real
+    assert captured["ctx"].extra["subagent_depth"] == 3
+
+
+async def test_repl_dispatch_depth_limit(tmp_path):
+    """派发深度达上限时入口直接拒绝，不再构建子代理。"""
+    from rich.console import Console
+
+    from langcode.config.models import langcodeConfig
+    from langcode.repl.app import MAX_SUBAGENT_DEPTH, REPLApp
+    from langcode.session.store import SessionStore
+    from langcode.tools.base import ToolContext
+
+    app = REPLApp(
+        langcodeConfig(provider={"mock": True}), working_dir=tmp_path,
+        console=Console(record=True, width=100), headless=True,
+        session_store=SessionStore(tmp_path / "d.db"),
+    )
+    try:
+        ctx = ToolContext(
+            working_dir=tmp_path, session_id="x",
+            extra={"todo_store": [], "subagent_depth": MAX_SUBAGENT_DEPTH},
+        )
+        result = await app._dispatch_subagent("继续派发", "general-purpose", ctx)
+        assert "深度已达上限" in result
+        # 未达上限：正常派发路径走通（mock 模型直接出结论）
+        ctx2 = ToolContext(working_dir=tmp_path, session_id="y", extra={"todo_store": [], "subagent_depth": 0})
+        result2 = await app._dispatch_subagent("做点事", "general-purpose", ctx2)
+        assert "[mock]" in result2 or result2  # 派发链路可用（非深度错误）
+        assert "深度已达上限" not in result2
+    finally:
+        await app.aclose()

@@ -17,6 +17,7 @@ from langcode.permission.service import PermissionService
 from langcode.subagent.profile import AgentProfile
 from langcode.tools.base import ToolContext
 from langcode.tools.registry import ToolRegistry
+from langcode.tools.task import SubagentDispatcher
 
 ModelFactory = Callable[[AgentProfile], BaseChatModel]
 ToolEventForwarder = Callable[[str, str, dict[str, Any]], Awaitable[None]]
@@ -38,6 +39,7 @@ class SubagentRunner:
         compaction_config: Any | None = None,
         cleanup_error_notifier: CleanupErrorNotifier | None = None,
         permission_service: Any | None = None,
+        dispatcher: SubagentDispatcher | None = None,
     ) -> None:
         self.config = config
         self.registry = registry
@@ -51,6 +53,10 @@ class SubagentRunner:
         # 父会话活动权限服务（可选注入）：会话级「总是允许」规则与子代理互通。
         # 未注入时（headless/测试）退化为一次性服务，行为与旧版一致
         self.permission_service = permission_service
+        # task 派发入口（可选）：allow_subagents=true 的 profile 在子代理 ctx
+        # 接线后才能真正再派发（旧实现 child_ctx 从未注入 dispatcher，
+        # frontmatter 的 allow_subagents 是「schema 里有、执行必报错」的死标志）
+        self.dispatcher = dispatcher
 
     def _default_model_factory(self, profile: AgentProfile) -> BaseChatModel:
         config = self.config.model_copy(deep=True)
@@ -73,6 +79,12 @@ class SubagentRunner:
         disallowed = set(profile.disallowed_tools)
         if not profile.allow_subagents:
             disallowed.add("task")
+        elif self.dispatcher is not None:
+            # 显式声明允许再派发的 profile：接线派发入口并记录深度
+            # （task 工具按 ctx.extra["subagent_dispatcher"] 判可用性；
+            # 深度上限的检查在派发入口 _dispatch_subagent 侧执行）
+            child_ctx.extra["subagent_dispatcher"] = self.dispatcher
+            child_ctx.extra["subagent_depth"] = int(parent_ctx.extra.get("subagent_depth", 0)) + 1
         child_registry = self.registry.filter_names(profile.tools, disallowed)
         if "skill" in child_registry.names() and "skill_loader" in parent_ctx.extra:
             # skill 工具按需读 SKILL.md：子代理保留该工具就必须接线 loader，
