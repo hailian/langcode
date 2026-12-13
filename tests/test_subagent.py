@@ -145,6 +145,40 @@ async def test_subagent_cleanup_checks_thread_checkpoint(parent_ctx):
     assert not threads, f"子代理检查点线程未清理: {threads}"
 
 
+async def test_subagent_cleanup_failure_notified_not_silent(parent_ctx, monkeypatch):
+    """检查点清理失败不再静默：结果不受影响，但失败经通知器上报。"""
+    from langgraph.checkpoint.memory import InMemorySaver
+
+    config = langcodeConfig(provider={"mock": True})
+    saver = InMemorySaver()
+
+    async def broken_delete(thread_id: str) -> None:
+        raise OSError("database is locked")
+
+    monkeypatch.setattr(saver, "adelete_thread", broken_delete)
+
+    notices: list[str] = []
+
+    async def notify(message: str) -> None:
+        notices.append(message)
+
+    runner = SubagentRunner(
+        config=config,
+        registry=create_default_registry(),
+        approval_broker=None,
+        parent_mode="yolo",
+        checkpointer=saver,
+        model_factory=lambda profile: MockModel.reply("结论"),
+        cleanup_error_notifier=notify,
+    )
+    profile = builtin_profiles()[0]
+    result = await runner.run(profile, "任务", parent_ctx)
+    # 清理失败不影响子代理结果
+    assert result == "结论"
+    # 失败被上报而非静默吞掉
+    assert len(notices) == 1 and "清理失败" in notices[0] and "database is locked" in notices[0]
+
+
 async def test_task_tool_dispatch_via_ctx(tmp_path, parent_ctx):
     config = langcodeConfig(provider={"mock": True})
     registry = create_default_registry()

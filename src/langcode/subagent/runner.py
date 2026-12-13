@@ -20,6 +20,7 @@ from langcode.tools.registry import ToolRegistry
 
 ModelFactory = Callable[[AgentProfile], BaseChatModel]
 ToolEventForwarder = Callable[[str, str, dict[str, Any]], Awaitable[None]]
+CleanupErrorNotifier = Callable[[str], Awaitable[None]]
 
 
 class SubagentRunner:
@@ -35,6 +36,7 @@ class SubagentRunner:
         model_factory: ModelFactory | None = None,
         event_forwarder: ToolEventForwarder | None = None,
         compaction_config: Any | None = None,
+        cleanup_error_notifier: CleanupErrorNotifier | None = None,
     ) -> None:
         self.config = config
         self.registry = registry
@@ -44,6 +46,7 @@ class SubagentRunner:
         self.model_factory = model_factory or self._default_model_factory
         self.event_forwarder = event_forwarder
         self.compaction_config = compaction_config
+        self.cleanup_error_notifier = cleanup_error_notifier
 
     def _default_model_factory(self, profile: AgentProfile) -> BaseChatModel:
         config = self.config.model_copy(deep=True)
@@ -93,12 +96,26 @@ class SubagentRunner:
             )
         finally:
             # 子会话是临时的：最终文本已回传父会话，检查点数据不再复用，
-            # 运行结束即清理，防子线程数据在库中只增不减（长期使用膨胀）
+            # 运行结束即清理，防子线程数据在库中只增不减（长期使用膨胀）。
+            # 清理失败不影响子代理结果（文本已返回），但不再静默吞掉——
+            # 静默会让检查点数据在库中只增不减且无任何线索，失败经
+            # cleanup_error_notifier 上报给父级展示（运行器未接线时降级为日志）
             if self.checkpointer is not None and hasattr(self.checkpointer, "adelete_thread"):
                 try:
                     await self.checkpointer.adelete_thread(child_session_id)
-                except Exception:  # noqa: BLE001 —— 清理失败不影响子代理结果
-                    pass
+                except Exception as exc:  # noqa: BLE001 —— 清理失败不影响子代理结果
+                    if self.cleanup_error_notifier is not None:
+                        await self.cleanup_error_notifier(
+                            f"子代理检查点清理失败（thread {child_session_id[:8]}）："
+                            f"{type(exc).__name__}: {exc}——数据可能残留，长期使用建议检查存储"
+                        )
+                    else:
+                        import logging
+
+                        logging.getLogger(__name__).warning(
+                            "子代理检查点清理失败（thread %s）：%s: %s",
+                            child_session_id[:8], type(exc).__name__, exc,
+                        )
         for message in reversed(result.get("messages", [])):
             if isinstance(message, AIMessage):
                 text = message.content if isinstance(message.content, str) else str(message.content)

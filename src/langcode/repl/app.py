@@ -610,8 +610,13 @@ class REPLApp:
             checkpointer=self.checkpointer,
             compaction_config=self.config.compaction,
             event_forwarder=self._forward_subagent_event,
+            cleanup_error_notifier=self._notify_checkpoint_cleanup_failure,
         )
         return await runner.run(profile, prompt, parent_ctx)
+
+    async def _notify_checkpoint_cleanup_failure(self, message: str) -> None:
+        """子代理检查点清理失败的 UI 通道（清理失败不影响结果，但不可静默）。"""
+        self.renderer.info(message)
 
     async def _forward_subagent_event(
         self, agent_name: str, kind: str, payload: dict[str, Any]
@@ -669,6 +674,8 @@ class REPLApp:
             self.console.print(f"[dim]步骤 {payload['step']} 完成:\n{preview}[/dim]")
         elif kind == "step_skip":
             self.renderer.info(f"跳过步骤 {payload['step']}: {payload['reason']}")
+        elif kind == "step_error":
+            self.renderer.error(str(payload.get("message", "")))
         elif kind == "artifact":
             self.renderer.info(f"产出文件: {payload['path']}")
 

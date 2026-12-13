@@ -133,6 +133,10 @@ class WorkflowEngine:
         if self.on_step_event:
             await self.on_step_event(kind, payload)
 
+    async def _notify_cleanup_failure(self, message: str) -> None:
+        """子代理检查点清理失败的步骤事件通道（不静默吞掉）。"""
+        await self._emit("step_error", {"message": message})
+
     async def _run_agent_step(self, step: WorkflowStep, task: str, parent_ctx: ToolContext) -> str:
         profile = self.profiles.get(step.agent)
         if profile is None:
@@ -145,6 +149,8 @@ class WorkflowEngine:
             model_factory=self.model_factory,
             # 与 REPL task 派发一致：workflow 子代理同样接入压缩配置，长任务不撑爆子上下文
             compaction_config=self.config.compaction,
+            # 检查点清理失败上报（step_error 事件），不静默吞掉
+            cleanup_error_notifier=self._notify_cleanup_failure,
         )
         ctx = ToolContext(
             working_dir=parent_ctx.working_dir,

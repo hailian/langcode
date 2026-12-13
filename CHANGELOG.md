@@ -66,6 +66,7 @@
 - 权限模式切换后会话级「总是允许」规则的去向用户不可见：切换模式不改变已批准规则（延续生效是合理语义），但 plan 下这些规则实际不参与判定——plan 的只读闸门在判定顺序第 2 步直接 DENY 非只读工具，规则位（步骤 7）根本不触达，用户以为「切回 build 就恢复规则」却看到误判。现在 `set_permission_mode` 统一输出切换提示：有会话规则时显式说明去向——切到 plan「不再生效（切回可恢复）」，其它模式「继续生效（/permissions 查看）」；`/mode` 命令的重复输出移除。补回归测试锁定三态行为（规则延续/plan 下不被豁免/切回恢复）（`repl/app.py`、`repl/commands.py`、`tests/test_repl.py`）。
 - AgentRunner 无 broker 兜底方向与其他路径相反：嵌入方传入 permission_service 但忘记传 broker 时，AgentRunner 默认注入 AllowAllStub（放行），而 REPL headless（DenyAllBroker）与 workflow 引擎都是「宁拒勿放」——同一套权限系统两种兜底口径，放行会静默放大授权。现在统一为 fail-closed：删除 AllowAllStub，兜底改 DenyAllStub（拒绝），嵌入方必须显式接线审批通道。补回归测试锁定无 broker 时工具被拒（`agent/runner.py`、`tests/test_permission.py`）。
 - SessionStore 同步方法仍可被直接调用绕过异步门面：虽然提供了 aget 系列异步门面，但 create_session/get/find/list_sessions/delete/touch 同步方法公开可调——CLI sessions 子命令（同步 argparse 路径豁免）与新增调用点漏包 to_thread 即阻塞事件循环，约定靠自觉。现在同步方法加运行守卫 `_assert_no_running_loop`：事件循环内直接调用抛 RuntimeError 并指引改用异步门面（to_thread 工作线程无循环，不受误伤）；REPL 与测试的循环内同步调用点全部改走门面。补回归测试锁定守卫报错与门面可用（`session/store.py`、`tests/test_session.py`、`tests/test_repl.py`）。
+- 子代理检查点清理失败静默吞掉：`SubagentRunner.run` 的 finally 块 `except Exception: pass`——清理失败（如数据库锁）时子代理数据在库中只增不减且无任何线索，长期使用库膨胀完全无感。现在清理失败经 `cleanup_error_notifier` 回调上报给父级（REPL 渲染为警告；workflow 引擎经新增 step_error 事件并在 `_render_step_event` 渲染；未接线时降级为 logging.warning），子代理结果不受影响。补回归测试锁定失败上报且不阻断结果（`subagent/runner.py`、`repl/app.py`、`workflow/engine.py`、`tests/test_subagent.py`）。
 
 ## [0.2.0] - 2026-12-12
 
