@@ -83,16 +83,16 @@ async def test_image_input_builds_multimodal_message(tmp_path):
     img.write_bytes(b"\x89PNG\r\n\x1a\nfake-bytes")
     try:
         await app._ensure_session()
-        blocks = app._image_content("photo.png")
+        blocks = await app._image_content("photo.png")
         assert blocks is not None
         assert blocks[0]["type"] == "text"
         assert blocks[1]["type"] == "image_url"
         assert blocks[1]["image_url"]["url"].startswith("data:image/png;base64,")
 
         # 非图片路径与普通文本不触发多模态
-        assert app._image_content("readme.md") is None
-        assert app._image_content("普通文本输入") is None
-        assert app._image_content("不存在.png") is None
+        assert await app._image_content("readme.md") is None
+        assert await app._image_content("普通文本输入") is None
+        assert await app._image_content("不存在.png") is None
 
         # 全链路：图片输入经 process_input 产出正常回复
         await app.process_input("photo.png")
@@ -779,11 +779,11 @@ async def test_oversized_image_rejected_at_input(app, tmp_path):
     small = tmp_path / "small.png"
     small.write_bytes(b"\x89PNG" + b"ok")
 
-    assert app._image_content(str(big)) is None  # 超限：拒绝
+    assert await app._image_content(str(big)) is None  # 超限：拒绝
     out = app.console.export_text()
     assert "图片过大" in out and "裁剪" in out
 
-    content = app._image_content(str(small))  # 正常：构造内容块
+    content = await app._image_content(str(small))  # 正常：构造内容块
     assert content is not None
     assert content[0]["text"].count("small.png") == 1
     assert content[1]["image_url"]["url"].startswith("data:image/png;base64,")

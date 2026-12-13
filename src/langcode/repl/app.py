@@ -831,12 +831,14 @@ class REPLApp:
     # 才由上游报错，撑爆窗口前没有拦截点（参考 read_file 的 10MB 防线）
     MAX_IMAGE_BYTES = 10 * 1024 * 1024
 
-    def _image_content(self, user_text: str) -> list[dict] | None:
+    async def _image_content(self, user_text: str) -> list[dict] | None:
         """用户输入指向图片文件时构造多模态内容块（text + image_url data URL）。
 
         模型不支持多模态时由上游报错（fail loud 而非静默丢图）。
         超过 MAX_IMAGE_BYTES 的图片拒绝：base64 后约放大 33%，在入参侧
         拦截并引导改用文件描述/裁剪后的小图，而非等上下文爆炸。
+        文件 stat + 读字节是同步 I/O：放 to_thread，避免接近 10MB 上限的
+        大图读取阻塞事件循环（与 fs 工具、grep 的 to_thread 口径一致）。
         """
         candidate = Path(user_text.strip()).expanduser()
         if not candidate.is_absolute():
@@ -844,8 +846,7 @@ class REPLApp:
         if not candidate.is_file() or candidate.suffix.lower() not in self._IMAGE_EXTS:
             return None
         try:
-            size = candidate.stat().st_size
-            data = candidate.read_bytes()
+            size, data = await asyncio.to_thread(self._read_image_bytes, candidate)
         except OSError:
             return None
         if size > self.MAX_IMAGE_BYTES:
@@ -863,6 +864,11 @@ class REPLApp:
             {"type": "text", "text": f"用户附上了图片 {candidate}，请分析其中的内容。"},
             {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{encoded}"}},
         ]
+
+    def _read_image_bytes(self, candidate: Path) -> tuple[int, bytes]:
+        """同步读图片字节（供 to_thread 调用）：返回 (大小, 数据)。"""
+        stat = candidate.stat()
+        return stat.st_size, candidate.read_bytes()
 
     async def clear_history(self) -> None:
         """清空对话上下文（todo 清单保留）。
@@ -1001,7 +1007,7 @@ class REPLApp:
         await self._maybe_title_session(stripped)
         history = None if self.checkpointer is not None else self.history
         # 图片输入：用户消息直接指向图片文件时构造多模态内容块（text + image_url）
-        multimodal = self._image_content(stripped) if stripped else None
+        multimodal = await self._image_content(stripped) if stripped else None
         try:
             final = await self._run_turn(
                 self.runner.run(
