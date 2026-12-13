@@ -28,12 +28,33 @@ def test_render_template():
 
 
 def test_strip_exit_code_with_truncation_notice():
-    """截断说明盖在 exit code 行之后时，两层都剥掉，不残留进模板插值。"""
+    """截断说明盖在 exit code 行之后时，两层都剥掉，不残留进模板插值。
+
+    用 tools/base._truncate 的真实输出构造（中文「输出已截断」）——旧实现
+    正则找英文 "output was truncated"，生产中永不命中，截断时 exit code 行
+    剥不掉、残留进模板插值。
+    """
+    from langcode.tools.base import _truncate
     from langcode.workflow.engine import strip_exit_code
 
+    # 生产形态：截断切点恰落在 exit code 行末，说明直接压在其后
+    cut = len("hello\n[exit code: 0]")
+    truncated = _truncate("hello\n[exit code: 0]\nTAIL" + "x" * 50, cut)
+    assert truncated.startswith("hello\n[exit code: 0]\n…[输出已截断")
+    assert strip_exit_code(truncated) == "hello"
+
+    cut2 = len("a\nb\n[exit code: 2]")
+    truncated2 = _truncate("a\nb\n[exit code: 2]\nTAIL" + "x" * 50, cut2)
+    assert strip_exit_code(truncated2) == "a\nb"
+
+    # 说明底下不是 exit code 行（切点在普通内容处）：截断信息保留
+    cut3 = len("正文第一行\n")
+    truncated3 = _truncate("正文第一行\n第二行" + "x" * 50, cut3)
+    stripped3 = strip_exit_code(truncated3)
+    assert "输出已截断" in stripped3
+
+    # 无截断：直接剥尾部 exit code 行
     assert strip_exit_code("hello\n[exit code: 0]") == "hello"
-    assert strip_exit_code("hello\n[exit code: 0]\n…[output was truncated: 原始 100 字符 > 64 上限。]") == "hello"
-    assert strip_exit_code("a\nb\n[exit code: 2]\n…[output was truncated…]") == "a\nb"
     assert strip_exit_code("正文") == "正文"
 
 

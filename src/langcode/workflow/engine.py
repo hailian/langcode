@@ -75,8 +75,10 @@ def split_fanout_items(output: str) -> list[str]:
 
 
 _EXIT_CODE_RE = re.compile(r"^\[exit code: -?\d+\]\s*$")
-# run_tool 的截断说明（附在输出尾部，可能盖在 exit code 行之后）
-_TRUNCATION_NOTICE_RE = re.compile(r"^…\[output was truncated.*")
+# run_tool 的截断说明（附在输出尾部，可能盖在 exit code 行之后）。
+# 文案必须与 tools/base._truncate 的真实输出一致（"…[输出已截断：原始 N 字符 …]"）
+# ——旧正则找英文 "output was truncated"，生产中永不命中，截断时 exit code 行剥不掉
+_TRUNCATION_NOTICE_RE = re.compile(r"^…\[输出已截断[：:]")
 
 
 def strip_exit_code(output: str) -> str:
