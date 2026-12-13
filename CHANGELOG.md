@@ -27,6 +27,7 @@
 
 ### Added
 
+- 新增 `agents.md` 开发指南（仓库根）：面向编码 agent 与人类开发者的入口文档——常用命令（`.venv/bin/pytest` / `ruff check` / `scripts/smoke.sh` / 清华源安装，提交前基线与 CI 矩阵）、架构地图（src/langcode 各模块职责 + 关键机制速查：工具管线元数据、权限八级判定序、配置分层合并、子代理防递归、凭据剥离统一走 `proc_env.sanitized_env`）、目录约定（`.langcode/` 布局与 `examples/` 示例索引）、提交规范（一功能一提交 + 先更 CHANGELOG + 回归测试「旧代码实测失败」口径）与代码约定（StrictBaseModel、ToolSpec 元数据完整声明、离线 MockModel 测试、session 异步门面）（`agents.md`）。
 - Shift+Tab 实时切换权限模式：REPL 输入栈从 rich `Console.input()`（builtins.input + readline，无按键绑定机制）迁移到 prompt_toolkit `PromptSession`，`Shift+Tab`（Keys.BackTab）在输入任何内容时即时按 `plan → build → edit → yolo → plan` 循环切换（无需回车，缓冲区文本保留），提示符右侧实时显示当前模式（plan 青/build 绿/edit 黄/yolo 红），启动横幅与 `/mode` 无参输出附带切换提示。`set_permission_mode` 入口补非法模式校验（ValueError），模式常量上移为 `config.models.PERMISSION_MODES` 供命令表/循环共用；输入调用抽象为可注入 `_input_fn` 供测试替换（Ctrl+C/Ctrl+D 异常契约与 input() 一致，REPL 主循环与中断语义不变）（`repl/app.py`、`repl/commands.py`、`config/models.py`、`pyproject.toml`）。
 - Esc 键中断当前操作：agent 回合（流式响应/工具调用）运行期间 prompt_toolkit 不在读输入、SIGINT 只能整轮取消，现在 `process_input` 把 `runner.run` 包成 task 并挂载 ESC 监听协程——cbreak + `select` 轮询 stdin，读到孤立 `0x1b`（终端裸 Esc；以 Esc 开头的方向键等转义序列同一读里带后续字节，不误触）即取消回合任务并提示「已用 Esc 中断当前操作」，Ctrl+C 语义保持不变（提示区分两种来源）。仅真实交互会话启用（`_input_fn` 注入的测试路径与非 tty stdin 自动关闭）；stdin 无 fileno（pytest 捕获）或 fd 非终端（`termios.error`）时安全降级为不监听；回合结束即 `TCSADRAIN` 恢复终端规范模式。补正反两例回归测试（裸 ESC 中断生效、`\x1b[A` 方向键不误触）（`repl/app.py`）。
 
