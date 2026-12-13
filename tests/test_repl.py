@@ -342,6 +342,28 @@ def test_session_title_chinese_truncates_by_char():
     assert len(title) == 41  # 40 字 + 省略号
 
 
+async def test_reload_config_applies_changes_and_keeps_session_state(app, tmp_path):
+    """/reload 重读配置：权限/模型变化即时应用，会话规则与会话消息保留。"""
+    import json
+
+    config_path = tmp_path / ".langcode" / "config.json"
+    config_path.parent.mkdir()
+    config_path.write_text(
+        json.dumps({"permission": {"mode": "edit", "allow": ["bash:echo *"]}}), encoding="utf-8"
+    )
+    assert await app.reload_config() is True
+    assert app.permission_service.mode == "edit"
+    assert "bash:echo *" in app.permission_service.rules.allow
+    # 会话内规则保留
+    app.permission_service.session_rules.grant("bash", {"command": "pytest tests/"})
+    assert await app.reload_config() is True
+    assert app.permission_service.session_rules.match("bash", {"command": "pytest tests/"})
+
+
+async def test_reload_config_reports_no_change(app):
+    assert await app.reload_config() is True  # 无变化也正常返回
+
+
 def test_prompt_session_backtab_binding(app):
     """prompt_toolkit 会话注册 Shift+Tab（Keys.BackTab）键绑定，供实时循环切换。"""
     from prompt_toolkit.keys import Keys

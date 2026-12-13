@@ -74,6 +74,7 @@
 - auto compact 摘要生成期间 UI 无反馈：摘要是一次可能很慢的 LLM 请求（摘要模型响应慢时用户感知卡顿），此前在图节点内静默 await，用户不知道在压缩。现在 call_model 在触发压缩前经 `on_compaction` 回调告知 UI「正在压缩」，REPL 接线渲染提示行；回调兼容同步/异步两种形态。补回归测试锁定压缩触发时回调被调用（`agent/graph.py`、`agent/runner.py`、`repl/app.py`、`tests/test_compaction.py`）。
 - 会话标题固定取首行前 40 字：多行输入的礼貌性短应答（「好的」「继续」）会占掉标题，正文任务行丢失；英文长句在 40 字符处硬切断词。现在 `_compose_session_title`：首行过短（<8 字符）且后续有更长行时改用最长行；截断优先在词边界（40 字符内最后空格，前段 <20 字符不断词），中文无空格自然按字符截断。补三例回归（短应答跳过/词边界截断/中文按字符）（`repl/app.py`、`tests/test_repl.py`）。
 - .env 加载的 venv 回退失效：`_load_dotenv` 是「venv 根 or cwd」二选一——venv 根被检测到（pyvenv.cfg 存在）但其下没有 .env 时直接返回空，即使 cwd 有 .env 也不加载。自定义 venv 路径（venv 不在项目同级）时配置静默丢失，API key 找不到却无线索。现在按序尝试两个候选：venv 同级优先（README 声明语义），无 .env 时回退 cwd，都不存在才返回空。补回归测试锁定回退生效（`config/loader.py`、`tests/test_config.py`）。
+- 配置无热重载：配置在启动时加载一次，运行中修改 `config.json`/`.env` 不生效（唯一运行时变更入口是 `/mode`）。现在新增 `/reload` 命令：`reload_config` 重读分层配置并对比应用变化——模型端点/名称变化清缓存模型（下轮重建）、权限模式/规则变化重建权限服务（会话内「总是允许」规则保留）、压缩阈值变化下轮 call_model 生效；JSON 损坏等加载失败保持旧配置并提示。补两例回归（变化应用+会话规则保留/无变化正常返回）（`repl/app.py`、`repl/commands.py`、`tests/test_repl.py`）。
 
 ## [0.2.0] - 2026-12-12
 

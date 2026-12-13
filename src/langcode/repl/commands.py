@@ -149,6 +149,11 @@ def _cmd_compact(app: REPLApp, _args: str) -> None:
     app._pending_async = app.compact_now()
 
 
+def _cmd_reload(app: REPLApp, _args: str) -> None:
+    """/reload：重读配置文件并应用变化项（模型/权限/压缩），会话状态保留。"""
+    app._pending_async = app.reload_config()
+
+
 def _cmd_workflow(app: REPLApp, args: str) -> None:
     parts = args.split()
     if not parts or parts[0] in ("list", ""):
@@ -234,6 +239,7 @@ BUILTIN_COMMANDS: list[SlashCommand] = [
     SlashCommand("mcp", "查看 MCP server 状态", _cmd_mcp),
     SlashCommand("workflow", "workflow 列表/运行: /workflow list | run <name> [k=v]", _cmd_workflow),
     SlashCommand("compact", "手动压缩上下文（摘要替换旧消息）", _cmd_compact),
+    SlashCommand("reload", "重读配置文件并应用变化（模型/权限/压缩）", _cmd_reload),
     SlashCommand("clear", "清空本轮会话上下文", _cmd_clear),
     SlashCommand("version", "显示版本", _cmd_version),
     SlashCommand("quit", "退出（/exit 同义）", _cmd_quit),

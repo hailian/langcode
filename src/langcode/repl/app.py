@@ -489,6 +489,58 @@ class REPLApp:
         await self.mcp.aclose()
         self.store.close()
 
+    async def reload_config(self) -> bool:
+        """/reload：重读配置文件并应用变化项（不动会话上下文与会话规则）。
+
+        配置在启动时加载一次，运行中修改 config.json/.env 不生效。
+        现在重读分层配置并对比应用：模型端点/权限模式/压缩阈值等运行时
+        生效项即时刷新；会话内「总是允许」规则、todo 清单、会话消息均
+        不受影响。应用失败（如 JSON 损坏）保持旧配置并提示。
+        """
+        from langcode.config.loader import load_config
+
+        try:
+            fresh = load_config(cwd=self.working_dir)
+        except ValueError as exc:
+            self.renderer.error(f"配置重载失败，保持旧配置: {exc}")
+            return False
+        old = self.config
+        # provider：模型端点/名称变化需重建模型（runner 惰性构建，直接替换即可）
+        provider_changed = (
+            fresh.provider.model != old.provider.model
+            or fresh.provider.base_url != old.provider.base_url
+            or fresh.provider.mock != old.provider.mock
+        )
+        # 权限：模式/规则变化即时生效（会话规则不动）
+        perm_changed = (
+            fresh.permission.mode != old.permission.mode
+            or fresh.permission.allow != old.permission.allow
+            or fresh.permission.ask != old.permission.ask
+            or fresh.permission.deny != old.permission.deny
+            or fresh.permission.critical_bash_patterns != old.permission.critical_bash_patterns
+        )
+        compact_changed = fresh.compaction.model_dump() != old.compaction.model_dump()
+        if not (provider_changed or perm_changed or compact_changed):
+            self.renderer.info("配置无变化")
+            return True
+        self.config = fresh
+        if perm_changed:
+            old_mode = self.permission_service.mode
+            from langcode.permission.service import PermissionService
+
+            self.permission_service = PermissionService(
+                config=fresh.permission, mode=fresh.permission.mode, session_rules=self.permission_service.session_rules
+            )
+            # broker 与 runner 闸门同步（yolo/headless 的 broker 选择随模式变化）
+            self.set_permission_mode(fresh.permission.mode)
+            self.renderer.info(f"权限配置已重载（模式 {old_mode} → {fresh.permission.mode}，会话规则保留）")
+        if compact_changed:
+            self.renderer.info("压缩配置已重载（下轮 call_model 生效）")
+        if provider_changed:
+            self._model = None  # 下次 runner 惰性构建时重建
+            self.renderer.info(f"模型配置已重载: {fresh.provider.model}（下轮对话生效）")
+        return True
+
     async def new_session(self) -> str:
         """开新会话：换 thread、清上下文、登记元数据（异步门面，不阻塞事件循环）。"""
         session_id = uuid.uuid4().hex
