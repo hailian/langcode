@@ -15,6 +15,7 @@
 
 ### Fixed
 
+- REPL bash 流式输出渲染去掉字面 `[dim]` 前缀：`_on_tool_output` 曾拼 f"[dim]{line}[/dim]" 却传 markup=False，样式标签被原样打印；改走 `style="dim"` 参数（markup=False 同时保证输出中的方括号不被解析）。补渲染回归测试（旧代码实测失败）（`repl/app.py`）。
 - hooks 崩溃特征正则补中文 bash 报错文案（`行 N: 语法错误`）：原只匹配英文 `line N: syntax error`，在 zh_CN locale 下（bash 报错本地化）崩溃特征识别失败，钩子进程 exit 2 被误判为显式策略阻断，fail-closed 拦死所有后续工具调用；正则补中文分支并附 locale 背景注释。补 locale 无关回归测试（直断言中英文两种文案均命中，旧代码实测失败）（`hooks/runner.py`、`tests/test_hooks.py`）。
 - 杂项三处：① glob 恰好命中 200 条上限时误报「已截断」——旧实现以 `len >= 上限` 判定截断，无法区分「恰好满额」与「真超限」；现在多读一条，第 上限+1 个真实命中才标记截断并附说明。② `run_tool` 的超时对 `asyncio.to_thread` 下放的同步 I/O 只是「不再等待」、线程无法真正取消（Python 限制），此前未在注释说明取消边界——补 docstring 说明（进程类工具 bash/rg 有进程级回收是真取消）。③ 子代理的 bash 输出不实时显示：child_ctx 未接线父 ctx 的 `on_output` 回调，子代理长命令执行期间对用户完全不可见（父会话有流式、子代理没有）；现在接线同一回调镜像到父 UI。补两例回归：恰好 200 条无截断说明、子代理 bash 输出流式回传父回调（旧代码实测均失败）（`tools/search.py`、`tools/base.py`、`subagent/runner.py`、`tests/`）。
 - 子进程环境变量的凭据防护口径不一：bash 工具剥离凭据类变量（`API_KEY`/`*_TOKEN`/`*_SECRET`/…，按名匹配、宁漏勿误伤），MCP stdio server（`{**os.environ, **server.env}`）与 hooks 子进程却继承完整 `os.environ`——同一项目「防凭据外泄」只防了模型可控的那条路，用户配置的两条路没防且文档未说明。现在剥离逻辑抽为公共模块 `langcode/proc_env.sanitized_env`（模式表从 bash.py 迁入），三处同口径：bash 调用不变；MCP stdio 连接传 `sanitized_env(server.env)`——server.env 是用户显式配置（有意提供的键优先合入、不剥离）；hooks 子进程传 `sanitized_env()`（hook 需要密钥时可从配置文件读取，与 bash 工具描述同一指引）。补三例测试：公共函数剥离与显式键优先、MCP stdio 连接 env 剥离且 server.env 保留、hooks 子进程实测读不到凭据变量（旧代码实测后两者失败）（`proc_env.py`、`tools/bash.py`、`mcp_client.py`、`hooks/runner.py`、`tests/`）。

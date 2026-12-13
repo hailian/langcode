@@ -827,7 +827,9 @@ class REPLApp:
         同步渲染即可——回调在图节点的事件循环内被 await 调用，rich 打印
         对短行不会阻塞；每行自成一个 print，保持滚动历史。
         """
-        self.console.print(f"[dim]{line}[/dim]", markup=False, highlight=False)
+        # 样式走 style 参数而非 markup 标签：markup=False 用于防 bash 输出中的
+        # `[` 触发标签解析，若再拼 f"[dim]…[/dim]" 标签会原样打印成字面文本。
+        self.console.print(line, style="dim", markup=False, highlight=False)
 
     async def _on_compaction(self, message: str) -> None:
         """auto compact 摘要生成前的 UI 提示：压缩是一次可能很慢的 LLM 请求，

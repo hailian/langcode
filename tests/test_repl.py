@@ -1166,3 +1166,17 @@ async def test_oversized_plain_input_does_not_crash(tmp_path, monkeypatch):
         assert isinstance(final, AIMessage)
     finally:
         await app.aclose()
+
+
+def test_bash_stream_output_no_literal_dim_markup(tmp_path):
+    """bash 流式输出不得把样式标签打印成字面文本，且输出内容原样保留。
+    回归背景：_on_tool_output 曾拼 f"[dim]{line}[/dim]" 却传 markup=False，
+    导致每行输出前多出字面 [dim] 前缀（旧代码实测失败）。"""
+    from rich.console import Console
+
+    console = Console(record=True, width=120, force_terminal=False)
+    app = REPLApp(langcodeConfig(provider={"mock": True}), working_dir=tmp_path, console=console)
+    app._on_tool_output("git status  # [1] branch")
+    text = console.export_text()
+    assert text.count("[dim]") == 0, text  # 新代码：样式走 style 参数，无字面标签
+    assert "[1]" in text  # markup=False：输出中的方括号原样保留，不做标签解析
