@@ -292,8 +292,6 @@ async def test_graph_auto_compact_integration():
 
 async def test_graph_compaction_notifies_before_summarizing():
     """auto compact 摘要生成前经 on_compaction 回调告知 UI（此前静默阻塞）。"""
-    from pathlib import Path
-
     from langcode.agent.runner import AgentRunner
     from langcode.tools.base import ToolContext
     from langcode.tools.registry import create_default_registry
@@ -312,6 +310,8 @@ async def test_graph_compaction_notifies_before_summarizing():
     import tempfile
 
     tmp = tempfile.mkdtemp()
+    from pathlib import Path
+
     big_file = Path(tmp) / "big.txt"
     big_file.write_text(PAD_TEXT * 200, encoding="utf-8")
     model2 = Inspect.from_steps(
@@ -410,7 +410,7 @@ async def test_repl_compact_command(tmp_path):
         await app.aclose()
 
 
-async def test_counter_not_inflated_after_auto_compact():
+async def test_counter_not_inflated_after_auto_compact(tmp_path):
     """auto compact 后计数器按压缩后的新状态重建：后续轮次不再误报「正在压缩」。
 
     旧实现 reset 后重新计入压缩前全量——RemoveMessage 从状态删掉的旧消息
@@ -419,8 +419,6 @@ async def test_counter_not_inflated_after_auto_compact():
     回归锁定不变量：第一轮真实压缩后（大工具结果已被摘要移出状态），
     第二轮不新增任何压缩提示。
     """
-    from pathlib import Path
-
     from langcode.agent.runner import AgentRunner
     from langcode.tools.base import ToolContext
     from langcode.tools.registry import create_default_registry
@@ -429,8 +427,8 @@ async def test_counter_not_inflated_after_auto_compact():
     config = CompactionConfig(
         context_window_tokens=3000, buffer_tokens=100, reserve_output_tokens=50, keep_recent_messages=2
     )
-    tmp = Path(__file__).parent / "_tmp_counter_test"
-    tmp.mkdir(exist_ok=True)
+    tmp = tmp_path / "counter"
+    tmp.mkdir()
     big_file = tmp / "big.txt"
     big_file.write_text(PAD_TEXT * 300, encoding="utf-8")  # ~10k token，读入必触发压缩
     small_file = tmp / "small.txt"
@@ -597,17 +595,13 @@ async def test_switch_thread_rebuilds_counter(tmp_path):
 
     旧实现 switch_thread 只换 thread_id/config，token 估算跨会话残留累加。
     """
-    from pathlib import Path
-
     from langcode.tools.base import ToolContext
     from langcode.tools.registry import create_default_registry
 
-    tmp = Path(__file__).parent / "_tmp_counter_test"
-    tmp.mkdir(exist_ok=True)
-    (tmp / "a.txt").write_text(PAD_TEXT * 40, encoding="utf-8")  # ~1.4k token
+    (tmp_path / "a.txt").write_text(PAD_TEXT * 40, encoding="utf-8")  # ~1.4k token
     model = MockModel.from_steps(
         [
-            AIMessage(content="", tool_calls=[{"name": "read_file", "args": {"file_path": str(tmp / "a.txt")}, "id": "c1"}]),
+            AIMessage(content="", tool_calls=[{"name": "read_file", "args": {"file_path": str(tmp_path / "a.txt")}, "id": "c1"}]),
             AIMessage(content="读完"),
             AIMessage(content="新会话第一条回答"),
             AIMessage(content="新会话第二条回答"),
@@ -619,7 +613,7 @@ async def test_switch_thread_rebuilds_counter(tmp_path):
     runner = AgentRunner(
         model,
         create_default_registry(),
-        ToolContext(working_dir=tmp, session_id="t", extra={"todo_store": []}),
+        ToolContext(working_dir=tmp_path, session_id="t", extra={"todo_store": []}),
         thread_id="th-a",
         compaction_config=config,
         compaction_model=MockModel.reply("摘要"),
