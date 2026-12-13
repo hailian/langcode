@@ -827,3 +827,68 @@ async def test_stop_hook_multi_round_continues_then_caps(tmp_path, monkeypatch):
         assert text.count("补充一轮（3/3）") == 1
     finally:
         await app.aclose()
+
+
+async def test_reload_rebuilds_runner_so_changes_take_effect(tmp_path):
+    """/reload 在 runner 已构建后必须真正生效：模型/权限/压缩变更接到下一轮。
+
+    旧实现仅置 _model=None——runner 构建期捕获的模型/压缩配置/权限服务
+    （PermissionGate 持服务对象引用）全部照旧，UI 却提示「已生效」。
+    """
+    import json
+
+    from langcode.config.models import langcodeConfig
+    from langcode.repl.app import REPLApp
+    from langcode.session.store import SessionStore
+
+    cfg_dir = tmp_path / ".langcode"
+    cfg_dir.mkdir(exist_ok=True)
+    cfg_path = cfg_dir / "config.json"
+    cfg_path.write_text(json.dumps({"provider": {"model": "model-A", "mock": True}}), encoding="utf-8")
+    config = langcodeConfig(provider={"model": "model-A", "mock": True})
+    # 配置来源隔离：home_config 指向不存在路径、env 置空——隔离本机 ~/.langcode
+    # 与项目 .env（langcode_MODEL 等环境变量会盖过 config.json），同时回归锁定
+    # reload 透传配置来源（此前漏传，嵌入方 /reload 静默读全局）
+    app = REPLApp(config, working_dir=tmp_path, console=Console(record=True, width=120), headless=True,
+                  session_store=SessionStore(tmp_path / "rl.db"),
+                  config_home_path=tmp_path / "nonexistent-home.json", config_env={})
+    try:
+        runner1 = app.runner  # 首轮对话后即为已构建状态
+        old_model = app._model
+
+        # 模型变更：runner 作废，下次访问重建并使用新模型
+        cfg_path.write_text(json.dumps({"provider": {"model": "model-B", "mock": True}}), encoding="utf-8")
+        assert await app.reload_config() is True
+        assert app._runner is None  # 旧 runner 作废
+        rebuilt = app.runner
+        assert rebuilt is not runner1
+        assert rebuilt.graph is not runner1.graph  # 旧 graph（含旧模型绑定）不再使用
+        assert app._model is not None and app._model is not old_model
+
+        # 权限变更：gate 判定走新服务（mode/规则生效），会话规则保留
+        app.permission_service.session_rules.grant("bash", {"command": "pytest tests/"})
+        cfg_path.write_text(
+            json.dumps({"provider": {"model": "model-B", "mock": True},
+                        "permission": {"mode": "yolo", "allow": ["bash:echo *"]}}),
+            encoding="utf-8",
+        )
+        assert await app.reload_config() is True
+        gate_service = app.runner.gate.service
+        assert gate_service is app.permission_service  # 不再是被遗弃的旧服务
+        assert gate_service.mode == "yolo"
+        assert "bash:echo *" in gate_service.rules.allow
+        assert gate_service.session_rules.match("bash", {"command": "pytest tests/"})
+
+        # 压缩配置变更：runner 重建后持有新配置对象
+        runner2 = app.runner
+        old_compact = app.config.compaction.model_dump()
+        cfg_path.write_text(
+            json.dumps({"provider": {"model": "model-B", "mock": True},
+                        "compaction": {"context_window_tokens": 64000}}),
+            encoding="utf-8",
+        )
+        assert await app.reload_config() is True
+        assert app._runner is not runner2
+        assert app.config.compaction.context_window_tokens == 64000 != old_compact["context_window_tokens"]
+    finally:
+        await app.aclose()

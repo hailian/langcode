@@ -48,8 +48,13 @@ class REPLApp:
         thread_id: str | None = None,
         headless: bool = False,
         session_store: SessionStore | None = None,
+        config_home_path: Path | None = None,
+        config_env: dict[str, str] | None = None,
     ) -> None:
         self.config = config
+        # 配置加载来源（/reload 用）：与启动加载同源，嵌入方覆盖时不静默回落全局
+        self._config_home_path = config_home_path
+        self._config_env = config_env
         self.console = console or Console()
         self.registry = registry or create_default_registry()
         self.working_dir = working_dir or Path.cwd()
@@ -500,12 +505,18 @@ class REPLApp:
         from langcode.config.loader import load_config
 
         try:
-            fresh = load_config(cwd=self.working_dir)
+            # 与启动加载同源：透传嵌入方覆盖的用户级配置路径与环境变量
+            # （此前漏传——嵌入方自定义配置来源时 /reload 静默读全局）
+            fresh = load_config(
+                cwd=self.working_dir,
+                home_config=self._config_home_path,
+                env=self._config_env,
+            )
         except ValueError as exc:
             self.renderer.error(f"配置重载失败，保持旧配置: {exc}")
             return False
         old = self.config
-        # provider：模型端点/名称变化需重建模型（runner 惰性构建，直接替换即可）
+        # provider：模型端点/名称变化需重建模型
         provider_changed = (
             fresh.provider.model != old.provider.model
             or fresh.provider.base_url != old.provider.base_url
@@ -524,6 +535,7 @@ class REPLApp:
             self.renderer.info("配置无变化")
             return True
         self.config = fresh
+        runner_was_built = self._runner is not None
         if perm_changed:
             old_mode = self.permission_service.mode
             from langcode.permission.service import PermissionService
@@ -531,14 +543,22 @@ class REPLApp:
             self.permission_service = PermissionService(
                 config=fresh.permission, mode=fresh.permission.mode, session_rules=self.permission_service.session_rules
             )
-            # broker 与 runner 闸门同步（yolo/headless 的 broker 选择随模式变化）
+            # broker 随模式变化（yolo/headless 的 broker 选择）
             self.set_permission_mode(fresh.permission.mode)
             self.renderer.info(f"权限配置已重载（模式 {old_mode} → {fresh.permission.mode}，会话规则保留）")
         if compact_changed:
             self.renderer.info("压缩配置已重载（下轮 call_model 生效）")
         if provider_changed:
-            self._model = None  # 下次 runner 惰性构建时重建
             self.renderer.info(f"模型配置已重载: {fresh.provider.model}（下轮对话生效）")
+        if runner_was_built:
+            # 任何生效项变化都作废已构建的 runner：旧 runner 在构建期捕获了
+            # 模型、压缩配置与权限服务（PermissionGate 持服务对象引用），
+            # 原地替换 self._model / self.permission_service 对旧 runner 无效——
+            # 此前仅置 _model=None，已构建的 runner 继续用旧模型/旧服务判定，
+            # 而 UI 提示「已生效」。置 None 让下一轮经 runner property 重建：
+            # 新模型、新压缩配置、新权限服务（会话规则已随 session_rules 迁入新服务保留）
+            self._runner = None
+            self._model = None
         return True
 
     async def new_session(self) -> str:
