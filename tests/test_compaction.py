@@ -98,6 +98,26 @@ def test_adaptive_microcompact_shrinks_keep_until_within_budget():
     assert isinstance(view[0], HumanMessage)
 
 
+def test_incremental_token_counter_matches_full_count():
+    """增量计数与全量估算同口径：消息累积时只算新增，reset 后重建。"""
+    from langcode.agent.compaction import IncrementalTokenCounter
+
+    counter = IncrementalTokenCounter(scale=1.0)
+    first = [HumanMessage(content="任务"), *_long_tool_msgs(2)]
+    assert counter.add_messages(first) == count_message_tokens(first, 1.0)
+
+    # 追加新消息：总量 = 全量估算（只算新增的两条）
+    second = [*first, *_long_tool_msgs(1)]
+    assert counter.add_messages(second) == count_message_tokens(second, 1.0)
+
+    # 幂等：同一列表重复纳入不重复计数
+    assert counter.add_messages(second) == count_message_tokens(second, 1.0)
+
+    # reset 后从空重建（压缩改写状态场景）
+    counter.reset()
+    assert counter.add_messages(second) == count_message_tokens(second, 1.0)
+
+
 def test_split_for_compaction_keeps_tool_chain():
     messages = [HumanMessage(content="任务"), *_long_tool_msgs(3), AIMessage(content="总结")]
     old, recent = split_for_compaction(messages, keep_recent=2)

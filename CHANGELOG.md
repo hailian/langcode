@@ -78,6 +78,7 @@
 - 系统提示词每轮重新组装：call_model 节点每轮调用 `build_system_prompt`——长任务数百轮每轮重复拼接 agent/skill 目录、读 `.git/HEAD`、拼环境信息，而依赖项（工作目录/模型名/目录内容）全部在图构建期固定。现在提示词在 `build_agent_graph` 构建时组装一次，`call_model` 直接复用（日期跨天才变，会话内忽略）。补回归测试锁定两轮 call_model 只组装一次（`agent/graph.py`、`tests/test_agent.py`）。
 - 会话级「总是允许」规则线性扫描：`SessionPermissionRules.match` 遍历全部条目（跳过工具名不匹配的），多次批准后条目累积，每条工具调用 O(n) 匹配。现在按工具名索引（dict[tool_name, list[pattern]]），match 只扫当前工具专属规则；`list_entries` 保持 (工具, 模式) 序列化口径。补回归锁定多工具累积后行为不变（`permission/service.py`、`tests/test_permission.py`）。
 - 图片输入同步读文件阻塞事件循环：`_image_content` 在协程内直接 `stat` + `read_bytes`——接近 10MB 上限的大图读取是同步 I/O，期间整个事件循环停摆（bash 流式、审批弹层等并发路径全部卡住）。现在读字节移入 `asyncio.to_thread`（`_read_image_bytes` 辅助），`_image_content` 改协程，`process_input` 调用点 await；既有两例图片测试适配异步口径（`repl/app.py`、`tests/test_repl.py`）。
+- 自动压缩每轮全量遍历估算 token：`should_auto_compact` 对整段消息列表逐条做 CJK 字符分类——长上下文下每轮 call_model 都重复遍历全部消息，纯浪费且随上下文线性增长。现在 `IncrementalTokenCounter` 按消息 id 缓存单条估算，call_model 只算新增消息（add_messages 累积语义下消息列表是单调超集）；压缩改写状态（RemoveMessage + 摘要注入）后计数器 reset 重建。补回归锁定增量与全量口径一致、幂等、reset 后重建（`agent/compaction.py`、`agent/graph.py`、`tests/test_compaction.py`）。
 
 ## [0.2.0] - 2026-12-12
 

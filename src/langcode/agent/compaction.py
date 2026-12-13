@@ -77,6 +77,41 @@ def count_message_tokens(messages: list[BaseMessage], scale: float = 1.0) -> int
     return sum(_message_tokens(m, scale) for m in messages) + 64
 
 
+class IncrementalTokenCounter:
+    """增量 token 计数器：按消息 id 缓存单条估算，只对新消息计算。
+
+    should_auto_compact 每轮 call_model 都对整段消息全量估算 O(n)——
+    长上下文下每轮重复遍历全部消息的字符做 CJK 分类是纯浪费。langgraph
+    的 add_messages 累积语义下，本轮消息列表是上轮的超集：缓存每条消息
+    的估算值，新增消息只算一次。消息内容在缓存后不应再变化（工具结果
+    一次性写入、人工消息不改写）；若发生改写在图外（如 /compact 的
+    RemoveMessage + 摘要注入），计数器随状态重建自动作废。
+    """
+
+    def __init__(self, scale: float = 1.0) -> None:
+        self._scale = scale
+        self._total = 0
+        self._by_id: dict[str, int] = {}
+        self._counted_ids: set[str] = set()
+
+    def add_messages(self, messages: list[BaseMessage]) -> int:
+        """纳入消息列表（幂等：按 id 去重），返回当前总量估算。"""
+        for message in messages:
+            message_id = getattr(message, "id", None)
+            if message_id is not None and message_id in self._counted_ids:
+                continue
+            if message_id is not None:
+                self._counted_ids.add(message_id)
+            self._total += _message_tokens(message, self._scale)
+        return self._total + 64  # 与 count_message_tokens 同口径的分片缓冲
+
+    def reset(self) -> None:
+        """作废缓存（压缩改写了状态后调用）。"""
+        self._total = 0
+        self._by_id.clear()
+        self._counted_ids.clear()
+
+
 def should_auto_compact(messages: list[BaseMessage], config: CompactionConfig, overhead_tokens: int = 0) -> bool:
     """上下文超出 (窗口 - 缓冲 - 输出预留 - 额外开销) 时触发压缩。
 

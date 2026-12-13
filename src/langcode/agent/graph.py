@@ -54,10 +54,10 @@ def build_agent_graph(
     system_prefix 前置身份提示词（子代理 profile），并进系统提示词组装。
     """
     from langcode.agent.compaction import (
+        IncrementalTokenCounter,
         adaptive_microcompact,
         apply_auto_compact,
         estimate_tokens,
-        should_auto_compact,
     )
 
     compaction_model = compaction_model or model
@@ -76,6 +76,11 @@ def build_agent_graph(
         skill_catalog=skill_catalog,
     )
 
+    # 增量 token 计数器：call_model 每轮只算新增消息的估算，替代全量遍历
+    # （长上下文下每轮对全部消息做 CJK 字符分类是 O(n) 纯浪费；add_messages
+    # 累积语义下消息列表是单调超集，按 id 缓存即可）
+    token_counter = IncrementalTokenCounter(compaction_config.estimate_scale if compaction_config else 1.0)
+
     async def call_model(state: AgentState) -> dict[str, Any]:
         if state.get("turns", 0) >= max_turns:
             # 不走硬停止的正常路径，但防御模型陷入循环
@@ -90,7 +95,14 @@ def build_agent_graph(
         compact_delta: dict[str, Any] | None = None
         if compaction_config is not None:
             overhead = estimate_tokens(system.content, compaction_config.estimate_scale)
-            if should_auto_compact(messages, compaction_config, overhead_tokens=overhead):
+            # 增量计数替代全量估算：触发判断用缓存总量（压缩改写过状态时
+            # apply_auto_compact 的 chunk 切分仍按全量算——只发生在触发后）
+            if token_counter.add_messages(messages) > (
+                compaction_config.context_window_tokens
+                - compaction_config.buffer_tokens
+                - compaction_config.reserve_output_tokens
+                - overhead
+            ):
                 # 压缩摘要是一次可能很慢的 LLM 请求（摘要模型响应慢时用户感知卡顿），
                 # 先经回调告知 UI「正在压缩」，避免静默等待
                 if on_compaction is not None:
@@ -101,6 +113,9 @@ def build_agent_graph(
                 compaction_model, messages, compaction_config, overhead_tokens=overhead
             )
             if compact_delta is not None:
+                # 状态被压缩改写（RemoveMessage + 摘要注入）：计数器作废重建
+                token_counter.reset()
+                token_counter.add_messages(messages)
                 # 摘要消息在增量里；本轮发模型用压缩后的视图
                 from langcode.agent.compaction import split_for_compaction
 
