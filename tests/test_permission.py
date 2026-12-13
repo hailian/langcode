@@ -221,6 +221,24 @@ def test_session_grant_blocked_by_metachar_tail(registry):
     assert service.check(_spec_of(registry, "bash"), {"command": "git log > out.txt"}).decision == PermissionDecision.ALLOW
 
 
+def test_session_rules_indexed_by_tool(registry):
+    """多次「总是允许」后按工具名索引匹配：其他工具不受影响，行为与全扫一致。"""
+    service = PermissionService(PermissionConfig(), mode="build")
+    # 累积多个工具的多条规则
+    for i in range(10):
+        service.session_rules.grant("bash", {"command": f"make test{i}"})
+        service.session_rules.grant("read_file", {"file_path": f"src/f{i}.py"})
+    # bash 的规则仍命中（前缀）
+    assert service.check(_spec_of(registry, "bash"), {"command": "make test3 -j2"}).decision == PermissionDecision.ALLOW
+    # read_file 的规则命中
+    assert service.check(_spec_of(registry, "read_file"), {"file_path": "src/f7.py"}).decision == PermissionDecision.ALLOW
+    # 其他命令不受影响
+    assert service.check(_spec_of(registry, "bash"), {"command": "make clean"}).decision == PermissionDecision.ASK
+    # list_entries 与原存储口径一致（工具, 模式）
+    names = {name for name, _ in service.session_rules.list_entries()}
+    assert names == {"bash", "read_file"}
+
+
 # ---- 管线与 broker ----
 
 async def test_gate_passes_allow_blocks_deny(registry, ctx):
