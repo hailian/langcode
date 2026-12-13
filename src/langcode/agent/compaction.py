@@ -217,3 +217,26 @@ async def apply_auto_compact(
 def compacted_view(messages: list[BaseMessage], config: CompactionConfig) -> list[BaseMessage]:
     """本轮发给模型的视图：microcompact 裁剪旧工具结果。"""
     return microcompact_view(messages, keep_recent=config.keep_recent_messages)
+
+
+def adaptive_microcompact(
+    messages: list[BaseMessage],
+    config: CompactionConfig,
+    overhead_tokens: int = 0,
+) -> list[BaseMessage]:
+    """microcompact 后仍超预算时逐步收缩保留窗口。
+
+    keep_recent_messages 是静态值：最近 6 条本身很大（如一条 64K 字符的
+    bash 输出）时，压缩后视图仍超窗口，上游以 1214/超限拒绝请求。现在
+    按预算逐步收缩 keep（每次 -1，下限 1）：被移出视图的旧消息已在
+    auto compact 的摘要覆盖内（auto compact 开启时），纯 microcompact
+    场景下它们只在本视图裁剪、不改持久状态。即使收缩到 1 仍超预算，
+    也比让请求被上游拒绝好——返回当前最小视图 由上游报错兜底。
+    """
+    budget = config.context_window_tokens - config.buffer_tokens - config.reserve_output_tokens - overhead_tokens
+    keep = config.keep_recent_messages
+    while True:
+        view = microcompact_view(messages, keep_recent=keep)
+        if count_message_tokens(view, config.estimate_scale) <= budget or keep <= 1:
+            return view
+        keep -= 1

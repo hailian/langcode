@@ -80,6 +80,24 @@ def test_microcompact_view_trims_old_keeps_recent():
     assert PAD_TEXT * 80 == messages[2].content
 
 
+def test_adaptive_microcompact_shrinks_keep_until_within_budget():
+    """keep_recent 内仍有超大工具结果（64K bash 输出）时逐步收缩窗口，
+    保证视图不超预算——静态 keep_recent 会带着巨消息直撞窗口上限。"""
+    from langcode.agent.compaction import adaptive_microcompact
+
+    config = CompactionConfig(context_window_tokens=5000, buffer_tokens=0, reserve_output_tokens=0)
+    # 8 对（调用+结果）大工具消息，每条结果 ~2400 token；
+    # keep_recent=6 时最近 3 对仍全量进视图 ≈ 7200 token > 5000 预算
+    messages = [HumanMessage(content="任务"), *_long_tool_msgs(8)]
+    static_view = microcompact_view(messages, keep_recent=config.keep_recent_messages)
+    assert count_message_tokens(static_view, config.estimate_scale) > config.context_window_tokens
+
+    view = adaptive_microcompact(messages, config)
+    assert count_message_tokens(view, config.estimate_scale) <= config.context_window_tokens
+    # 第一条 user 消息保留（请求含 user 的不变量仍成立）
+    assert isinstance(view[0], HumanMessage)
+
+
 def test_split_for_compaction_keeps_tool_chain():
     messages = [HumanMessage(content="任务"), *_long_tool_msgs(3), AIMessage(content="总结")]
     old, recent = split_for_compaction(messages, keep_recent=2)

@@ -51,7 +51,11 @@ def build_agent_graph(
     compaction_model 用于摘要生成，缺省复用主模型（生产可配更便宜的模型）。
     system_prefix 前置身份提示词（子代理 profile），并进系统提示词组装。
     """
-    from langcode.agent.compaction import apply_auto_compact, compacted_view, estimate_tokens
+    from langcode.agent.compaction import (
+        adaptive_microcompact,
+        apply_auto_compact,
+        estimate_tokens,
+    )
 
     compaction_model = compaction_model or model
 
@@ -92,9 +96,11 @@ def build_agent_graph(
                 summary = next(m for m in compact_delta["messages"] if isinstance(m, HumanMessage))
                 _, recent = split_for_compaction(messages, compaction_config.keep_recent_messages)
                 messages = [summary, *recent]
-        # microcompact：视图级裁剪旧工具结果（不改持久状态）
+        # microcompact：视图级裁剪旧工具结果（不改持久状态）；
+        # 自适应收缩：keep_recent 内仍有超大消息（64K bash 输出）时逐步收缩，
+        # 保证视图不超窗口预算
         if compaction_config is not None:
-            messages = compacted_view(messages, compaction_config)
+            messages = adaptive_microcompact(messages, compaction_config, overhead_tokens=overhead)
         if not messages or not isinstance(messages[0], SystemMessage):
             messages = [system, *messages]
         response = await model_with_tools.ainvoke(messages)
