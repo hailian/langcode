@@ -892,3 +892,48 @@ async def test_reload_rebuilds_runner_so_changes_take_effect(tmp_path):
         assert app.config.compaction.context_window_tokens == 64000 != old_compact["context_window_tokens"]
     finally:
         await app.aclose()
+
+
+async def test_stop_hook_extra_round_error_does_not_crash_repl(tmp_path, monkeypatch):
+    """Stop hook 补充轮执行异常走首轮同一错误通道：渲染后 REPL 存活。
+
+    旧实现补充轮异常穿透 process_input 与主循环（主循环只捕
+    CancelledError/KeyboardInterrupt），LLM 网络错误会让 REPL 崩退出栈。
+    """
+
+    from rich.console import Console
+
+    from langcode.config.models import langcodeConfig
+    from langcode.hooks.runner import HookOutcome
+    from langcode.repl.app import REPLApp
+
+    config = langcodeConfig(provider={"mock": True}, session={"store_path": str(tmp_path / "s.db")})
+    app = REPLApp(config, working_dir=tmp_path, console=Console(record=True, width=100))
+    try:
+        await app._ensure_session()
+        real_run = app.runner.run
+        state = {"calls": 0}
+
+        async def flaky_run(text, callbacks=None, history=None, multimodal_content=None):
+            state["calls"] += 1
+            if state["calls"] == 2:  # 补充轮（第 2 次 run）抛网络类异常
+                raise RuntimeError("connection reset by peer")
+            return await real_run(text, callbacks, history=history, multimodal_content=multimodal_content)
+
+        monkeypatch.setattr(app.runner, "run", flaky_run)
+
+        async def fake_run_event(event, payload):
+            if event == "Stop":
+                return HookOutcome(continue_turn=True)  # 每轮结束都请求补充
+            return HookOutcome()
+
+        monkeypatch.setattr(app.hooks, "run_event", fake_run_event)
+        monkeypatch.setattr(app.hooks, "is_enabled", lambda: True)
+
+        # 补充轮异常：返回 None 而非向上抛
+        final = await app.process_input("做点事")
+        assert final is None
+        assert state["calls"] == 2  # 首轮 + 失败的补充轮
+        assert "connection reset by peer" in app.console.export_text()  # 错误已渲染
+    finally:
+        await app.aclose()

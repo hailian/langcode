@@ -1087,9 +1087,16 @@ class REPLApp:
                     "（Stop hook 请求补充一轮：请继续完成剩余工作，若任务已完成请说明状态）"
                 )
                 self.renderer.info(f"Stop hook 请求补充一轮（{_ + 1}/{MAX_STOP_HOOK_CONTINUES}）")
-                final = await self._run_turn(
-                    self.runner.run(extra, self.build_callbacks(), history=self.history)
-                )
+                # 补充轮与首轮同一错误通道：异常渲染后 REPL 存活——旧实现
+                # 补充轮异常穿透 process_input 与主循环（只捕 CancelledError/
+                # KeyboardInterrupt），LLM 网络错误会让整个 REPL 带 traceback 崩退
+                try:
+                    final = await self._run_turn(
+                        self.runner.run(extra, self.build_callbacks(), history=self.history)
+                    )
+                except Exception as exc:  # noqa: BLE001 —— 与首轮一致，错误不击穿 REPL
+                    self.renderer.error(f"{type(exc).__name__}: {exc}")
+                    return None
                 if final is None:
                     return None
                 self.history = list(self.runner.last_values.get("messages", self.history))
