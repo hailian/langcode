@@ -19,7 +19,7 @@ digraph langcode {
     subgraph cluster_caps {
         label="能力层";
         style=dashed;
-        tools    [label="内置工具\n统一管线 run_tool\n校验 → 超时 → 字符截断"];
+        tools    [label="内置工具\n统一管线 run_tool\n校验 → 超时 → 字符截断\n并发安全分组调度"];
         subagent [label="子代理\nSubagentRunner\n独立子图 · 工具裁剪 · 防递归"];
         workflow [label="Workflow\nYAML → 校验 → 拓扑排序\nfan-out 并行 · 报告落盘"];
         extras   [label="Skills / Hooks / MCP\n生命周期钩子 · 技能加载\nMCP 工具桥接"];
@@ -41,6 +41,7 @@ digraph langcode {
     agent -> session [label="checkpoint", dir=both];
     agent -> subagent;
     cli -> workflow -> subagent;
+    perm -> workflow [label="command 步骤同样过闸门"];
     tools -> extras;
     extras -> agent [label="Pre/PostToolUse · Stop 续跑"];
 }
