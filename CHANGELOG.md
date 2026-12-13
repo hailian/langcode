@@ -7,6 +7,7 @@
 
 ### Fixed
 
+- 会话标题与图片判定取 hook 增强后的文本：UserPromptSubmit hook 的 additionalContext 拼在 prompt 前面之后才走标题生成与图片路径检测——hook 上下文开头会占据标题（截断判断也基于 hook 文本），且整段增强文本被当路径候选做 stat。现在两者都取用户原始输入（hook 注入前留底）。修复过程中暴露相邻崩溃缺陷并一并处理：`_image_content` 的 `Path.is_file()` 对超长输入（单段 >255 字节）抛 OSError——ENAMETOOLONG（errno 36）不在 pathlib 的忽略表、从 is_file 逃逸，穿透 process_input 直接崩掉 REPL（打一句长文本即可触发）；现在 stat 失败按「非图片路径」处理。补两例回归：标题不含 hook 注入文本、超长单行输入正常出回答（旧代码实测均失败）（`repl/app.py`、`tests/test_repl.py`）。
 - workflow schema 的 `depends_on` 字段注释与实现矛盾：注释写「只能是更早声明的步骤」，实现与模块 docstring 是「可引用任意已声明步骤，引擎按 depends_on 拓扑排序执行」（0.2.0 的伪 DAG 修复引入拓扑排序后注释漏改）——照注释写 YAML 的用户会误判可用性。注释按实现对齐，并说明 `parallel_for/skip_if_empty` 才要求声明序（纯注释修正，`workflow/schema.py`）。
 - 死代码清理：① `IncrementalTokenCounter._by_id` 字段声明与 reset 清理俱全、从无任何写入（`fcc5b3a` 引入时的遗留，实际去重靠 `_counted_ids`），删除；② `permission/service.py` 的 `if TYPE_CHECKING: pass` 空块与对应 import 删除。无行为变化（`agent/compaction.py`、`permission/service.py`）。
 - 配置未知键静默忽略：pydantic 默认忽略未知键，config.json 把 `permission` 拼成 `persmission`、或在块里写错字段名（如 `modle`）都无声失效——与 0.2.0「hooks 事件名拼错加载期报错」的标准不一致（同一项目两类拼写错误两种待遇）。现在全部配置模型继承 `StrictBaseModel`（`extra="forbid"`），未知键走既有 ValidationError → ValueError 通道，报错信息含非法键名与来源路径（`/reload` 同样受益：拼错键重载失败保持旧配置并提示）。全部配置类改基类，合法配置不受影响；补顶层/块内拼错两例报错与合法配置回归测试（`config/models.py`、`tests/test_config.py`）。

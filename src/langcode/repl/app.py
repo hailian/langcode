@@ -961,7 +961,13 @@ class REPLApp:
         candidate = Path(user_text.strip()).expanduser()
         if not candidate.is_absolute():
             candidate = self.working_dir / candidate
-        if not candidate.is_file() or candidate.suffix.lower() not in self._IMAGE_EXTS:
+        try:
+            is_file = candidate.is_file()
+        except (OSError, ValueError):
+            # 超长输入（单段 >255 字节）等 stat 失败：ENAMETOOLONG 不在
+            # pathlib 的忽略表、会从 is_file 逃逸——按非图片路径处理
+            return None
+        if not is_file or candidate.suffix.lower() not in self._IMAGE_EXTS:
             return None
         try:
             size, data = await asyncio.to_thread(self._read_image_bytes, candidate)
@@ -1094,6 +1100,10 @@ class REPLApp:
         stripped = user_text.strip()
         if not stripped:
             return None
+        # 会话标题取用户原始输入（hook 注入的上下文不算）：UserPromptSubmit 的
+        # additionalContext 会拼在 prompt 前面，标题若取增强后的文本，
+        # hook 上下文的开头会占据标题与截断判断
+        title_source = stripped
         if self.hooks.is_enabled():
             outcome = await self.hooks.run_event("UserPromptSubmit", {"prompt": stripped})
             self._log_hook_failures(outcome)
@@ -1122,10 +1132,10 @@ class REPLApp:
                 # 未知的 / 开头输入（路径/拼写命令）交给 agent：此前一律进命令
                 # 通道提示「未知命令」后丢弃，模型无法处理「/etc/hosts 怎么配」类提问
                 self.renderer.info(f"（/ 开头的输入未匹配命令，交给模型处理: {stripped}）")
-        await self._maybe_title_session(stripped)
+        await self._maybe_title_session(title_source)
         history = None if self.checkpointer is not None else self.history
-        # 图片输入：用户消息直接指向图片文件时构造多模态内容块（text + image_url）
-        multimodal = await self._image_content(stripped) if stripped else None
+        # 图片输入：同标题一样取用户原始输入判定（hook 注入的上下文不是路径）
+        multimodal = await self._image_content(title_source) if stripped else None
         try:
             final = await self._run_turn(
                 self.runner.run(

@@ -1110,3 +1110,59 @@ async def test_mixed_read_queues_only_prefix_before_escape(app, monkeypatch):
         _os.close(r)
         _os.close(w)
         await app.aclose()
+
+
+async def test_session_title_uses_raw_input_not_hook_context(tmp_path, monkeypatch):
+    """会话标题取用户原始输入，不含 UserPromptSubmit hook 注入的上下文。
+
+    hook 的 additionalContext 拼在 prompt 前面之后才生成标题——hook 上下文
+    的开头会占据标题与截断判断。
+    """
+    from rich.console import Console
+
+    from langcode.config.models import langcodeConfig
+    from langcode.hooks.runner import HookOutcome
+    from langcode.repl.app import REPLApp
+
+    config = langcodeConfig(provider={"mock": True}, session={"store_path": str(tmp_path / "t.db")})
+    app = REPLApp(config, working_dir=tmp_path, console=Console(record=True, width=100))
+    try:
+        await app._ensure_session()
+
+        async def fake_run_event(event, payload):
+            if event == "UserPromptSubmit":
+                return HookOutcome(additional_context=["[hook 注入的长上下文] " * 10])
+            return HookOutcome()
+
+        monkeypatch.setattr(app.hooks, "run_event", fake_run_event)
+        monkeypatch.setattr(app.hooks, "is_enabled", lambda: True)
+
+        await app.process_input("修复登录超时的 bug")
+        record = await app.store.aget(app.ctx.session_id)
+        assert record is not None
+        assert "hook 注入" not in record.title
+        assert record.title.startswith("修复登录超时的 bug")
+    finally:
+        await app.aclose()
+
+
+async def test_oversized_plain_input_does_not_crash(tmp_path, monkeypatch):
+    """超长单行输入（stat 出 ENAMETOOLONG）不击穿 REPL：按普通文本处理。
+
+    旧实现 _image_content 的 Path.is_file 对超长文件名抛 OSError
+    （ENAMETOOLONG 不在 pathlib 忽略表），穿透 process_input 崩掉 REPL。
+    """
+    from langchain_core.messages import AIMessage
+    from rich.console import Console
+
+    from langcode.config.models import langcodeConfig
+    from langcode.repl.app import REPLApp
+
+    config = langcodeConfig(provider={"mock": True}, session={"store_path": str(tmp_path / "l.db")})
+    app = REPLApp(config, working_dir=tmp_path, console=Console(record=True, width=100))
+    try:
+        await app._ensure_session()
+        final = await app.process_input("a" * 400)  # 单段超长：stat 必失败
+        assert isinstance(final, AIMessage)
+    finally:
+        await app.aclose()
