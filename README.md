@@ -60,13 +60,13 @@ bash scripts/smoke.sh   # 离线端到端冒烟
     "allow": ["bash:pytest *"],
     "deny": ["bash:rm -rf *"]
   },
-  "compaction": { "context_window_tokens": 131072, "model": "glm-4.7-air", "estimate_scale": 1.0 },
+  "compaction": { "context_window_tokens": 1000000, "model": "glm-4.7-air", "estimate_scale": 1.0 },
   "hooks": { "enabled": false },
   "mcp": { "enabled": true, "servers": {} }
 }
 ```
 
-环境变量覆盖：`langcode_BASE_URL` / `langcode_MODEL` / `langcode_API_KEY` / `langcode_PERMISSION_MODE` / `langcode_MOCK`。
+环境变量覆盖：`langcode_BASE_URL` / `langcode_MODEL` / `langcode_API_KEY` / `langcode_PERMISSION_MODE` / `langcode_MOCK` / `langcode_COMPACTION_*`（压缩阈值五项）。
 
 切换到 DeepSeek：`langcode_BASE_URL=https://api.deepseek.com langcode_MODEL=deepseek-chat langcode`。
 

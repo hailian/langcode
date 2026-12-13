@@ -5,6 +5,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- 上下文压缩默认窗口从 128K（131072）调整为 1M（1000000），适配长上下文模型；`compaction` 全部五项阈值（context_window_tokens / buffer_tokens / reserve_output_tokens / keep_recent_messages / estimate_scale）补齐 `langcode_COMPACTION_*` 环境变量映射与 `.env.example` 示例，与既有分层配置（默认 < 用户 < 项目 < .env < 环境变量）口径一致；换小窗口模型时按实际值下调（`config/models.py`、`config/loader.py`、`.env.example`、`README.md`）。
+
 ### Fixed
 
 - 危险命令前缀模式（`mkfs.`、`of=/dev/` 等）整条失效（已复现）：无空白模式走词边界正则，但负向字符类含 `.`/`/`，前缀模式后接字母/数字时永远匹配不上——yolo 下 `mkfs.ext4 /dev/sda`、`echo of=/dev/sda > /tmp/x` 直接 ALLOW。修复：无空白模式中含标点（`.`/`/`/`=`/`:`/`-`）的按前缀匹配（其后跟词字符/路径符即命中，这正是模式要匹配的危险目标），纯单词模式仍走词边界（`halt` 不误报 `halted`）。含空白模式（`rm -rf /`）的命令边界逻辑不变。补参数化回归（旧代码实测 5 failed），并补 yolo+gate 端到端拦截断言（`permission/service.py`、`tests/test_permission.py`）。

@@ -14,7 +14,36 @@ def test_defaults():
     assert config.provider.base_url == "https://open.bigmodel.cn/api/paas/v4/"
     assert config.provider.model == "glm-4.7"
     assert config.permission.mode == "build"
-    assert config.compaction.context_window_tokens == 131072
+    assert config.compaction.context_window_tokens == 1_000_000
+
+
+def test_compaction_env_overrides():
+    """compaction 阈值支持 langcode_COMPACTION_* 环境变量覆盖。"""
+    config = load_config(
+        env={
+            "langcode_COMPACTION_CONTEXT_WINDOW_TOKENS": "32000",
+            "langcode_COMPACTION_BUFFER_TOKENS": "2000",
+            "langcode_COMPACTION_RESERVE_OUTPUT_TOKENS": "1024",
+            "langcode_COMPACTION_KEEP_RECENT_MESSAGES": "3",
+            "langcode_COMPACTION_ESTIMATE_SCALE": "1.2",
+        }
+    )
+    assert config.compaction.context_window_tokens == 32000
+    assert config.compaction.buffer_tokens == 2000
+    assert config.compaction.reserve_output_tokens == 1024
+    assert config.compaction.keep_recent_messages == 3
+    assert config.compaction.estimate_scale == 1.2
+
+
+def test_compaction_project_config_overrides_default(tmp_path):
+    """配置文件 .langcode/config.json 可覆盖 compaction 默认值。"""
+    project_dir = tmp_path / "proj"
+    (project_dir / ".langcode").mkdir(parents=True)
+    (project_dir / ".langcode" / "config.json").write_text(
+        json.dumps({"compaction": {"context_window_tokens": 64000}}), encoding="utf-8"
+    )
+    config = load_config(cwd=project_dir, env={})
+    assert config.compaction.context_window_tokens == 64000
 
 
 def test_layering_project_overrides_user(tmp_path):

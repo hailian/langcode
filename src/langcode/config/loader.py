@@ -20,6 +20,11 @@ ENV_OVERRIDES: dict[str, tuple[tuple[str, ...], Any]] = {
     "langcode_API_KEY": (("provider", "api_key"), str),
     "langcode_PERMISSION_MODE": (("permission", "mode"), str),
     "langcode_MOCK": (("provider", "mock"), lambda v: v == "1" or v.lower() == "true"),
+    "langcode_COMPACTION_CONTEXT_WINDOW_TOKENS": (("compaction", "context_window_tokens"), int),
+    "langcode_COMPACTION_BUFFER_TOKENS": (("compaction", "buffer_tokens"), int),
+    "langcode_COMPACTION_RESERVE_OUTPUT_TOKENS": (("compaction", "reserve_output_tokens"), int),
+    "langcode_COMPACTION_KEEP_RECENT_MESSAGES": (("compaction", "keep_recent_messages"), int),
+    "langcode_COMPACTION_ESTIMATE_SCALE": (("compaction", "estimate_scale"), float),
 }
 
 

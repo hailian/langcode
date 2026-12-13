@@ -77,12 +77,16 @@ class PermissionConfig(StrictBaseModel):
 
 
 class CompactionConfig(StrictBaseModel):
-    """上下文压缩阈值。"""
+    """上下文压缩阈值。
+
+    context_window_tokens 以主模型窗口为基准（默认 1M；换小窗口模型时
+    应按实际值下调，否则压缩不会及时触发）。
+    """
 
     enabled: bool = True
-    context_window_tokens: int = 131072
-    buffer_tokens: int = 13000
-    reserve_output_tokens: int = 8192
+    context_window_tokens: int = 1_000_000
+    buffer_tokens: int = 13_000
+    reserve_output_tokens: int = 8_192
     keep_recent_messages: int = 6
     # 压缩摘要独立模型名（生产可配更便宜的模型）；None 复用主模型
     model: str | None = None
