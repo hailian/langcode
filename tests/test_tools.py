@@ -211,14 +211,17 @@ async def test_bash_failure_returns_ok_outcome_with_exit_code(ctx):
 
 async def test_bash_strips_credential_env(monkeypatch, ctx, tmp_path):
     """bash 不继承 API key/token/secret 类环境变量，防凭据外泄。"""
-    from langcode.tools import bash as bash_mod
+    from langcode.proc_env import sanitized_env
 
     monkeypatch.setenv("langcode_API_KEY", "sk-secret")
     monkeypatch.setenv("HOME_TOKEN", "tok-secret")
     monkeypatch.setenv("PLAIN_VAR", "keep-me")
-    env = bash_mod._sanitized_env()
+    env = sanitized_env()
     assert "langcode_API_KEY" not in env and "HOME_TOKEN" not in env
     assert env["PLAIN_VAR"] == "keep-me"
+    # 调用方显式提供的键优先且不剥离（如 MCP server.env 有意提供的值）
+    explicit = sanitized_env({"langcode_API_KEY": "intentional"})
+    assert explicit["langcode_API_KEY"] == "intentional"
 
 
 async def test_bash_cancelled_kills_process_group(ctx):

@@ -256,3 +256,29 @@ async def test_post_tool_use_appends_feedback(tmp_path):
 def test_hook_outcome_defaults():
     outcome = HookOutcome()
     assert not outcome.blocked and outcome.additional_context == [] and not outcome.continue_turn
+
+
+async def test_hook_subprocess_env_strips_credentials(tmp_path, monkeypatch):
+    """hooks 子进程与 bash 同口径：凭据类环境变量不传入 hook。
+
+    hook 需要密钥时可从配置文件读取（与 bash 工具同一指引）。
+    """
+    import json
+
+    monkeypatch.setenv("langcode_API_KEY", "sk-secret")
+    monkeypatch.setenv("PLAIN_VAR", "keep-me")
+    outfile = tmp_path / "env_probe.json"
+
+    hook = HookDefinition(
+        command=PY,
+        args=["-c", (
+            "import json, os\n"
+            f"json.dump({{'key': os.environ.get('langcode_API_KEY'), 'plain': os.environ.get('PLAIN_VAR')}},"
+            f" open({str(outfile)!r}, 'w'))\n"
+        )],
+    )
+    runner = _runner(tmp_path, {"SessionStart": [_group(None, [hook])]})
+    await runner.run_event("SessionStart", {"source": "startup", "session_id": "t"})
+    probe = json.loads(outfile.read_text(encoding="utf-8"))
+    assert probe["key"] is None, "凭据类环境变量不应传入 hook 子进程"
+    assert probe["plain"] == "keep-me"

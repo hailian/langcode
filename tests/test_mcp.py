@@ -369,3 +369,24 @@ async def test_mcp_read_only_server_declaration(tmp_path):
     assert writer_spec.read_only is False
     assert writer_spec.risk_level.value == "medium"
     assert writer_spec.side_effect_scope.value == "system"
+
+
+def test_stdio_connection_env_strips_credentials(tmp_path, monkeypatch):
+    """MCP stdio server 的环境变量与 bash 同口径：剥离凭据类变量，
+    server.env 显式配置的键有意提供、优先合入且不剥离。"""
+    from langcode.config.models import McpConfig, McpServerConfig
+    from langcode.mcp_client import McpManager
+
+    monkeypatch.setenv("langcode_API_KEY", "sk-secret")
+    monkeypatch.setenv("PLAIN_VAR", "keep-me")
+    server = McpServerConfig(
+        type="stdio", command="x",
+        env={"MY_EXPLICIT_KEY": "intentional", "langcode_TOKEN": "intentional-token"},
+    )
+    manager = McpManager(McpConfig(enabled=True, servers={"s": server}), tmp_path)
+    connection = manager._connection(server)
+    env = connection["env"]
+    assert "langcode_API_KEY" not in env
+    assert env["PLAIN_VAR"] == "keep-me"
+    assert env["MY_EXPLICIT_KEY"] == "intentional"
+    assert env["langcode_TOKEN"] == "intentional-token"  # 显式配置优先于剥离

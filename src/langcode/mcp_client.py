@@ -6,12 +6,12 @@
 from __future__ import annotations
 
 import asyncio
-import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from langcode.config.models import McpConfig, McpServerConfig
+from langcode.proc_env import sanitized_env
 
 _TYPE_MAP = {
     "string": str,
@@ -128,7 +128,9 @@ class McpManager:
                 "transport": "stdio",
                 "command": server.command,
                 "args": server.args,
-                "env": {**os.environ, **server.env},
+                # 与 bash 工具同口径剥离凭据类环境变量；server.env 是用户
+                # 显式配置（有意提供的键优先合入、不剥离）
+                "env": sanitized_env(server.env),
                 "cwd": str(server.cwd) if server.cwd else str(self.working_dir),
             }
         if server.type in ("http", "sse"):

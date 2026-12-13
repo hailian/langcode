@@ -15,6 +15,7 @@ import sys
 
 import pydantic
 
+from langcode.proc_env import sanitized_env
 from langcode.tools.base import RiskLevel, SideEffectScope, ToolSpec
 
 
@@ -23,24 +24,6 @@ class BashArgs(pydantic.BaseModel):
     timeout_ms: int = pydantic.Field(
         default=120_000, ge=1, le=600_000, description="命令超时（毫秒），上限 10 分钟"
     )
-
-
-# 按名包含这些片段的环境变量不传给 bash：防 LLM 生成的命令在
-# yolo/已批准场景下外泄 API key 等凭据（README 已声明非安全沙箱，此为纵深防御）。
-# 只按名匹配：值过滤会误伤正常变量（如说明文字恰好含 token 的配置项）。
-# 密钥类用具体名（API_KEY/ACCESS_KEY/…）而非泛化的 "_KEY"：后者会误剥
-# GPG_KEY、KEYSTORE 等非凭据变量。宁可漏剥不可误伤，按需追加具体名。
-_SENSITIVE_ENV_NAME_PATTERNS = (
-    "API_KEY", "ACCESS_KEY", "SECRET_KEY", "PRIVATE_KEY", "MASTER_KEY", "SESSION_KEY",
-    "API_TOKEN", "ACCESS_TOKEN", "REFRESH_TOKEN", "AUTH_TOKEN", "BEARER_TOKEN",
-    "_TOKEN", "_SECRET", "_PASSWORD", "_PASSWD", "_CREDENTIAL", "_CREDENTIALS",
-)
-
-
-def _sanitized_env() -> dict[str, str]:
-    """剥离含凭据的环境变量后供 bash 使用。"""
-    return {key: value for key, value in os.environ.items()
-            if not any(pat in key.upper() for pat in _SENSITIVE_ENV_NAME_PATTERNS)}
 
 
 def _kill_process_tree(proc: asyncio.subprocess.Process) -> None:
@@ -55,7 +38,7 @@ def _kill_process_tree(proc: asyncio.subprocess.Process) -> None:
 
 
 async def _run_bash(args: dict, ctx) -> str:
-    env = _sanitized_env()
+    env = sanitized_env()
     if sys.platform == "linux":
         # C.UTF-8 在 macOS/Windows 上通常不存在，只在 Linux 下固定 locale
         env.setdefault("LC_ALL", "C.UTF-8")

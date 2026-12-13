@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any
 
 from langcode.config.models import HOOK_EVENTS, HookDefinition, HooksConfig
+from langcode.proc_env import sanitized_env
 
 SUPPORTED_EVENTS = HOOK_EVENTS  # 单一事实来源在 config.models（配置加载期即校验事件名）
 
@@ -136,6 +137,9 @@ class HookRunner:
                 hook.command,
                 *hook.args,
                 cwd=str(self.working_dir),
+                # 与 bash 工具同口径剥离凭据类环境变量（纵深防御；hook 需要
+                # 密钥时可从配置文件读取后显式传入）
+                env=sanitized_env(),
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
