@@ -331,8 +331,24 @@ def test_critical_word_patterns_use_word_boundary(registry):
     assert service.check(_spec_of(registry, "bash"), {"command": "echo halted at noon"}).decision == PermissionDecision.ALLOW
     assert service.check(_spec_of(registry, "bash"), {"command": "halt"}).decision == PermissionDecision.ASK
     assert service.check(_spec_of(registry, "bash"), {"command": "git push && reboot"}).decision == PermissionDecision.ASK
-    # 短语模式仍按子串匹配
-    assert service.check(_spec_of(registry, "bash"), {"command": "x rm -rf /tmp/y"}).decision == PermissionDecision.ASK
+    # 路径结尾模式不再误命中安全路径（rm -rf / 不命中 rm -rf /tmp/y）
+    assert service.check(_spec_of(registry, "bash"), {"command": "x rm -rf /tmp/y"}).decision == PermissionDecision.ALLOW
+
+
+def test_critical_bash_no_false_positive_safe_paths(registry):
+    """含空格模式命中后要求命令边界：rm -rf / 不误命中 rm -rf /tmp、rm -rf ~ 不误命中 rm -rf ~/backup。"""
+    service = PermissionService(PermissionConfig(), mode="yolo")
+    # rm -rf / 命中（末尾即命令边界）
+    assert service.check(_spec_of(registry, "bash"), {"command": "rm -rf /"}).decision == PermissionDecision.ASK
+    # rm -rf / 不命中 rm -rf /tmp（/ 后跟 t 非边界）
+    assert service.check(_spec_of(registry, "bash"), {"command": "rm -rf /tmp"}).decision == PermissionDecision.ALLOW
+    assert service.check(_spec_of(registry, "bash"), {"command": "rm -rf /tmp/*"}).decision == PermissionDecision.ALLOW
+    # rm -rf ~ 不命中 rm -rf ~/backup
+    assert service.check(_spec_of(registry, "bash"), {"command": "rm -rf ~/backup"}).decision == PermissionDecision.ALLOW
+    # rm -rf /* 不命中 rm -rf /tmp/*
+    assert service.check(_spec_of(registry, "bash"), {"command": "rm -rf /tmp/*"}).decision == PermissionDecision.ALLOW
+    # 仍然命中：尾随操作符也算边界
+    assert service.check(_spec_of(registry, "bash"), {"command": "rm -rf / && echo done"}).decision == PermissionDecision.ASK
 
 
 def test_subject_extraction_search_tools_prefer_pattern():

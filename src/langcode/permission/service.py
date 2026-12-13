@@ -86,10 +86,13 @@ class PermissionService:
     def _critical_bash_hit(self, tool_name: str, args: dict[str, Any]) -> str | None:
         """bash 命令命中危险模式（不可逆/系统级操作）时返回命中的模式串。
 
-        忽略大小写。含空白的模式（如 ``rm -rf /``）按子串匹配；单词模式
-        （如 ``halt``）按词边界匹配——``echo halted`` 这类普通词不再误报。
-        配置可覆盖默认列表；命中即升级为 critical always-ask，压过
-        yolo / allow 规则 / 会话放行。
+        忽略大小写。含空白的模式（如 ``rm -rf /``）按子串匹配；模式以路径
+        字符（``/`` 或 ``~``）结尾时，匹配后要求命令边界（空白/行尾/shell
+        操作符），防止 ``rm -rf /`` 误命中 ``rm -rf /tmp``、``rm -rf ~``
+        误命中 ``rm -rf ~/backup`` 等安全命令。其他模式（如 ``dd if=``、
+        ``chmod -R 777 /``）子串命中即算——其后的参数本身就是危险目标。
+        单词模式（如 ``halt``）按词边界匹配——``echo halted`` 不再误报。
+        配置可覆盖默认列表；命中即升级为 critical always-ask。
         """
         if tool_name != "bash" or not self.critical_bash_patterns:
             return None
@@ -97,8 +100,16 @@ class PermissionService:
         for pattern in self.critical_bash_patterns:
             needle = pattern.lower()
             if " " in needle:
-                if needle in command:
-                    return pattern
+                needs_boundary = needle.endswith("/") or needle.endswith("~")
+                idx = command.find(needle)
+                while idx != -1:
+                    if not needs_boundary:
+                        return pattern
+                    end = idx + len(needle)
+                    # 匹配后必须是命令边界：行尾、空白或 shell 操作符
+                    if end >= len(command) or command[end] in " \t\n\r;&|`$()<>":
+                        return pattern
+                    idx = command.find(needle, idx + 1)
             elif re.search(rf"(?<![a-z0-9_/.-]){re.escape(needle)}(?![a-z0-9_/.-])", command):
                 return pattern
         return None
