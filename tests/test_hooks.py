@@ -58,6 +58,18 @@ async def test_hook_crash_downgrade_not_block(tmp_path):
     assert any("脚本崩溃" in f for f in outcome.failures), outcome.failures
 
 
+def test_bash_syntax_error_regex_locale_independent():
+    """崩溃特征正则须同时命中英文与中文 bash 报错文案。
+    回归背景：正则原只匹配 `line N: syntax error`，在 zh_CN locale 下
+    bash 输出 `行 N: 语法错误`，崩溃识别失败 → exit 2 被当显式阻断 →
+    fail-closed 拦死所有工具调用（旧代码在 zh_CN 环境实测失败）。"""
+    from langcode.hooks.runner import _BASH_SYNTAX_ERROR_RE
+
+    assert _BASH_SYNTAX_ERROR_RE.search("bad.sh: line 2: syntax error: unexpected end of file")
+    assert _BASH_SYNTAX_ERROR_RE.search("bad.sh: 行 2: 语法错误: 未预期的文件结尾")
+    assert not _BASH_SYNTAX_ERROR_RE.search("bad.sh: 行 2: 权限不够")
+
+
 async def test_hook_python_crash_exit_1_tolerated(tmp_path):
     """Python 钩子语法错误真实退出码为 1：记为 failure 放行（不阻断）。"""
     crashed = "import sys\nthis is not valid python syntax !!!\n"

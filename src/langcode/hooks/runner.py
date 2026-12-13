@@ -45,8 +45,12 @@ _CRASH_SIGNATURES = (
     "NameError",
     "Traceback (most recent call last)",
 )
-# bash 语法错误形态：`脚本: 行 N: syntax error: ...`（行号任意）
-_BASH_SYNTAX_ERROR_RE = re.compile(r": line \d+: syntax error")
+# bash 语法错误形态：`脚本: 行 N: syntax error: ...`（行号任意）。
+# bash 报错文案随 LANG 本地化（如 zh_CN 下为「行 N: 语法错误」），
+# 故同时匹配英文 `line N: syntax error` 与中文 `行 N: 语法错误`；
+# 更稳的方案是给钩子子进程固定 LC_ALL=C，但那会改变钩子自身的输出语言，
+# 因此这里按已知 locale 文案做宽匹配。
+_BASH_SYNTAX_ERROR_RE = re.compile(r": (?:line \d+: syntax error|\u884c \d+: \u8bed\u6cd5\u9519\u8bef)")
 
 
 @dataclass
