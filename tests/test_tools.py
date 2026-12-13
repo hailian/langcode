@@ -516,7 +516,7 @@ def test_pin_registry_allows_concurrent_hosts():
 
     infos_a = [("< family >", "< type >", "< proto >", "< canonname >", ("< sockaddr_a >", 0))]
     infos_b = [("< family >", "< type >", "< proto >", "< canonname >", ("< sockaddr_b >", 0))]
-    infos_c = [("< family >", "< type >", "< proto >", "< canonname >", ("< real >", 0))]
+    infos_c = [("< family >", "< type >", "< proto >", "< canonname >", ("< sockaddr_c >", 0))]
     with wf._PINS_LOCK:
         wf._PIN_REGISTRY["a.example"] = {0: (infos_a, 1)}
         wf._PIN_REGISTRY["b.example"] = {0: (infos_b, 1)}
@@ -534,13 +534,43 @@ def test_pin_registry_allows_concurrent_hosts():
         real = wf._real_getaddrinfo
         wf._real_getaddrinfo = fake_real
         try:
-            assert wf._registry_getaddrinfo("c.example", 80)[0][4] == ("< real >", 0)
+            assert wf._registry_getaddrinfo("c.example", 80)[0][4] == ("< sockaddr_c >", 0)
             assert calls == ["c.example"]
         finally:
             wf._real_getaddrinfo = real
     finally:
         with wf._PINS_LOCK:
             wf._PIN_REGISTRY.clear()
+
+
+class _FakeStreamResponse:
+    """模拟 httpx 流式响应：body 分片下发，可指定字节数。"""
+
+    def __init__(self, total_bytes: int, chunk_size: int = 64):
+        self._remaining = total_bytes
+        self._chunk_size = chunk_size
+
+    async def aiter_bytes(self, chunk_size=None):
+        while self._remaining > 0:
+            piece = min(self._chunk_size, self._remaining)
+            self._remaining -= piece
+            yield b"x" * piece
+
+
+async def test_read_body_capped_truncates_oversized_response():
+    """响应体流式读取达 _MAX_BODY_BYTES 即停：巨页不全量入内存，附截断说明。"""
+    from langcode.tools import webfetch as wf
+
+    # 超过上限的响应：只读到上限字节数 + 截断说明
+    big = _FakeStreamResponse(wf._MAX_BODY_BYTES + 100_000)
+    text = await wf._read_body_capped(big)
+    assert len(text) == wf._MAX_BODY_BYTES + len(f"\n…[响应体超过 {wf._MAX_BODY_BYTES} 字节，已截断]")
+    assert "已截断" in text
+
+    # 正常响应：原样读完，无截断说明
+    small = _FakeStreamResponse(1000)
+    text = await wf._read_body_capped(small)
+    assert text == "x" * 1000 and "已截断" not in text
 
 
 def test_pin_registry_same_host_concurrent_never_prematurely_popped():

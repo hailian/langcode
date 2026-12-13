@@ -30,6 +30,11 @@ USER_AGENT = "langcode-agent/0.1 (+https://github.com/langcode)"
 # 手动跟随的重定向跳数上限（每跳都做内网校验）
 MAX_REDIRECTS = 5
 
+# 原始响应体流式读取的字节上限：此前 resp.text 全量下载并转文本后才被
+# run_tool 的 64K 截断——MB 级页面全量进内存再截，峰值内存与转换开销
+# 都浪费。流式读到上限即停，正文预处理（去标签）只作用于截断后的文本。
+_MAX_BODY_BYTES = 5 * 1024 * 1024
+
 # 进程级 DNS pin 注册表：host -> {token: (已校验解析结果, 在用引用数)}。
 # shim installed 一次后常驻；并发请求对不同 host 各自登记 pin、互不阻塞，
 # 锁只保护注册表读写这个瞬间，不覆盖请求全程。
@@ -159,6 +164,25 @@ async def _send_with_pinned_dns(client: httpx.AsyncClient, request: httpx.Reques
                     _PIN_REGISTRY.pop(host, None)
 
 
+async def _read_body_capped(resp: httpx.Response) -> str:
+    """流式读取响应体，达 _MAX_BODY_BYTES 即停（防 MB 级页面全量入内存）。
+
+    达到上限时附截断说明——正文本身后续还会被 run_tool 按 max_chars 截断，
+    此处先拦内存峰值。
+    """
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in resp.aiter_bytes():
+        chunks.append(chunk)
+        total += len(chunk)
+        if total >= _MAX_BODY_BYTES:
+            break
+    text = b"".join(chunks).decode("utf-8", errors="replace")
+    if total >= _MAX_BODY_BYTES:
+        text += f"\n…[响应体超过 {_MAX_BODY_BYTES} 字节，已截断]"
+    return text
+
+
 async def _run_webfetch(args: dict, ctx: ToolContext) -> str:
     url = args["url"]
     if not url.startswith(("http://", "https://")):
@@ -181,10 +205,9 @@ async def _run_webfetch(args: dict, ctx: ToolContext) -> str:
             return f"错误: 重定向超过 {MAX_REDIRECTS} 跳，已中止: {url}"
     resp.raise_for_status()
     content_type = resp.headers.get("content-type", "")
+    body = await _read_body_capped(resp)
     if "html" in content_type:
-        body = _html_to_text(resp.text)
-    else:
-        body = resp.text
+        body = _html_to_text(body)
     return f"[{url}]（{resp.status_code}，content-type: {content_type or '未知'}）\n{body}"
 
 
