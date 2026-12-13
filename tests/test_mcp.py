@@ -116,6 +116,31 @@ def test_json_schema_to_model_nested_and_required_default():
     assert ok.tags == ["a", "b"]
 
 
+def test_json_schema_to_model_anyof_oneof_union():
+    """anyOf/oneOf 组合合成 Union 类型：保住「字符串或数字」语义，
+    不再整体回退为 str 导致模型可传任意类型或校验失真。"""
+    from langcode.mcp_client import json_schema_to_model
+
+    schema = {
+        "type": "object",
+        "properties": {
+            "id": {"anyOf": [{"type": "string"}, {"type": "integer"}]},
+            "choice": {"oneOf": [{"type": "string"}, {"type": "boolean"}]},
+            "single": {"anyOf": [{"type": "string"}]},  # 单成员 anyOf 等价直接取该类型
+        },
+    }
+    model = json_schema_to_model("Combo", schema)
+    # anyOf：字符串与整数皆可
+    assert model(id="abc").id == "abc"
+    assert model(id=42).id == 42
+    # oneOf：字符串与布尔皆可
+    assert model(choice="yes").choice == "yes"
+    assert model(choice=True).choice is True
+    # 单成员：等价于 string
+    assert model(single="x").single == "x"
+    assert model.model_json_schema()  # 模型可序列化（Union 正常参与 schema 生成）
+
+
 async def test_failed_connect_closes_client(tmp_path, monkeypatch):
     """get_tools 失败时已构造的 client 必须被关闭（否则 stdio 子进程/会话泄漏，
     aclose 永远关不到未入册的 client）。"""

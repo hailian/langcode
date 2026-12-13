@@ -35,6 +35,22 @@ def _annotation_of(name: str, meta: dict) -> type:
         if not nested_fields:
             return dict
         return pydantic.create_model(f"{name}_Nested", **nested_fields)
+    # anyOf/oneOf 组合：成员类型合成 Union（单成员 anyOf 等价直接取该成员），
+    # 保住「字符串或数字」这类语义；全部回退后仍是 str 兜底
+    combos = [k for k in ("anyOf", "oneOf") if isinstance(meta.get(k), list)]
+    if combos:
+        members = []
+        for branch in meta[combos[0]]:
+            branch_type = _annotation_of(name, branch if isinstance(branch, dict) else {})
+            if branch_type not in members:
+                members.append(branch_type)
+        if members:
+            if len(members) == 1:
+                return members[0]
+            result: Any = members[0]
+            for member in members[1:]:
+                result = result | member  # typing 联合类型语法（| 运算符）
+            return result
     return _TYPE_MAP.get(schema_type, str)
 
 

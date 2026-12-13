@@ -62,6 +62,7 @@
 - auto compact 触发后请求被 GLM 以 1214「messages 参数非法」拒绝：压缩摘要以 AIMessage 注入，而 `keep_recent_messages` 窗口可能恰好全落在纯工具循环里（最后一条 user 消息已在被摘要的旧段中），发出的请求 `[system, 摘要assistant, assistant(tool_calls), tool, …]` 不含任何 user 消息——GLM coding 端点要求 messages 至少含一条 user，实测以最小用例复现 code 1214。现在摘要改以 HumanMessage 注入（`compaction.summarize_messages` / `summarize_messages_chunked`，`graph.call_model` 取摘要的类型判断同步调整，`/compact` 手动压缩自动继承），补回归测试锁定「压缩后发送视图必含 user 消息」不变量（`agent/compaction.py`、`agent/graph.py`）。
 - bash 危险模式子串误报：`_critical_bash_hit` 对含空白的模式（如 `rm -rf /`）做裸子串匹配——`rm -rf /` 误命中 `rm -rf /tmp`、`rm -rf /*` 误命中 `rm -rf /tmp/*`、`rm -rf ~` 误命中 `rm -rf ~/backup`，安全命令被升级为 critical always-ask。现在模式以路径字符（`/` 或 `~`）结尾时，匹配后要求命令边界（空白/行尾/shell 操作符 `; & |` 等）；其他模式（如 `dd if=`、`chmod -R 777 /`）子串命中即算——其后的参数本身就是危险目标。补回归测试锁定安全路径不误报 + 尾随操作符仍命中（`permission/service.py`、`tests/test_permission.py`）。
 - workflow fan-out 输出拼接无总量上限：逐项有 `MAX_INTERP_CHARS`（20K）但 `max_fanout_items` 默认 50，拼接可达 1M 字符——无界值存进 `result.outputs` 占内存、`final_report` 全量打印终端无流式，级联进后续步骤 prompt 时还撑爆窗口。现在 fan-out 输出拼接总量封顶 `MAX_FANOUT_TOTAL_CHARS`（100K），超限截断并附「仅保留前 N/总数」说明，与项数上限提示并行生效。补回归测试锁定总量封顶（`workflow/engine.py`、`tests/test_workflow.py`）。
+- MCP schema 组合类型（anyOf/oneOf）塌缩为 str：`_annotation_of` 只处理字符串/整数等原始类型与 array/object，遇到 anyOf/oneOf 直接回退 str——「字符串或数字的 id」「字符串或布尔的选择」这类参数下发给模型的 schema 失真（模型可传任意类型）。现在合成 Union（成员类型去重；单成员 anyOf 等价直接取该类型；`|` 运算符构建联合），保住组合语义。补回归测试覆盖 anyOf/oneOf/单成员三形态（`mcp_client.py`、`tests/test_mcp.py`）。
 
 ## [0.2.0] - 2026-12-12
 
