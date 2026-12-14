@@ -12,6 +12,7 @@ LangGraph 版生产级 Agent CLI，用 Python + LangGraph 实现：
 | 会话持久化 | LangGraph AsyncSqliteSaver 检查点 + 会话元数据，`/resume` 恢复 |
 | 上下文压缩 | microcompact（工具结果裁剪）+ auto compact（结构化摘要替换旧消息）+ `/compact` |
 | skills | SKILL.md 技能目录注入 + skill 工具按需加载 |
+| 项目指令 | 构建图时加载项目根目录 `AGENTS.md` 注入系统提示词（缺失不注入；超 20000 字符截断） |
 | hooks | SessionStart / UserPromptSubmit / PreToolUse / PostToolUse / Stop 进程钩子 |
 | MCP | stdio / http / sse server，工具桥接为 `mcp__<server>__<tool>` |
 

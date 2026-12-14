@@ -3,7 +3,7 @@
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 格式，
 每个功能一次提交，提交前先更新本文件。
 
-## [Unreleased]
+## [0.4.0] - 2026-12-14
 
 ### Added
 
@@ -21,9 +21,6 @@
 - `/queue` 预览行 MarkupError 击穿 REPL：队列项是回合期间捕获的用户按键（外部文本），却按 rich markup 渲染——含 `[/red]` 等标记时抛 MarkupError，handle_command 无兜底处异常穿透主循环崩溃；现在按项目惯例 markup=False 渲染（`repl/commands.py`）。
 - 危险命令前缀模式（`mkfs.`、`of=/dev/` 等）整条失效（已复现）：无空白模式走词边界正则，但负向字符类含 `.`/`/`，前缀模式后接字母/数字时永远匹配不上——yolo 下 `mkfs.ext4 /dev/sda`、`echo of=/dev/sda > /tmp/x` 直接 ALLOW。修复：无空白模式中含标点（`.`/`/`/`=`/`:`/`-`）的按前缀匹配（其后跟词字符/路径符即命中，这正是模式要匹配的危险目标），纯单词模式仍走词边界（`halt` 不误报 `halted`）。含空白模式（`rm -rf /`）的命令边界逻辑不变。补参数化回归（旧代码实测 5 failed），并补 yolo+gate 端到端拦截断言（`permission/service.py`、`tests/test_permission.py`）。
 - yolo 模式下 critical 危险命令被端到端静默放行（README「critical 除外」承诺失效）：`PermissionService` 的 always-ask 门只实现在决策层（返回 ASK），但 `PermissionGate` 把 ASK 交给 broker 后，yolo 装配的 `AllowAllBroker` 无条件返回 allow，`rm -rf /`、`dd of=/dev/sda` 等不经任何确认直接执行（deny 因在 gate 层短路不受影响，critical 无此保护；workflow 引擎透传同一 broker，同样受影响）。修复：`DecisionResult` 增加 `critical` 标记描述决策来源；broker 协议增加 `is_interactive()` 能力标记（Interactive=True、AllowAll/DenyAll=False、SerializedApprovalBroker 透传内层）；gate 对「critical ASK + 非交互 broker」组合 fail-closed 拦截——自动放行/自动拒绝的 broker 都征求不到用户决策，critical 一律不放行。交互模式弹层行为不变，yolo 下普通命令不受影响。补端到端回归测试（真实 bash spec + 完整 gate+broker 链路，旧代码实测失败；`test_critical_risk_always_asks_even_yolo` 只断言 service 层正是漏测根因）（`permission/service.py`、`permission/broker.py`、`permission/pipeline.py`、`tests/test_permission.py`）。
-
-### Fixed
-
 - 审批内 Esc 旗标残留导致长任务自我中断（评审发现，生产事故）：`_approval_esc_pressed` 由 broker 线程写、仅在 `_esc_watch` 消费，而 `_run_turn` finally 复位的是 `_esc_interrupt`/`_approval_interrupt` 两个 Event、漏了旗标——回合在 watcher 首次轮询前结束（如无审批立即完成）时旗标残留，下一轮 watcher 首查即误判「审批内 Esc」把回合任务取消，用户可见现象是「任务未完成自己中断、重新输入又正常」。修复：finally 补 `self._approval_esc_pressed = False`，与两个 Event 复位同口径（`repl/app.py`、`tests/test_repl.py`）。
 - 审批 `_confirm` 在无 termios 平台穿透 ImportError（评审发现）：`_confirm` 无条件 `import termios`，Windows 等平台抛 ImportError 穿透审批弹层（docstring 承诺的降级未实现；`_esc_watch` 已有正确降级可对照）。修复：import 移入 try/except ImportError，失败退回阻塞式 rich Confirm（旧行为，非交互环境不变）（`permission/broker.py`、`tests/test_permission.py`）。
 - 审批读行残留粘贴内容被当指令执行（评审发现）：`os.read(fd, 32)` 首块读到行即 break，粘贴多行/超长输入（"y\n多行内容..."）首行之后的残留字节留在 stdin，回合结束后被 prompt_toolkit 当成用户输入执行。修复：读完行后有界 drain 已到达批次（一次 50ms 静默即止，不无限等待），单块读上限 32→4096（`permission/broker.py`、`tests/test_repl.py`）。
