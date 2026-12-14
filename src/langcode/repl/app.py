@@ -6,6 +6,7 @@ import asyncio
 import os
 import select
 import sys
+import threading
 import uuid
 from collections.abc import Callable
 from pathlib import Path
@@ -143,9 +144,19 @@ class REPLApp:
         # ESC 中断：agent 回合运行期间监听裸 ESC 键，命中即取消当前任务
         self._esc_interrupt = asyncio.Event()
         self._esc_watcher_task: asyncio.Task[None] | None = None
-        # 回合期间 Esc 监听捕获的用户按键：不再静默丢弃，回合结束后作为
-        # 下一轮输入提交（队列语义，与主流 agent CLI 的按键队列一致）
-        self._esc_queued_input: list[str] = []
+        # 审批中断双镜像：threading.Event（broker 线程轮询）+ asyncio.Event
+        # （watcher 置位）。Esc 中断置位 threading.Event 后，审批在飞的
+        # _ask 轮询循环即返回 deny（fail-closed），不再挂死在 input()。
+        self._approval_interrupt = threading.Event()
+        # 审批挂起标记（仅事件循环线程写，watcher/broker 线程读，50ms 轮询
+        # 最终一致）：审批期间 Esc watcher 让出 stdin fd，避免与 ask 线程
+        # 双读者抢键（watcher 曾把用户的 y 应答抢入队列导致审批收不到）
+        self._approval_pending = False
+        # 输入队列：回合期间 Esc 监听捕获的按键入队（仅事件循环线程访问；
+        # watcher 即循环线程内协程），按 \n/\r 切行、残行缓冲 _queue_partial。
+        # 回合结束后 run_interactive 自动依次 process_input（不等用户回车）
+        self._input_queue: list[str] = []
+        self._queue_partial: str = ""
         # 技能：发现 + skill 工具加载器
         from langcode.skills import discover_skills, load_skill_body
 
@@ -166,7 +177,6 @@ class REPLApp:
         from langcode.permission.broker import (
             AllowAllBroker,
             DenyAllBroker,
-            InteractiveApprovalBroker,
         )
         from langcode.permission.service import PermissionService
 
@@ -179,7 +189,26 @@ class REPLApp:
         elif headless:
             self.approval_broker = DenyAllBroker()
         else:
-            self.approval_broker = InteractiveApprovalBroker(self.console)
+            self.approval_broker = self._make_interactive_broker()
+
+    def _make_interactive_broker(self):
+        """构造交互式审批 broker：注入中断事件与挂起标记（审批线程↔REPL 互通）。
+
+        interrupt_event（Esc 中断镜像）在请求开始时即查、审批轮询期间持续查；
+        pending_observer 由事件循环线程置 _approval_pending，Esc watcher 据此
+        让出 stdin fd（避免双读者抢键）。
+        """
+        from langcode.permission.broker import InteractiveApprovalBroker
+
+        return InteractiveApprovalBroker(
+            self.console,
+            interrupt_event=self._approval_interrupt,
+            pending_observer=self._set_approval_pending,
+        )
+
+    def _set_approval_pending(self, pending: bool) -> None:
+        """审批挂起标记（在 broker 协程体内、事件循环线程上调用）。"""
+        self._approval_pending = pending
 
     def set_permission_mode(self, mode: str) -> None:
         """切换权限模式，并同步审批 broker 与已构建 runner 的闸门。"""
@@ -188,7 +217,6 @@ class REPLApp:
         from langcode.permission.broker import (
             AllowAllBroker,
             DenyAllBroker,
-            InteractiveApprovalBroker,
         )
 
         old = self.permission_service.mode
@@ -199,7 +227,7 @@ class REPLApp:
         elif self.headless:
             self.approval_broker = DenyAllBroker()
         else:
-            self.approval_broker = InteractiveApprovalBroker(self.console)
+            self.approval_broker = self._make_interactive_broker()
         if self._runner is not None:
             self._runner.set_broker(self.approval_broker)
         # 切换提示显式告知会话级「总是允许」规则的去向：切到 plan 时规则不再参与
@@ -225,11 +253,18 @@ class REPLApp:
         return nxt
 
     def _mode_rprompt(self) -> Any:
-        """rprompt 回调：返回当前权限模式的带色文本，键绑定切换后随重绘即时更新。"""
+        """rprompt 回调：返回当前权限模式的带色文本，键绑定切换后随重绘即时更新。
+
+        定宽渲染：「 模式 」+ 模式名 ljust(5)。四种模式渲染宽度恒等——模式名
+        变短（build→edit）时 prompt_toolkit 重绘不再留旧字符残留（旧实现直接
+        渲染模式名，4/5/4/4 列不等宽，短名重绘后残留长名的尾字符）。
+        """
         from prompt_toolkit.formatted_text import FormattedText
 
         mode = self.permission_service.mode
-        return FormattedText([("bold " + _MODE_PROMPT_STYLES.get(mode, "ansiwhite"), mode)])
+        return FormattedText(
+            [("bold " + _MODE_PROMPT_STYLES.get(mode, "ansiwhite"), " 模式 " + mode.ljust(5))]
+        )
 
     def _ensure_prompt_session(self) -> Any:
         """惰性构建 prompt_toolkit 会话：Shift+Tab 键绑定 + 右侧模式标签。"""
@@ -287,9 +322,11 @@ class REPLApp:
         收齐（方向键等序列无论与 ESC 同读还是跨读到达都整体丢弃、不误触）；
         孤立 0x1b 经 _ESC_SEQ_GRACE_S 宽限窗确认无后续字节才取消回合任务。
 
-        监听期间捕获的普通按键不丢弃：缓存进 _esc_queued_input，回合结束后
-        作为下一轮输入提交（见 _drain_esc_queued）——此前直接 read 消费后无视，
-        用户在长回合里敲的字静默丢失且无任何提示。
+        监听期间捕获的普通按键入输入队列（_input_queue，按 \\n/\\r 切行、
+        残行缓冲 _queue_partial），回合结束后由主循环依次 process_input，
+        不等用户回车；审批挂起时每轮询周期检查 app._approval_pending 并
+        让出 stdin fd——审批 ask 线程是唯一读者，watcher 与其双读者抢键
+        曾把用户的 y 应答抢入队列导致审批收不到应答。
         """
 
         try:
@@ -326,6 +363,12 @@ class REPLApp:
             loop = asyncio.get_running_loop()
             seq = b""  # 以 ESC 开头的跨读累积序列（未收齐时等待后续字节）
             while not task.done():
+                # 审批挂起：让出 stdin fd（ask 线程独占读取），按键不该被
+                # watcher 抢进队列——审批收不到应答，且用户应答进了输入队列
+                # 会在回合结束后当成新指令重复执行
+                if self._approval_pending:
+                    await asyncio.sleep(0.05)
+                    continue
                 # select 轮询：有字节才读，避免阻塞事件循环
                 readable, _, _ = await loop.run_in_executor(
                     None, lambda: select.select([fd], [], [], 0.05)
@@ -348,7 +391,7 @@ class REPLApp:
                     # 垃圾字符拼进下一轮输入
                     prefix, esc, tail = data.partition(b"\x1b")
                     if prefix:
-                        self._esc_queued_input.append(prefix.decode("utf-8", errors="replace"))
+                        self._enqueue_input(prefix.decode("utf-8", errors="replace"))
                     data = esc + tail
                     if not data:
                         continue
@@ -376,6 +419,7 @@ class REPLApp:
                     seq = data  # 仍未收齐（罕见多段跨读）：继续等待
                     continue
                 self._esc_interrupt.set()
+                self._approval_interrupt.set()  # 双镜像同步置位：审批 fail-closed
                 task.cancel("Esc 中断")
                 return
         except (asyncio.CancelledError, KeyboardInterrupt):
@@ -401,21 +445,35 @@ class REPLApp:
             return "⚠ 已用 Esc 中断当前操作"
         return "⚠ 已中断当前操作（Ctrl+C）"
 
-    def _drain_esc_queued(self) -> str | None:
-        """把回合期间队列化的用户按键作为下一轮输入提交（run_interactive 调用）。
+    def _enqueue_input(self, chunk: str) -> None:
+        """按键块入输入队列：按 \\n/\\r 切行、残行缓冲（仅事件循环线程访问）。"""
+        self._queue_partial += chunk
+        while True:
+            idx = None
+            for sep in ("\n", "\r"):
+                pos = self._queue_partial.find(sep)
+                if pos != -1 and (idx is None or pos < idx):
+                    idx = pos
+            if idx is None:
+                return
+            line = self._queue_partial[:idx]
+            self._queue_partial = self._queue_partial[idx + 1 :]
+            if line.strip():
+                self._input_queue.append(line)
 
-        返回队列文本；队列为空（或仅剩空白）返回 None。单个 ESC 触发的中断
-        路径不会走到这里：中断在读到 ESC 的同一轮发生，队列此时为空。
+    def _drain_input_queue(self) -> list[str]:
+        """取走队列全部待执行输入（含残行缓冲；清空调用方状态）。
+
+        队列项在回合结束后由主循环依次 process_input；单条 ESC 触发的
+        中断路径不会走到这里：中断在读到 ESC 的同一轮发生，队列此时为空。
         """
-        if not self._esc_queued_input:
-            return None
-        pieces = self._esc_queued_input
-        self._esc_queued_input = []
-        text = "".join(pieces).strip()
-        if not text:
-            return None
-        self.renderer.info(f"已提交回合期间输入的下一轮指令: {text[:200]}")
-        return text
+        items = self._input_queue
+        self._input_queue = []
+        partial = self._queue_partial
+        self._queue_partial = ""
+        if partial.strip():
+            items = [*items, partial]
+        return items
 
     # ---- 会话生命周期 ----
 
@@ -1107,6 +1165,27 @@ class REPLApp:
                 except (asyncio.CancelledError, Exception):  # noqa: BLE001 —— 监听器收场尽力而为
                     pass
 
+    async def _render_context_usage(self) -> None:
+        """回合成功后渲染上下文使用量：dim 行「上下文已使用 X / Y tokens」。
+
+        X 取回合末消息 token 估算（与 IncrementalTokenCounter/count_message_tokens
+        同口径——系统提示词不在消息列表内不计入，与 auto compact 触发口径一致）；
+        Y=config.compaction.context_window_tokens（默认 1M）。消息扫描是
+        字符级 CJK 分类，放 to_thread 避免阻塞事件循环。失败静默（纯展示
+        信息，不影响回合结果）。
+        """
+        from langcode.agent.compaction import count_message_tokens
+
+        try:
+            messages = self.runner.last_values.get("messages", [])
+            used = await asyncio.to_thread(
+                count_message_tokens, list(messages), self.config.compaction.estimate_scale
+            )
+        except Exception:  # noqa: BLE001 —— 展示信息失败不阻断回合
+            return
+        window = self.config.compaction.context_window_tokens
+        self.renderer.info(f"上下文已使用 {used} / {window} tokens")
+
     async def process_input(self, user_text: str) -> AIMessage | None:
         """处理一条用户输入（命令或对话），返回最终 assistant 消息。"""
         stripped = user_text.strip()
@@ -1148,6 +1227,9 @@ class REPLApp:
         history = None if self.checkpointer is not None else self.history
         # 图片输入：同标题一样取用户原始输入判定（hook 注入的上下文不是路径）
         multimodal = await self._image_content(title_source) if stripped else None
+        # 回合开始横幅：模式实时读取（模式切换对运行回合生效靠 gate 捕获的
+        # service 引用 + check 实时读 self.mode，见 permission/service.py）
+        self.renderer.info(f"回合开始 · 模式 {self.permission_service.mode}")
         try:
             final = await self._run_turn(
                 self.runner.run(
@@ -1167,6 +1249,9 @@ class REPLApp:
         await asyncio.to_thread(self.store.touch, self.ctx.session_id)
         self.history = list(self.runner.last_values.get("messages", self.history))
         self.streamed_last_turn = self.renderer.end_stream()
+        # 上下文使用量：回合末消息 token 估算（与 IncrementalTokenCounter/
+        # count_message_tokens 同口径，消息扫描走 to_thread 不阻塞事件循环）
+        await self._render_context_usage()
         # Stop hook：continue:true 即触发补充轮；有 additionalContext 用之，
         # 没有则给通用续跑指令（continue 与 context 不再隐式绑定）。
         # 每轮补充轮结束重新触发 Stop——hook 可表达「持续守护」语义
@@ -1247,20 +1332,27 @@ class REPLApp:
                     self.renderer.end_stream()
                     self.renderer.info("已中断本轮（Ctrl+C），可继续输入")
                 finally:
-                    # 监听器已在 _run_turn 的 finally 里 cancel+await 收场，这里只需复位事件
+                    # 监听器已在 _run_turn 的 finally 里 cancel+await 收场，这里只需复位事件。
+                    # 双镜像同步复位：threading.Event（broker 线程轮询）与 asyncio.Event
+                    # （watcher 置位），watcher 在事件循环线程置两者，回合结束统一复位
                     self._esc_interrupt.clear()
-                # 回合期间 Esc 监听捕获的用户按键：队列化而非丢弃，
-                # 回合结束后（含 Esc 中断路径）作为下一轮输入提交
+                    self._approval_interrupt.clear()
+                # 回合期间 Esc 监听捕获的用户按键：入输入队列（_input_queue，
+                # 按 \n/\r 切行），回合结束后（含 Esc 中断路径）自动依次
+                # process_input（不等用户回车）
                 while True:
-                    queued = self._drain_esc_queued()
-                    if queued is None:
+                    queued_items = self._drain_input_queue()
+                    if not queued_items:
                         break
-                    try:
-                        await self.process_input(queued)
+                    for queued in queued_items:
+                        try:
+                            await self.process_input(queued)
+                        except Exception as exc:  # noqa: BLE001 —— 队列提交失败不击穿主循环
+                            self.renderer.error(f"队列指令提交失败: {type(exc).__name__}: {exc}")
+                            break
                         if self.request_quit:
                             break
-                    except Exception as exc:  # noqa: BLE001 —— 队列提交失败不击穿主循环
-                        self.renderer.error(f"队列指令提交失败: {type(exc).__name__}: {exc}")
+                    if self.request_quit:
                         break
                 if self.request_quit:
                     break

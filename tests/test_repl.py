@@ -720,7 +720,8 @@ async def test_updated_at_refreshed_each_turn(tmp_path, monkeypatch):
 
 
 async def test_watched_keystrokes_queued_not_swallowed(app, monkeypatch):
-    """回合期间用户按下的普通按键不再静默丢弃：入队，回合后作为下一轮提交。"""
+    """回合期间用户按下的普通按键不再静默丢弃：入输入队列（按 \\n/\\r 切行），
+    回合结束后由主循环自动依次执行。"""
     import asyncio as _asyncio
     import os as _os
     import select as _select_mod
@@ -761,11 +762,9 @@ async def test_watched_keystrokes_queued_not_swallowed(app, monkeypatch):
         result = await _asyncio.wait_for(app.process_input("普通问题"), timeout=5)
         assert result is not None and result.content == "完成"
 
-        # 队列持有按键（此前被静默吞掉）；drain 后为空
-        assert app._drain_esc_queued() == "查一下"
-        assert app._drain_esc_queued() is None
-        text = app.console.export_text()
-        assert "已提交回合期间输入的下一轮指令" in text  # 提交时附明确提示
+        # 按键在输入队列（此前被静默吞掉）：切行语义下残行也随 drain 返回
+        assert app._drain_input_queue() == ["查一下"]
+        assert app._drain_input_queue() == []
     finally:
         _os.close(r)
         _os.close(w)
@@ -1053,7 +1052,7 @@ async def test_esc_sequence_split_across_reads_does_not_interrupt(app, monkeypat
         result = await _asyncio.wait_for(app.process_input("普通问题"), timeout=5)
         assert result is not None and result.content == "完成"  # 回合正常完成，未中断
         assert "Esc 中断" not in app.console.export_text()
-        assert app._drain_esc_queued() is None  # 序列字节不进输入队列（无垃圾字符）
+        assert app._drain_input_queue() == []  # 序列字节不进输入队列（无垃圾字符）
     finally:
         _os.close(r)
         _os.close(w)
@@ -1104,8 +1103,7 @@ async def test_mixed_read_queues_only_prefix_before_escape(app, monkeypatch):
         result = await _asyncio.wait_for(app.process_input("普通问题"), timeout=5)
         assert result is not None and result.content == "完成"
         assert "Esc 中断" not in app.console.export_text()
-        queued = app._drain_esc_queued()
-        assert queued == "a", f"应只入队 ESC 前缀 'a'，实际: {queued!r}"
+        assert app._drain_input_queue() == ["a"], f"应只入队 ESC 前缀 'a'，实际: {app._drain_input_queue()!r}"
     finally:
         _os.close(r)
         _os.close(w)
@@ -1180,3 +1178,318 @@ def test_bash_stream_output_no_literal_dim_markup(tmp_path):
     text = console.export_text()
     assert text.count("[dim]") == 0, text  # 新代码：样式走 style 参数，无字面标签
     assert "[1]" in text  # markup=False：输出中的方括号原样保留，不做标签解析
+
+
+# ---- UX1..UX5 交互体验改动回归 ----
+
+
+def _display_width(text: str) -> int:
+    """终端显示宽度：CJK 全角字符计 2 列（与 prompt_toolkit 渲染口径一致）。"""
+    return sum(2 if ord(ch) > 0x2E7F else 1 for ch in text)
+
+
+def test_mode_rprompt_constant_width(app):
+    """UX2：rprompt 模式标签四种模式渲染宽度恒一致。
+
+    旧实现直接渲染模式名（plan/build/edit/yolo = 4/5/4/4 列不等宽），
+    模式名变短（build→edit）时 prompt_toolkit 重绘留旧字符残留。
+    真实调用 _mode_rprompt（生产渲染路径）验证定宽：新文本
+    「 模式 」(6 列) + 模式名 ljust(5) → 恒 11 列（方案公式口径）。
+    """
+    from langcode.config.models import PERMISSION_MODES
+
+    widths = []
+    for mode in PERMISSION_MODES:
+        app.permission_service.mode = mode
+        ft = app._mode_rprompt()
+        text = "".join(part for _, part in ft)  # FormattedText → [(style, text), ...]
+        widths.append(_display_width(text))
+
+    assert len(set(widths)) == 1, f"四种模式宽度不一致: {widths}"
+    # 「 模式 」(1+4+1) + ljust(5)：恒 11 列
+    assert widths[0] == 1 + 4 + 1 + 5
+
+    # build→edit 切换后宽度不变（等宽重绘，短名不留长名残留）
+    app.permission_service.mode = "build"
+    build_text = "".join(p for _, p in app._mode_rprompt())
+    app.permission_service.mode = "edit"
+    edit_text = "".join(p for _, p in app._mode_rprompt())
+    assert _display_width(build_text) == _display_width(edit_text) == 11
+    # 定宽由 ljust 补齐：短名（plan/edit）含补齐空格，长名（yolo/build）无
+    assert build_text.endswith("build") and edit_text.endswith("edit ")
+
+
+async def test_context_usage_shown_after_turn(tmp_path):
+    """UX4：每轮成功对话后渲染「上下文已使用 X / Y tokens」dim 行。
+
+    X 取回合末消息 token 估算（count_message_tokens 口径），
+    Y=config.compaction.context_window_tokens（此处配置 64000 验证来源）。
+    """
+    import re
+
+    from rich.console import Console
+
+    from langcode.config.models import langcodeConfig
+    from langcode.repl.app import REPLApp
+
+    config = langcodeConfig(
+        provider={"mock": True},
+        compaction={"context_window_tokens": 64_000},
+        session={"store_path": str(tmp_path / "usage.db")},
+    )
+    console = Console(record=True, width=100, force_terminal=False)
+    app = REPLApp(config, working_dir=tmp_path, console=console)
+    try:
+        await app._ensure_session()
+        await app.process_input("这是一个用于验证上下文使用量显示的测试问题")
+        out = console.export_text()
+        match = re.search(r"上下文已使用 (\d+) / (\d+) tokens", out)
+        assert match is not None, f"缺少上下文使用量行: {out}"
+        used, window = int(match.group(1)), int(match.group(2))
+        assert window == config.compaction.context_window_tokens
+        assert used > 0  # 已用数来自真实消息估算
+    finally:
+        await app.aclose()
+
+
+async def test_mode_switch_visible_during_turn(tmp_path, monkeypatch):
+    """UX3：回合开始横幅含当前模式；运行回合中切到 yolo 后，gate 实时读到新模式。
+
+    permission gate 捕获 service 引用 + check 实时读 self.mode（pipeline.py/
+    service.py），set_permission_mode 同步 mode 与 broker，无需改动判定序。
+    第一轮（build）read_file 工具结果回调里切 yolo；第二轮 bash 不再触发
+    审批（gate 实时读到新 mode），且第二轮回合开始横幅显示新模式。
+    """
+    from langchain_core.messages import AIMessage
+    from rich.console import Console
+
+    from langcode.agent.runner import AgentRunner
+    from langcode.config.models import langcodeConfig
+    from langcode.repl.app import REPLApp
+    from langcode.tools.base import ToolContext
+    from langcode.tools.registry import create_default_registry
+
+    config = langcodeConfig(
+        provider={"mock": True}, session={"store_path": str(tmp_path / "mode.db")}
+    )
+    console = Console(record=True, width=100, force_terminal=False)
+    app = REPLApp(config, working_dir=tmp_path, console=console)
+    (tmp_path / "f.txt").write_text("内容\n", encoding="utf-8")
+
+    class RecordingBroker:
+        """记录审批调用：任何一次请求都暴露「模式未生效仍要问」。"""
+
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+
+        async def request_approval(self, tool_name, args, reason):
+            self.calls.append(tool_name)
+            return "deny"
+
+        def is_interactive(self) -> bool:
+            return True
+
+    broker = RecordingBroker()
+    ctx = ToolContext(working_dir=tmp_path, session_id="t", extra={"todo_store": []})
+    model = MockModel.from_steps(
+        [
+            # 第一轮：build 下 read_file 只读放行，结果回调里切 yolo
+            AIMessage(content="", tool_calls=[{"name": "read_file", "args": {"file_path": "f.txt"}, "id": "c1"}]),
+            AIMessage(content="第一轮完成"),
+            # 第二轮：bash 在 yolo 下直通（无审批）
+            AIMessage(content="", tool_calls=[{"name": "bash", "args": {"command": "ls"}, "id": "c2"}]),
+            AIMessage(content="第二轮完成"),
+        ]
+    )
+    app._runner = AgentRunner(
+        model, create_default_registry(), ctx,
+        permission_service=app.permission_service, approval_broker=broker,
+    )
+    try:
+        await app._ensure_session()
+
+        # 第一轮（build）：read_file 只读放行、无审批；工具结果回调里切 yolo
+        real_build = app.build_callbacks
+
+        def switching_build():
+            callbacks = real_build()
+            real_on_result = callbacks.on_tool_result
+
+            def on_result(name, payload):
+                real_on_result(name, payload)
+                if name == "read_file":
+                    app.set_permission_mode("yolo")  # 回合进行中切换
+
+            callbacks.on_tool_result = on_result  # type: ignore[method-assign]
+            return callbacks
+
+        monkeypatch.setattr(app, "build_callbacks", switching_build)
+        final = await app.process_input("读文件")
+        assert final is not None and final.content == "第一轮完成"
+        assert app.permission_service.mode == "yolo"
+
+        # 第二轮：回合开始横幅实时反映新模式；bash 不再触发审批
+        broker.calls.clear()
+        final = await app.process_input("然后跑命令")
+        assert final is not None and final.content == "第二轮完成"
+        assert broker.calls == []  # gate 实时读到 yolo，未再征求审批
+        out = console.export_text()
+        assert "回合开始 · 模式 build" in out  # 第一轮横幅
+        assert "回合开始 · 模式 yolo" in out  # 第二轮横幅实时反映切换
+    finally:
+        await app.aclose()
+
+
+async def test_esc_then_approval_auto_deny(app, monkeypatch):
+    """UX1：中断事件置位后 request_approval 立即 deny，不读 stdin（fail-closed）。"""
+    import sys
+    import threading
+
+    from langcode.permission.broker import InteractiveApprovalBroker
+
+    broker = InteractiveApprovalBroker(app.console)
+    broker._interrupt_event = threading.Event()
+    broker._interrupt_event.set()
+
+    read_calls = []
+
+    def _boom(*args, **kwargs):
+        read_calls.append(1)
+        raise AssertionError("中断后审批不应读取 stdin")
+
+    monkeypatch.setattr(sys.stdin, "read", _boom)
+    answer = await broker.request_approval("bash", {"command": "rm -rf /"}, "危险操作")
+    assert answer == "deny"
+    assert read_calls == []  # 未阻塞、未读 stdin
+    out = app.console.export_text()
+    assert "已中断，审批自动拒绝" in out
+
+
+async def test_approval_thread_unblocked_on_interrupt(app, monkeypatch):
+    """UX1：审批在飞（_approval_pending）时置中断事件，_ask 轮询循环
+    在宽限窗内返回 deny；审批线程不无限阻塞 input()。"""
+    import asyncio as _asyncio
+    import os as _os
+    import termios as _termios
+    import threading
+    import time
+    import tty as _tty_mod
+
+    from langcode.permission.broker import InteractiveApprovalBroker
+
+    broker = InteractiveApprovalBroker(app.console)
+    ev = threading.Event()
+    broker._interrupt_event = ev
+    # stdin 用空管道模拟：select 永不可读 → _ask 旧实现会无限阻塞
+    r, w = _os.pipe()
+    _os.set_blocking(r, False)
+    broker._stdin_fd = lambda: r  # type: ignore[method-assign]
+
+    monkeypatch.setattr(_termios, "tcgetattr", lambda fd: [0, 0, 0, 0, 0, 0, {}])
+    monkeypatch.setattr(_termios, "tcsetattr", lambda *a: None)
+    monkeypatch.setattr(_tty_mod, "tcgetattr", lambda fd: [0, 0, 0, 0, 0, 0, {}])
+    monkeypatch.setattr(_tty_mod, "tcsetattr", lambda *a: None)
+
+    try:
+        # 模拟 Esc watcher 每轮询周期检查 _approval_pending：审批挂起时
+        # watcher 让出 fd（此处直接断言标记语义），审批线程独占读取
+        app._approval_pending = True
+
+        ask_task = _asyncio.create_task(_asyncio.to_thread(broker._ask, "bash", {}, "危险"))
+        await _asyncio.sleep(0.2)  # 让 _ask 进入 select 轮询（fd 不可读）
+        assert not ask_task.done()
+        t0 = time.monotonic()
+        ev.set()  # Esc 中断镜像置位
+        answer = await _asyncio.wait_for(ask_task, timeout=2)
+        assert answer == "deny"
+        assert time.monotonic() - t0 < 1.0  # 宽限窗内返回，不无限阻塞
+        assert "已中断，审批自动拒绝" in app.console.export_text()
+    finally:
+        _os.close(r)
+        _os.close(w)
+        await app.aclose()
+
+
+async def test_input_queue_drained_after_turn(tmp_path, monkeypatch):
+    """UX5：回合期间 watcher 捕获「第一组\\n第二组」入队（按换行切行），
+    回合结束后 run_interactive 自动依次 process_input（不等回车）。"""
+    import asyncio as _asyncio
+    import os as _os
+    import select as _select_mod
+    import termios as _termios
+    import tty as _tty_mod
+
+    from langchain_core.messages import AIMessage
+    from rich.console import Console
+
+    from langcode.config.models import langcodeConfig
+    from langcode.repl.app import REPLApp
+
+    config = langcodeConfig(
+        provider={"mock": True}, session={"store_path": str(tmp_path / "q.db")}
+    )
+    console = Console(record=True, width=100, force_terminal=False)
+    app = REPLApp(config, working_dir=tmp_path, console=console)
+
+    class QueueRunner:
+        last_values: dict = {}
+
+        def run(self, text, *args, **kwargs):
+            async def _inner():
+                calls.append(text)
+                await _asyncio.sleep(0.3)  # 给监听器时间读取按键
+                return AIMessage(content="完成")
+
+            return _inner()
+
+    calls: list[str] = []
+    app._runner = QueueRunner()  # type: ignore[assignment]
+    app._esc_watch_enabled = lambda: True  # type: ignore[method-assign]
+
+    r, w = _os.pipe()
+    _os.set_blocking(r, False)
+    app._esc_stdin_fd = lambda: r  # type: ignore[method-assign]
+
+    def fake_select(rlist, *_a, **_k):
+        return ([fd for fd in rlist if fd == r], [], [])
+
+    monkeypatch.setattr(_select_mod, "select", fake_select)
+    monkeypatch.setattr(_termios, "tcgetattr", lambda fd: [0, 0, 0, 0, 0, 0, {}])
+    monkeypatch.setattr(_termios, "tcsetattr", lambda *a: None)
+    monkeypatch.setattr(_tty_mod, "tcgetattr", lambda fd: [0, 0, 0, 0, 0, 0, {}])
+    monkeypatch.setattr(_tty_mod, "tcsetattr", lambda *a: None)
+
+    try:
+        app._input_fn = iter(["启动", "/quit"]).__next__
+        _os.write(w, "第一组\n第二组".encode())  # 回合期间敲入的两行（字节字面量仅支持 ASCII）
+        code = await _asyncio.wait_for(app.run_interactive(), timeout=10)
+        assert code == 0
+        # 两条队列项都被 process_input（不等用户回车）
+        assert calls == ["启动", "第一组", "第二组"], calls
+    finally:
+        _os.close(r)
+        _os.close(w)
+        await app.aclose()
+
+
+def test_queue_clear_command(app):
+    """UX5：/queue 列序号队列项；/queue clear 清空后回合结束不再自动注入。"""
+    app._input_queue = ["列出目录", "运行测试"]
+
+    # 列出：含序号的队列项
+    assert app.handle_command("/queue")
+    out = app.console.export_text()
+    assert "输入队列（2 项）" in out
+    assert "1." in out and "2." in out
+    assert "列出目录" in out and "运行测试" in out
+
+    # 清空
+    app.handle_command("/queue clear")
+    assert app._input_queue == [] and app._queue_partial == ""
+    assert "已清空输入队列" in app.console.export_text()
+    # 清空后 drain 为空 → 回合结束后不再自动注入
+    assert app._drain_input_queue() == []
+
+    # 空队列提示
+    app.handle_command("/queue")
+    assert "（输入队列为空）" in app.console.export_text()

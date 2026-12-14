@@ -166,6 +166,29 @@ def _cmd_reload(app: REPLApp, _args: str) -> None:
     app._pending_async = app.reload_config()
 
 
+def _cmd_queue(app: REPLApp, args: str) -> None:
+    """输入队列查看/清空：/queue 列序号队列项；/queue clear 清空。
+
+    回合计中 Esc 监听捕获的按键入队（按 \\n/\\r 切行），回合结束后自动
+    依次执行；用户可在此提前取消。
+    """
+    arg = args.strip().lower()
+    if arg == "clear":
+        app._input_queue = []
+        app._queue_partial = ""
+        app.renderer.info("已清空输入队列")
+        return
+    items = app._input_queue
+    if not items:
+        app.renderer.info("（输入队列为空）")
+        return
+    app.console.print(f"[bold]输入队列（{len(items)} 项）[/bold]")
+    for idx, item in enumerate(items, start=1):
+        preview = item if len(item) <= 60 else item[:60] + "…"
+        app.console.print(f"  {idx}. {preview}")
+    app.console.print("[dim]（队列项在回合结束后自动执行；/queue clear 清空）[/dim]")
+
+
 def _cmd_workflow(app: REPLApp, args: str) -> None:
     parts = args.split()
     if not parts or parts[0] in ("list", ""):
@@ -252,6 +275,7 @@ BUILTIN_COMMANDS: list[SlashCommand] = [
     SlashCommand("workflow", "workflow 列表/运行: /workflow list | run <name> [k=v]", _cmd_workflow),
     SlashCommand("compact", "手动压缩上下文（摘要替换旧消息）", _cmd_compact),
     SlashCommand("reload", "重读配置文件并应用变化（模型/权限/压缩）", _cmd_reload),
+    SlashCommand("queue", "查看/清空输入队列: /queue | /queue clear", _cmd_queue),
     SlashCommand("clear", "清空本轮会话上下文", _cmd_clear),
     SlashCommand("version", "显示版本", _cmd_version),
     SlashCommand("quit", "退出（/exit 同义）", _cmd_quit),

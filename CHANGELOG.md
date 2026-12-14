@@ -5,6 +5,17 @@
 
 ## [Unreleased]
 
+### Added
+
+- 回合开始模式横幅：每轮对话开始时 renderer.info 显示「回合开始 · 模式 {mode}」，模式取实时值——`PermissionGate` 捕获 service 引用 + `check` 实时读 `self.mode`，回合进行中切换模式对同轮后续工具判定立即生效（`repl/app.py`）。
+- 上下文使用量显示：每轮成功对话后渲染 dim 行「上下文已使用 X / Y tokens」——X 取回合末消息 token 估算（复用 `count_message_tokens`/`IncrementalTokenCounter` 口径，消息扫描经 `asyncio.to_thread`），Y=`config.compaction.context_window_tokens`（默认 1M）；压缩阈值口径与 auto compact 一致（`repl/app.py`）。
+- 输入队列 `/queue`：回合计中 Esc 监听捕获的用户按键入 `_input_queue`（按 `\n`/`\r` 切行、残行缓冲），回合结束后自动依次执行（不等回车）；新增 `/queue`（列序号队列项）与 `/queue clear`（清空）命令。回合进行中的「立即执行」唯一通道是 Esc 打断当前回合（prompt_toolkit 未激活、watcher 是唯一输入面），最小实现按「回合结束自动注入 + 命令取消」落地（`repl/app.py`、`repl/commands.py`）。
+
+### Fixed
+
+- Esc 中断后审批弹层仍挂死（fail-closed 未闭环）：`_ask` 跑在 `asyncio.to_thread` 的阻塞 `input()`，Esc 取消回合任务无法穿透线程——回合被取消后审批 y/n 弹层停在屏幕上下不去，用户敲的应答又被 Esc watcher 从 stdin 抢读入队（审批永远收不到应答）。现在 `InteractiveApprovalBroker` 新增 threading.Event 中断参数：`request_approval` 先查事件，置位即返回 deny（「已中断，审批自动拒绝」）；`_ask` 改为 cbreak 下 `select(50ms)+os.read` 轮询循环（复用 _esc_watch 既有模式），事件置位或读到 ESC 字节即 fail-closed 返回，线程不再无限阻塞；REPLApp 在中断路径置位 threading.Event（Esc watcher 同时置 asyncio.Event 双镜像，回合结束统一复位），审批挂起期间 watcher 让出 stdin fd 避免双读者抢键（`permission/broker.py`、`repl/app.py`）。
+- 权限模式 rprompt 变宽残留：模式标签直接渲染模式名（plan/build/edit/yolo = 4/5/4/4 列不等宽），模式名变短（build→edit）时 prompt_toolkit 重绘在右侧留旧字符残留。现在定宽渲染「 模式 」+ 模式名 ljust(5)，四种模式恒 11 列（`repl/app.py`）。
+
 ### Changed
 
 - 上下文压缩默认窗口从 128K（131072）调整为 1M（1000000），适配长上下文模型；`compaction` 全部五项阈值（context_window_tokens / buffer_tokens / reserve_output_tokens / keep_recent_messages / estimate_scale）补齐 `langcode_COMPACTION_*` 环境变量映射与 `.env.example` 示例，与既有分层配置（默认 < 用户 < 项目 < .env < 环境变量）口径一致；换小窗口模型时按实际值下调（`config/models.py`、`config/loader.py`、`.env.example`、`README.md`）。

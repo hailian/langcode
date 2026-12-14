@@ -22,10 +22,11 @@ CI（`.github/workflows/ci.yml`）：Python 3.10–3.12 矩阵跑 ruff + pytest 
 - **工具统一管线**：所有工具经 `tools/base.run_tool`（校验→超时→字符截断，错误也截断）。新工具必须声明 `ToolSpec`（read_only/risk_level/side_effect_scope/concurrent_safe），handler 为 async。
 - **同步 I/O 必须 `asyncio.to_thread`**（glob/grep 回退/fs/hooks 子进程探测等）；事件循环内不做阻塞 I/O。
 - **SessionStore 同步方法**在事件循环内调用会抛 RuntimeError——一律走 `aget/afind/alist_sessions/acreate_session/atouch/adelete` 异步门面。
-- **权限**：`permission/service.py` 八级判定（deny > plan > critical > yolo > ask > allow > 会话规则 > 模式默认）。deny 不受元字符防护约束（meta_tail_matches=True），其余表受。fail-closed 兜底（DenyAllStub/DenyAllBroker）。
+- **权限**：`permission/service.py` 八级判定（deny > plan > critical > yolo > ask > allow > 会话规则 > 模式默认）。deny 不受元字符防护约束（meta_tail_matches=True），其余表受。fail-closed 兜底（DenyAllStub/DenyAllBroker）。交互审批 `InteractiveApprovalBroker` 支持 threading.Event 中断（Esc 中断时审批自动拒绝）+ pending_observer 挂起标记（审批期间 Esc watcher 让出 stdin fd），REPLApp 双镜像（threading.Event broker 轮询 + asyncio.Event watcher 置位，回合结束统一复位）。
 - **子代理**：`SubagentRunner` 独立子图 + 工具裁剪；permission_service/dispatcher 为可选注入（REPL 传活动服务实现互通）。深度上限 `MAX_SUBAGENT_DEPTH = 3`（repl/app.py），超限拒绝派发。
 - **workflow**：YAML → schema 校验 → depends_on 拓扑排序；parallel_for/skip_if_empty 要求声明序，depends_on 不要求。
-- **REPL**：`repl/app.py`（~1100 行）是装配与主循环；slash 命令挂起协程走 `app._pending_async`（同步 handler 里 `app._pending_async = awaitable`）。
+- **REPL**：`repl/app.py`（~1100 行）是装配与主循环；slash 命令挂起协程走 `app._pending_async`（同步 handler 里 `app._pending_async = awaitable`）。回合中按键由 Esc watcher 入 `_input_queue`（仅事件循环线程访问，按 `\n`/`\r` 切行），回合结束后自动依次执行；`/queue`/`/queue clear` 命令查看清空。
+- **审批线程**：`InteractiveApprovalBroker._ask` 在 `to_thread` 线程内跑 cbreak `select(50ms)+os.read` 轮询（非阻塞 input()）；broker 线程内 rich `console.print` 沿用既有口径，渲染不引入新通道。
 
 ## 约定
 
