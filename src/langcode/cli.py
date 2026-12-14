@@ -78,9 +78,11 @@ def build_parser() -> argparse.ArgumentParser:
 
 def _run(args: argparse.Namespace) -> int:
     from langcode.config.loader import load_config
+    from langcode.logging import setup_logging
     from langcode.repl.app import REPLApp
     from langcode.session.store import SessionStore
 
+    setup_logging()
     config = load_config(cwd=Path(args.cwd) if args.cwd else None)
     if args.permission_mode:
         config.permission.mode = args.permission_mode  # pydantic v2 默认可变，直接覆盖 CLI 优先级
@@ -157,9 +159,12 @@ def _run(args: argparse.Namespace) -> int:
         if args.resume and not asyncio.run(app.resume_session(args.resume)):
             print(f"未找到会话: {args.resume}", file=sys.stderr)
             return 2
-        final = asyncio.run(app.run_once(args.prompt))
-        # run_once 返回 None 表示未产出最终回答，视为失败
-        return 0 if final is not None else 1
+        final, error = asyncio.run(app.run_once(args.prompt))
+        if final is not None:
+            return 0
+        # run_once 返回错误信息：输出到 stderr 并以非零退出码退出
+        print(f"错误: {error}", file=sys.stderr)
+        return 1
 
     app = REPLApp(config, working_dir=working_dir, verbose=args.verbose)
     if args.resume and not asyncio.run(app.resume_session(args.resume)):

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from langcode.logging import get_logger
 from langcode.permission.broker import ApprovalBroker
 from langcode.permission.service import PermissionDecision, PermissionService
 from langcode.tools.base import ToolOutcome, ToolSpec
@@ -18,6 +19,10 @@ class PermissionGate:
 
     async def check(self, spec: ToolSpec, args: dict[str, Any]) -> ToolOutcome | None:
         result = self.service.check(spec, args)
+        # 权限判定审计（DEBUG 级别）
+        get_logger("permission.audit").debug(
+            "permission_check tool=%s decision=%s reason=%s", spec.name, result.decision.value, result.reason
+        )
         if result.decision == PermissionDecision.ALLOW:
             return None
         if result.decision == PermissionDecision.DENY:

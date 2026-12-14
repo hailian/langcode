@@ -315,7 +315,7 @@ def test_headless_mode_resumes_session(monkeypatch):
 
         async def run_once(self, prompt):
             calls["prompt"] = prompt
-            return "ok"
+            return "ok", None
 
     monkeypatch.setattr("langcode.repl.app.REPLApp", FakeApp)
     args = cli.build_parser().parse_args(["-p", "你好", "--resume", "abc12345"])

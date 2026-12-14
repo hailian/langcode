@@ -3,6 +3,16 @@
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 格式，
 每个功能一次提交，提交前先更新本文件。
 
+## [Unreleased]
+
+### Added
+
+- 结构化日志：`langcode/logging.py`（零依赖标准库 logging 封装）——`setup_logging()` 从 CLI 入口初始化一次（幂等不覆盖已有 handler），支持 `langcode_LOG_LEVEL`（默认 WARNING，终端不刷屏）、`langcode_LOG_FILE`（落盘文件）、`langcode_LOG_FORMAT=json`（结构化行，方便日志聚合）；`get_logger()` 自动加 `langcode.` 前缀，审计日志走 `tool.audit`/`permission.audit` 命名空间——工具调用（scheduler 执行后）与权限判定（gate check 后）按 DEBUG 记录工具名/参数摘要/判定结果/session_id；排查线上问题时 `langcode_LOG_LEVEL=DEBUG` 即可开启全链路追溯（`logging.py`、`agent/scheduler.py`、`permission/pipeline.py`）。
+
+### Fixed
+
+- `-p` 单轮模式错误信息区分：`run_once` 返回值从 `str | None` 改为 `(最终文本, 错误信息)`——`process_input` 捕获的回合异常存于 `_last_error`（每轮入口重置防串台），`-p` 失败时错误信息输出到 stderr 并以退出码 1 退出，不再统一呈现「失败」而无法区分「LLM 网络错误」与「hook 阻断」等不同原因（`repl/app.py`、`cli.py`，既有 FakeApp 调用方测试同步适配）。
+
 ## [0.4.0] - 2026-12-14
 
 ### Added

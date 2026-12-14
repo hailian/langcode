@@ -112,8 +112,9 @@ async def test_run_once_returns_final_text(app):
     # 直接构造 mock runner 注入，避免依赖惰性构建路径
     ctx = ToolContext(working_dir=app.ctx.working_dir, session_id="t", extra={"todo_store": []})
     app._runner = AgentRunner(MockModel.reply("这是最终答案"), create_default_registry(), ctx)
-    text = await app.run_once("说点什么")
+    text, error = await app.run_once("说点什么")
     assert text == "这是最终答案"
+    assert error is None
 
 
 async def test_multi_turn_history_carried(app):

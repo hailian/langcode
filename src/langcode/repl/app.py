@@ -121,6 +121,8 @@ class REPLApp:
         self._session_ready = False
         self._fresh_session = True
         self._pending_async: Any | None = None  # slash 命令挂起的异步任务（如 /compact）
+        # 最近一轮失败原因（-p 模式区分失败类型用）；每轮 process_input 入口重置
+        self._last_error: str | None = None
         # 多 agent：发现 agent 类型并接入 task 工具派发
         from langcode.subagent.profile import discover_agents
 
@@ -1247,6 +1249,7 @@ class REPLApp:
 
     async def process_input(self, user_text: str) -> AIMessage | None:
         """处理一条用户输入（命令或对话），返回最终 assistant 消息。"""
+        self._last_error = None  # 每轮入口重置：上一轮的失败原因不串到本轮
         stripped = user_text.strip()
         if not stripped:
             return None
@@ -1302,6 +1305,7 @@ class REPLApp:
             raise  # 外层取消（Ctrl+C）：已就地清理回合任务，交主循环计数
         except Exception as exc:  # noqa: BLE001
             self.renderer.error(f"{type(exc).__name__}: {exc}")
+            self._last_error = f"{type(exc).__name__}: {exc}"
             return None
         if final is None:
             return None
@@ -1348,19 +1352,28 @@ class REPLApp:
                 self.renderer.info(f"Stop hook 续跑已达上限（{MAX_STOP_HOOK_CONTINUES} 轮），不再续跑")
         return final
 
-    async def run_once(self, prompt: str) -> str | None:
-        """-p 无交互模式：单轮执行，返回最终文本。"""
+    async def run_once(self, prompt: str) -> tuple[str | None, str | None]:
+        """-p 无交互模式：单轮执行，返回 (最终文本, 错误信息)。
+
+        错误信息非 None 时最终文本为 None，调用方应将其输出到 stderr
+        并以非零退出码退出——区分「模型未产出内容」与「LLM 网络错误」
+        等不同失败原因，而非统一返回 None。
+        """
         try:
             await self._ensure_session()
             final = await self.process_input(prompt)
             if final is None:
-                return None
+                # 优先暴露本轮真实失败原因（LLM 异常等，由 process_input 记录），
+                # 无记录时给通用说明（中断/hook 阻断/空输出）
+                return None, self._last_error or "模型未产出最终回答（可能被中断或 hook 阻断）"
             if final.content and not self.streamed_last_turn:
                 # 没有走 token 流（如非流式模型）时整段输出
                 self.renderer.assistant_markdown(final.content)
             else:
                 self.renderer.end_stream()
-            return final.content
+            return final.content, None
+        except Exception as exc:
+            return None, f"{type(exc).__name__}: {exc}"
         finally:
             await self.aclose()
 

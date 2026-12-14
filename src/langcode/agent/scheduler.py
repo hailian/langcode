@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
+from langcode.logging import get_logger
 from langcode.tools.base import ToolContext, ToolOutcome, ToolSpec, run_tool
 
 
@@ -62,4 +63,12 @@ async def _run_one(
     spec = specs.get(call["name"])
     if spec is None:
         return ToolOutcome(ok=False, output=f"未知工具: {call['name']}（检查工具名拼写）")
-    return await run_tool(spec, call.get("args") or {}, ctx)
+    args = call.get("args") or {}
+    outcome = await run_tool(spec, args, ctx)
+    # 工具调用审计（DEBUG 级别，默认不输出）
+    get_logger("tool.audit").debug(
+        "tool_call name=%s ok=%s session=%s args=%s",
+        call["name"], outcome.ok, ctx.session_id,
+        str(args)[:300],
+    )
+    return outcome
