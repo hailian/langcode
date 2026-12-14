@@ -28,6 +28,16 @@ PermissionMode = Literal["plan", "build", "edit", "yolo"]
 PERMISSION_MODES: tuple[PermissionMode, ...] = ("plan", "build", "edit", "yolo")
 
 
+class CircuitBreakerConfig(StrictBaseModel):
+    """LLM 调用熔断：持续失败时快速失败，避免每轮走完整重试链空耗时间。"""
+
+    enabled: bool = True
+    # 连续失败 N 次后熔断（熔断期间直接拒绝调用，不发起真实请求）
+    failure_threshold: int = Field(default=3, ge=1)
+    # 熔断开启后的恢复窗口（秒）：窗口结束放一个探测请求，成功则关闭熔断
+    recovery_seconds: float = Field(default=30.0, gt=0)
+
+
 class ProviderConfig(StrictBaseModel):
     """OpenAI 兼容模型提供方配置，默认指向智谱 GLM。"""
 
@@ -41,6 +51,8 @@ class ProviderConfig(StrictBaseModel):
     timeout_seconds: float = 300.0
     # API 瞬时错误（429/5xx/连接失败）自动重试次数；0 关闭
     max_retries: int = Field(default=3, ge=0, le=10)
+    # LLM 熔断器：持续失败时快速失败（避免每轮走完整重试链空耗时间）
+    circuit_breaker: CircuitBreakerConfig = Field(default_factory=CircuitBreakerConfig)
     # 离线 mock 模型（测试用，无需 API key），等价环境变量 langcode_MOCK=1
     mock: bool = False
 

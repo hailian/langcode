@@ -31,7 +31,8 @@ def test_build_model_passes_cwd_to_key_resolution(monkeypatch, tmp_path):
 
     monkeypatch.setattr(factory, "resolve_api_key", fake_resolve)
     monkeypatch.setattr(factory, "ChatOpenAI", lambda **kwargs: kwargs)
-    config = langcodeConfig(provider={"api_key": None})
+    # 熔断包装会把 mock 结果包一层：禁用熔断让 build_model 直接返回内层（本测试只验证透传）
+    config = langcodeConfig(provider={"api_key": None, "circuit_breaker": {"enabled": False}})
     factory.build_model(config, cwd=tmp_path)
     assert seen["cwd"] == tmp_path
 
@@ -48,7 +49,7 @@ def test_build_model_passes_max_retries(monkeypatch):
 
     monkeypatch.setattr(factory, "resolve_api_key", lambda config, env=None, cwd=None: "k")
     monkeypatch.setattr(factory, "ChatOpenAI", fake_chatopenai)
-    config = langcodeConfig(provider={"max_retries": 5})
+    config = langcodeConfig(provider={"max_retries": 5, "circuit_breaker": {"enabled": False}})
     factory.build_model(config)
     assert captured["max_retries"] == 5
 
@@ -108,3 +109,103 @@ def test_mock_model_supports_bind_tools():
     bound = model.bind_tools([{"type": "function", "function": {"name": "noop"}}])
     result = bound.invoke([])
     assert result.content == "ok"
+
+
+# ---- 熔断器 ----
+
+class _FlakyInner:
+    """记录调用次数的桩内层模型（模拟持续失败）。"""
+
+    def __init__(self, fail_times: int) -> None:
+        self.fail_times = fail_times
+        self.calls = 0
+
+    def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+        self.calls += 1
+        if self.calls <= self.fail_times:
+            raise ConnectionError("模拟端点不可达")
+        return "ok-result"
+
+    def _stream(self, messages, stop=None, run_manager=None, **kwargs):
+        self.calls += 1
+        if self.calls <= self.fail_times:
+            raise ConnectionError("模拟端点不可达")
+        yield "chunk"
+
+    def bind_tools(self, tools, tool_choice=None, strict=None, **kwargs):
+        return self
+
+
+def test_circuit_breaker_opens_after_threshold(monkeypatch):
+    """连续失败达阈值后熔断：后续调用快速失败（不发起真实请求）。"""
+    from langcode.config.models import CircuitBreakerConfig
+    from langcode.llm.factory import CircuitBreakerChatModel, CircuitBreakerOpenError
+
+    inner = _FlakyInner(fail_times=3)
+    breaker = CircuitBreakerChatModel(inner=inner, config=CircuitBreakerConfig(failure_threshold=3, recovery_seconds=60))
+    # 前 3 次失败（触发熔断）
+    for _ in range(3):
+        try:
+            breaker._generate([], run_manager=None)
+        except ConnectionError:
+            pass
+    # 第 4 次：熔断开启，快速失败（内层不再被调用）
+    with pytest.raises(CircuitBreakerOpenError, match="熔断"):
+        breaker._generate([], run_manager=None)
+    assert inner.calls == 3  # 熔断后不再打真实端点
+
+
+def test_circuit_breaker_closes_after_recovery(monkeypatch):
+    """恢复窗口后放探测请求：探测成功则关闭熔断恢复正常。"""
+    from langcode.config.models import CircuitBreakerConfig
+    from langcode.llm.factory import CircuitBreakerChatModel
+
+    fake_now = [1000.0]
+    monkeypatch.setattr("langcode.llm.factory.time.monotonic", lambda: fake_now[0])
+
+    inner = _FlakyInner(fail_times=2)
+    breaker = CircuitBreakerChatModel(
+        inner=inner, config=CircuitBreakerConfig(failure_threshold=2, recovery_seconds=10)
+    )
+    for _ in range(2):
+        try:
+            breaker._generate([], run_manager=None)
+        except ConnectionError:
+            pass
+    # 熔断中
+    try:
+        breaker._generate([], run_manager=None)
+        raise AssertionError("应熔断拒绝")
+    except RuntimeError as exc:
+        assert "熔断" in str(exc)
+    # 恢复窗口已过：探测成功（inner 第 3 次调用返回 ok）→ 熔断关闭
+    fake_now[0] += 11
+    result = breaker._generate([], run_manager=None)
+    assert result == "ok-result"
+    # 关闭后不再拒绝
+    assert breaker._generate([], run_manager=None) == "ok-result"
+
+
+def test_circuit_breaker_disabled_by_config():
+    """熔断关闭配置：失败不计数，行为等同裸模型。"""
+    from langcode.config.models import CircuitBreakerConfig
+    from langcode.llm.factory import CircuitBreakerChatModel
+
+    inner = _FlakyInner(fail_times=10)
+    breaker = CircuitBreakerChatModel(
+        inner=inner, config=CircuitBreakerConfig(enabled=False, failure_threshold=1, recovery_seconds=1)
+    )
+    # 失败不触发熔断：连续失败也不拒绝
+    for _ in range(5):
+        try:
+            breaker._generate([], run_manager=None)
+        except ConnectionError:
+            pass
+    assert inner.calls == 5
+    # 无 CircuitBreakerOpenError
+    try:
+        breaker._generate([], run_manager=None)
+    except ConnectionError:
+        pass
+    except RuntimeError as exc:
+        raise AssertionError(f"熔断禁用时不应拒绝: {exc}") from exc
