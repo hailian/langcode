@@ -15,10 +15,19 @@ from langcode.tools.registry import create_default_registry
 PY = sys.executable
 
 
-def _runner(tmp_path: Path, events: dict, enabled: bool = True, max_output_bytes: int | None = None) -> HookRunner:
+def _runner(
+    tmp_path: Path,
+    events: dict,
+    enabled: bool = True,
+    max_output_bytes: int | None = None,
+    max_memory_mb: int | None = None,
+    max_cpu_seconds: float | None = None,
+) -> HookRunner:
     config = HooksConfig(
         enabled=enabled, timeout_ms=10_000, events=events,
         max_output_bytes=max_output_bytes if max_output_bytes is not None else 32_768,
+        max_memory_mb=max_memory_mb,
+        max_cpu_seconds=max_cpu_seconds,
     )
     return HookRunner(config, tmp_path)
 
@@ -294,3 +303,44 @@ async def test_hook_subprocess_env_strips_credentials(tmp_path, monkeypatch):
     probe = json.loads(outfile.read_text(encoding="utf-8"))
     assert probe["key"] is None, "凭据类环境变量不应传入 hook 子进程"
     assert probe["plain"] == "keep-me"
+
+
+# ---- 子进程资源限制 ----
+
+async def test_hook_memory_limit_kills_hog(tmp_path):
+    """max_memory_mb：内存耗尽钩子被 RLIMIT_AS 拦截，记为失败不阻断主流程。"""
+    hog = _echo_hook(
+        tmp_path,
+        "data = bytearray(2 * 1024 * 1024 * 1024)",  # 尝试分配 2GB
+        "hog",
+    )
+    runner = _runner(tmp_path, {"PreToolUse": [_group(None, [hog])]}, max_memory_mb=256)
+    outcome = await runner.run_event("PreToolUse", {"tool_name": "bash", "args": {}})
+    assert not outcome.blocked, "内存超限是失败不是阻断"
+    assert any("退出码" in f or "启动失败" in f for f in outcome.failures), outcome.failures
+
+
+async def test_hook_cpu_limit_kills_hog(tmp_path):
+    """max_cpu_seconds：CPU 烧转钩子被 SIGXCPU 终止，记为失败。"""
+    hog = _echo_hook(
+        tmp_path,
+        "while True:\n    pass",  # 死循环烧 CPU
+        "cpuhog",
+    )
+    runner = _runner(tmp_path, {"PreToolUse": [_group(None, [hog])]}, max_cpu_seconds=1)
+    outcome = await runner.run_event("PreToolUse", {"tool_name": "bash", "args": {}})
+    assert not outcome.blocked
+    assert any("退出码" in f for f in outcome.failures), outcome.failures
+
+
+async def test_hook_without_limits_runs_normally(tmp_path):
+    """未配置资源上限：钩子正常执行（RLIMIT 防线默认不启用）。"""
+    echo = _echo_hook(
+        tmp_path,
+        "import sys, json; sys.stdout.write(json.dumps({'hookSpecificOutput': {'additionalContext': 'ok'}}))",
+        "echo",
+    )
+    runner = _runner(tmp_path, {"PreToolUse": [_group(None, [echo])]})
+    outcome = await runner.run_event("PreToolUse", {"tool_name": "bash", "args": {}})
+    assert not outcome.blocked and not outcome.failures, outcome.failures
+    assert "ok" in outcome.additional_context

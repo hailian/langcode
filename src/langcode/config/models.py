@@ -183,6 +183,11 @@ class HooksConfig(StrictBaseModel):
     # 同一事件内并发执行的 hook 上限（背压）：钩子多时防止大量子进程同时
     # spawn 拖垮事件循环；串行语义下（单 hook）不受影响
     max_concurrent_hooks: int = Field(default=4, ge=1, le=32)
+    # hook 子进程资源上限（None = 不限制）：失控/恶意 hook 消耗系统资源的
+    # 沙箱防线——内存超限触发 MemoryError 失败（不阻断主流程），CPU 超限
+    # 由 SIGXCPU 终止（退出码 128+24 记为失败）
+    max_memory_mb: int | None = Field(default=None, ge=1)
+    max_cpu_seconds: float | None = Field(default=None, gt=0)
     events: dict[str, list[HookMatcherGroup]] = Field(default_factory=dict)
 
     @pydantic.model_validator(mode="after")

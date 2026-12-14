@@ -70,6 +70,37 @@ class HookRunner:
     def is_enabled(self) -> bool:
         return self.config.enabled
 
+    def _preexec_resource_limits(self):
+        """构造 preexec_fn：在 fork 后的子进程里只做内置资源设置。
+
+        必须避免在子进程内访问 self/config（pydantic 属性读取在 fork
+        后的多线程进程里不安全，asyncio 子进程观察器依赖线程）——
+        父进程预解析配置值并导入 resource（子进程内 import 在多线程
+        fork 后会竞态导入锁），闭包只捕获模块引用与纯数值。
+        resource 不可用（非 POSIX 平台）时返回 None（不限制）。
+        """
+        mem_mb = self.config.max_memory_mb
+        cpu_s = self.config.max_cpu_seconds
+        try:
+            import resource
+        except ImportError:
+            return None
+        if mem_mb is None and cpu_s is None:
+            return None
+
+        def _limits() -> None:
+            try:
+                if mem_mb is not None:
+                    resource.setrlimit(resource.RLIMIT_AS, (mem_mb * 1024 * 1024,) * 2)
+                if cpu_s is not None:
+                    # RLIMIT 值必须是整数（float 抛 TypeError 穿透 preexec_fn）
+                    resource.setrlimit(resource.RLIMIT_CPU, (int(cpu_s), int(cpu_s)))
+            except (ValueError, OSError, OverflowError):
+                # 权限不足或非法值（如 hard limit 低于 soft）：放行不阻断
+                return
+
+        return _limits
+
     def _groups(self, event: str) -> list:
         return self.config.events.get(event, []) if self.is_enabled() else []
 
@@ -147,6 +178,11 @@ class HookRunner:
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                # 资源上限（POSIX）：失控/恶意 hook 的沙箱防线——内存超限
+                # 触发 MemoryError 记为失败（不阻断主流程），CPU 超限 SIGXCPU
+                # 终止（退出码 137 附近记为失败）。未配置或平台不支持时为
+                # None（无限制）
+                preexec_fn=self._preexec_resource_limits(),
             )
             try:
                 stdout, stderr = await asyncio.wait_for(proc.communicate(stdin_data.encode("utf-8")), timeout_ms / 1000)
