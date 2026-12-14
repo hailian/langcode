@@ -29,16 +29,27 @@ class ApprovalBroker(Protocol):
 class InteractiveApprovalBroker:
     """REPL 弹层：rich Confirm 确认（在线程里跑同步输入，避免阻塞事件循环）。
 
-    interrupt_event（threading.Event）：Esc 中断镜像。置位则 fail-closed
-    「已中断，审批自动拒绝」——Esc 取消回合任务无法穿透 to_thread 里的
-    input() 阻塞，旧实现审批弹层挂在屏幕上下不去，用户后续敲键又被
-    Esc watcher 抢读入队，审批永远收不到应答。现在 request_approval 先查
-    事件，_ask 轮询 select(50ms)+os.read（复用 _esc_watch 既有模式），
-    事件置位即返回，线程不再无限阻塞。
+    interrupt_event（threading.Event）+ epoch_provider（回合代际计数）：Esc
+    中断镜像。置位则 fail-closed「已中断，审批自动拒绝」——Esc 取消回合
+    任务无法穿透 to_thread 里的 input() 阻塞，旧实现审批弹层挂在屏幕上下
+    不去，用户后续敲键又被 Esc watcher 抢读入队，审批永远收不到应答。
+    现在 request_approval 先查事件，_ask 轮询 select(50ms)+os.read（复用
+    _esc_watch 既有模式），事件置位即返回，线程不再无限阻塞。
+
+    epoch_provider 修复 set→clear 竞态：threading.Event 是一次性信号——
+    回合收场（finally）清位与审批线程 50ms 轮询可能落在同一周期，线程
+    永远看不到置位而成为僵尸读者（继续抢 stdin 吃掉下轮按键）。代际计数
+    单调递增：_ask 启动时捕获当前代际，任何收场（Esc/Ctrl+C 都经过
+    _run_turn finally）bump 后代际必然变化，线程下轮轮询即退出，与清位
+    时序无关。
 
     pending_observer：审批开始/结束回调（REPLApp 注入，置 app._approval_pending）。
     回调在 request_approval 协程体内（事件循环线程）调用——审批挂起期间
     Esc watcher 让出 stdin fd，避免与 ask 线程双读者抢键。
+
+    interrupt_observer：审批弹层内用户按 Esc 的回调（REPLApp 注入）：语义
+    等同「中断当前操作」——置 _esc_interrupt、bump epoch 并取消回合任务，
+    而不是只对该次审批 deny 后回合照跑。
     """
 
     def __init__(
@@ -46,17 +57,21 @@ class InteractiveApprovalBroker:
         console: Console,
         interrupt_event: threading.Event | None = None,
         pending_observer: Callable[[bool], None] | None = None,
+        epoch_provider: Callable[[], int] | None = None,
+        interrupt_observer: Callable[[], None] | None = None,
     ) -> None:
         self.console = console
         self._interrupt_event = interrupt_event
         self._pending_observer = pending_observer
+        self._epoch_provider = epoch_provider
+        self._interrupt_observer = interrupt_observer
 
     def is_interactive(self) -> bool:
         return True
 
     async def request_approval(self, tool_name: str, args: dict[str, Any], reason: str) -> str:
         if self._interrupt_event is not None and self._interrupt_event.is_set():
-            # fail-closed：回合已被 Esc 中断，审批不再征求决策
+            # fail-closed：回合已被中断，审批不再征求决策
             self._print_interrupted()
             return "deny"
         if self._pending_observer is not None:
@@ -95,12 +110,25 @@ class InteractiveApprovalBroker:
             return "deny"
         return "always" if second else "allow"
 
+    def _interrupt_epoch(self) -> int:
+        """当前回合代际。捕获在 _ask 启动时——入口处先查事件（瞬时），
+        代际比较放在 _ask 内捕获，失败由 _ask 每轮轮询兜底。"""
+        if self._epoch_provider is None:
+            return -1
+        try:
+            return self._epoch_provider()
+        except Exception:  # noqa: BLE001 —— provider 不可用按「无代际」处理
+            return -1
+
     def _confirm(self, prompt: str, default: bool) -> bool | None:
         """cbreak 下 select(50ms)+os.read 轮询读一行 y/n；None 表示被中断。
 
-        中断事件置位即返回（fail-closed 拒绝），线程不再无限阻塞 input()；
-        读到 ESC 字节同样按中断处理（用户按 Esc 打断审批弹层）。fd 不可用
-        或无 termios 时退回阻塞式 rich Confirm（旧行为，非交互环境不变）。
+        中断判定三通道：事件置位（Esc watcher 同步置位，瞬时）／回合代际
+        变化（回合收场 bump 后下轮轮询必见——修复 set→clear 竞态，Esc 与
+        Ctrl+C 两条收场路径共用 _run_turn finally）／读到 ESC 字节（用户
+        在弹层内按 Esc：转发 interrupt_observer 置事件并 bump 代际，任务被
+        取消后同样走下轮代际判定，语义等同中断当前操作）。fd 不可用或无
+        termios 时退回阻塞式 rich Confirm（旧行为，非交互环境不变）。
         """
         import termios
         import tty
@@ -119,11 +147,18 @@ class InteractiveApprovalBroker:
 
             return Confirm.ask(prompt, console=self.console, default=default)
         self.console.print(f"[bold]{prompt}[/bold] ", end="", markup=True, highlight=False)
+        turn_epoch = self._interrupt_epoch()
         buf = b""
         try:
             while True:
                 if self._interrupt_event is not None and self._interrupt_event.is_set():
                     return None
+                if turn_epoch >= 0 and self._epoch_provider is not None:
+                    try:
+                        if self._epoch_provider() != turn_epoch:
+                            return None  # 回合已收场（Esc/Ctrl+C）：fail-closed
+                    except Exception:  # noqa: BLE001 —— provider 异常不阻断轮询
+                        pass
                 readable, _, _ = select.select([fd], [], [], 0.05)
                 if not readable:
                     continue
@@ -134,7 +169,14 @@ class InteractiveApprovalBroker:
                 if not data:
                     return default  # EOF：按默认值
                 if 0x1B in data:
-                    return None  # ESC：用户按 Esc 打断审批（fail-closed）
+                    # 用户按 Esc 打断审批：语义等同「中断当前操作」——
+                    # 通知 observer（置 _esc_interrupt + bump 代际 + 取消
+                    # 回合任务），事件置位后本方法返回 None（fail-closed）
+                    if self._interrupt_observer is not None:
+                        self._interrupt_observer()
+                    elif self._interrupt_event is not None:
+                        self._interrupt_event.set()
+                    return None
                 buf += data
                 if b"\n" in buf or b"\r" in buf:
                     break

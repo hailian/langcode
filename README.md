@@ -123,7 +123,7 @@ REPL 内 `/workflow list`、`/workflow run code-review target=src/`。
 
 ## REPL 命令
 
-`/help` `/model` `/mode <plan|build|edit|yolo>`（`Shift+Tab` 循环切换）`/tools` `/permissions` `/agents` `/skills` `/hooks` `/mcp` `/sessions`（`/sessions delete <id 前缀>` 删除）`/resume <id>` `/new` `/workflow list|run` `/compact` `/clear` `/version` `/quit`（`/exit` 同义）
+`/help` `/model` `/mode <plan|build|edit|yolo>`（`Shift+Tab` 循环切换）`/tools` `/permissions` `/agents` `/skills` `/hooks` `/mcp` `/sessions`（`/sessions delete <id 前缀>` 删除）`/resume <id>` `/new` `/workflow list|run` `/queue`（查看/清空回合期间预输入的队列）`/queue clear` `/compact` `/clear` `/version` `/quit`（`/exit` 同义）
 
 CLI：
 

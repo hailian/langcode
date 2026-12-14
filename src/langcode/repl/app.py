@@ -148,9 +148,21 @@ class REPLApp:
         # （watcher 置位）。Esc 中断置位 threading.Event 后，审批在飞的
         # _ask 轮询循环即返回 deny（fail-closed），不再挂死在 input()。
         self._approval_interrupt = threading.Event()
-        # 审批挂起标记（仅事件循环线程写，watcher/broker 线程读，50ms 轮询
-        # 最终一致）：审批期间 Esc watcher 让出 stdin fd，避免与 ask 线程
-        # 双读者抢键（watcher 曾把用户的 y 应答抢入队列导致审批收不到）
+        # 审批回合代际（单调递增）：审批线程启动时捕获当前值，任一收场路径
+        # （Esc watcher 置位 / Ctrl+C 取消 / 审批内 Esc，统一经 _run_turn
+        # finally 与 run_interactive finally）bump 后，在飞审批线程下轮
+        # 轮询必然看到代际变化即退出。修复「置位与清位落在同一轮询周期」
+        # 的 set→clear 竞态（threading.Event 一次性信号被清位吞掉，线程成
+        # 僵尸读者继续抢 stdin 吃掉下轮按键）
+        self._approval_epoch = 0
+        # 审批内 Esc 的跨线程旗标（broker 线程写、事件循环线程消费）：
+        # (True, None) 表示审批弹层内用户按了 Esc，_run_turn 轮询到后
+        # 取消回合任务（与 _esc_interrupt 复用同一取消语义）
+        self._approval_esc_pressed = False
+        # 审批挂起标记（事件循环线程写：pending_observer 置位、Esc watcher
+        # 读取，两者都在事件循环线程上，50ms 轮询最终一致）：审批期间 Esc
+        # watcher 让出 stdin fd，避免与 ask 线程双读者抢键（watcher 曾把
+        # 用户的 y 应答抢入队列导致审批收不到）
         self._approval_pending = False
         # 输入队列：回合期间 Esc 监听捕获的按键入队（仅事件循环线程访问；
         # watcher 即循环线程内协程），按 \n/\r 切行、残行缓冲 _queue_partial。
@@ -192,9 +204,11 @@ class REPLApp:
             self.approval_broker = self._make_interactive_broker()
 
     def _make_interactive_broker(self):
-        """构造交互式审批 broker：注入中断事件与挂起标记（审批线程↔REPL 互通）。
+        """构造交互式审批 broker：注入中断事件、回合代际与挂起标记。
 
         interrupt_event（Esc 中断镜像）在请求开始时即查、审批轮询期间持续查；
+        epoch_provider 暴露当前回合代际——审批线程据此识别任何收场路径
+        （Esc/Ctrl+C/审批内 Esc）的代际变化而退出，修复 set→clear 竞态；
         pending_observer 由事件循环线程置 _approval_pending，Esc watcher 据此
         让出 stdin fd（避免双读者抢键）。
         """
@@ -204,7 +218,21 @@ class REPLApp:
             self.console,
             interrupt_event=self._approval_interrupt,
             pending_observer=self._set_approval_pending,
+            epoch_provider=lambda: self._approval_epoch,
+            interrupt_observer=self._on_approval_esc,
         )
+
+    def _on_approval_esc(self) -> None:
+        """审批弹层内用户按 Esc：语义等同「中断当前操作」。
+
+        在 broker 线程（to_thread）内被调用（非事件循环线程）：只操作
+        线程安全原语（threading.Event、int 代际计数）；回合任务取消经
+        _approval_esc_pressed 旗标由事件循环侧的 _esc_watch 轮询消费——
+        broker 线程无法安全触碰 asyncio 任务。
+        """
+        self._approval_interrupt.set()
+        self._approval_epoch += 1
+        self._approval_esc_pressed = True
 
     def _set_approval_pending(self, pending: bool) -> None:
         """审批挂起标记（在 broker 协程体内、事件循环线程上调用）。"""
@@ -363,6 +391,14 @@ class REPLApp:
             loop = asyncio.get_running_loop()
             seq = b""  # 以 ESC 开头的跨读累积序列（未收齐时等待后续字节）
             while not task.done():
+                # 审批弹层内用户按了 Esc（broker 线程置旗标）：等同中断
+                # 当前操作——watcher 侧把回合任务取消（与裸 ESC 同一语义）；
+                # 审批线程已自行退出（事件置位），watcher 是唯一读者
+                if self._approval_esc_pressed:
+                    self._approval_esc_pressed = False
+                    self._esc_interrupt.set()
+                    task.cancel("审批内 Esc 中断")
+                    return
                 # 审批挂起：让出 stdin fd（ask 线程独占读取），按键不该被
                 # watcher 抢进队列——审批收不到应答，且用户应答进了输入队列
                 # 会在回合结束后当成新指令重复执行
@@ -1154,9 +1190,17 @@ class REPLApp:
                 self.renderer.error(f"回合收场异常: {type(exc).__name__}: {exc}")
             raise
         finally:
-            # cancel + await 监听器：确保其 finally 的终端规范模式恢复（TCSADRAIN）
-            # 先于下一轮 prompt_toolkit 的 raw 模式设置完成，避免两者竞争导致行编辑错乱。
-            # watcher 轮询间隔 50ms，正常回合等待上限约一个轮询周期
+            # 回合代际 bump：任何收场路径（Esc 置位 / Ctrl+C 取消 / 审批内
+            # Esc）都在此留下痕迹——在飞审批线程的下轮轮询必然看到代际
+            # 变化而退出，与 threading.Event 的清位时序无关（修复
+            # set→clear 竞态：置位与 finally 清位落在同一轮询周期时线程
+            # 永远看不到置位，成为继续抢 stdin 的僵尸读者）。同步复位
+            # 事件与 asyncio 镜像；监听器 cancel+await 确保终端规范模式
+            # 恢复（TCSADRAIN）先于下一轮 prompt_toolkit 的 raw 模式设置，
+            # 避免两者竞争导致行编辑错乱
+            self._approval_epoch += 1
+            self._esc_interrupt.clear()
+            self._approval_interrupt.clear()
             watcher, self._esc_watcher_task = self._esc_watcher_task, None
             if watcher is not None:
                 watcher.cancel()
@@ -1172,8 +1216,11 @@ class REPLApp:
         同口径——系统提示词不在消息列表内不计入，与 auto compact 触发口径一致）；
         Y=config.compaction.context_window_tokens（默认 1M）。消息扫描是
         字符级 CJK 分类，放 to_thread 避免阻塞事件循环。失败静默（纯展示
-        信息，不影响回合结果）。
+        信息，不影响回合结果）。headless（-p）不打印——stdout 是机器可
+        解析输出契约，展示行属交互 UI 杂讯。
         """
+        if self.headless:
+            return
         from langcode.agent.compaction import count_message_tokens
 
         try:
@@ -1228,8 +1275,11 @@ class REPLApp:
         # 图片输入：同标题一样取用户原始输入判定（hook 注入的上下文不是路径）
         multimodal = await self._image_content(title_source) if stripped else None
         # 回合开始横幅：模式实时读取（模式切换对运行回合生效靠 gate 捕获的
-        # service 引用 + check 实时读 self.mode，见 permission/service.py）
-        self.renderer.info(f"回合开始 · 模式 {self.permission_service.mode}")
+        # service 引用 + check 实时读 self.mode，见 permission/service.py）。
+        # headless（-p 单轮）不打印：stdout 是机器可解析输出契约，横幅属
+        # 交互 UI 杂讯（此前未声明的输出契约变更，评审发现已复现）
+        if not self.headless:
+            self.renderer.info(f"回合开始 · 模式 {self.permission_service.mode}")
         try:
             final = await self._run_turn(
                 self.runner.run(
@@ -1332,9 +1382,9 @@ class REPLApp:
                     self.renderer.end_stream()
                     self.renderer.info("已中断本轮（Ctrl+C），可继续输入")
                 finally:
-                    # 监听器已在 _run_turn 的 finally 里 cancel+await 收场，这里只需复位事件。
-                    # 双镜像同步复位：threading.Event（broker 线程轮询）与 asyncio.Event
-                    # （watcher 置位），watcher 在事件循环线程置两者，回合结束统一复位
+                    # 事件镜像复位兜底：在飞审批线程退出已改由 _run_turn
+                    # finally 代际 bump 保证（权威信号，与清位时序无关），
+                    # 这里仅保证非回合路径（slash 命令等）后状态干净
                     self._esc_interrupt.clear()
                     self._approval_interrupt.clear()
                 # 回合期间 Esc 监听捕获的用户按键：入输入队列（_input_queue，

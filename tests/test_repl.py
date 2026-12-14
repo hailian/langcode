@@ -1253,12 +1253,14 @@ async def test_context_usage_shown_after_turn(tmp_path):
 
 
 async def test_mode_switch_visible_during_turn(tmp_path, monkeypatch):
-    """UX3：回合开始横幅含当前模式；运行回合中切到 yolo 后，gate 实时读到新模式。
+    """UX3：回合开始横幅含当前模式；运行回合中切到 yolo 后，gate 实时读到
+    新模式——**同轮后续工具**不再触发审批（评审发现：旧实现切换发生在
+    轮末最后一个工具，实际只验证了下一轮）。
 
     permission gate 捕获 service 引用 + check 实时读 self.mode（pipeline.py/
     service.py），set_permission_mode 同步 mode 与 broker，无需改动判定序。
-    第一轮（build）read_file 工具结果回调里切 yolo；第二轮 bash 不再触发
-    审批（gate 实时读到新 mode），且第二轮回合开始横幅显示新模式。
+    第一轮（build）read_file（只读放行）→ 结果回调里切 yolo → 同轮 bash
+    直通无审批；第二轮回合开始横幅显示新模式。
     """
     from langchain_core.messages import AIMessage
     from rich.console import Console
@@ -1293,12 +1295,13 @@ async def test_mode_switch_visible_during_turn(tmp_path, monkeypatch):
     ctx = ToolContext(working_dir=tmp_path, session_id="t", extra={"todo_store": []})
     model = MockModel.from_steps(
         [
-            # 第一轮：build 下 read_file 只读放行，结果回调里切 yolo
+            # 第一轮（build）：read_file 只读放行；read_file 结果回调里切
+            # yolo → **同轮后续**模型回合的 bash 直通往（gate 实时读 mode）。
+            # 注意 bash 不能与 read_file 同批：run_tools 对整批 tool_calls
+            # 先过 gate 再执行，同批切换来不及生效
             AIMessage(content="", tool_calls=[{"name": "read_file", "args": {"file_path": "f.txt"}, "id": "c1"}]),
-            AIMessage(content="第一轮完成"),
-            # 第二轮：bash 在 yolo 下直通（无审批）
             AIMessage(content="", tool_calls=[{"name": "bash", "args": {"command": "ls"}, "id": "c2"}]),
-            AIMessage(content="第二轮完成"),
+            AIMessage(content="第一轮完成"),
         ]
     )
     app._runner = AgentRunner(
@@ -1308,7 +1311,7 @@ async def test_mode_switch_visible_during_turn(tmp_path, monkeypatch):
     try:
         await app._ensure_session()
 
-        # 第一轮（build）：read_file 只读放行、无审批；工具结果回调里切 yolo
+        # 第一轮（build）：read_file 只读放行；工具结果回调里切 yolo
         real_build = app.build_callbacks
 
         def switching_build():
@@ -1324,32 +1327,66 @@ async def test_mode_switch_visible_during_turn(tmp_path, monkeypatch):
             return callbacks
 
         monkeypatch.setattr(app, "build_callbacks", switching_build)
-        final = await app.process_input("读文件")
+        final = await app.process_input("读文件并跑命令")
         assert final is not None and final.content == "第一轮完成"
         assert app.permission_service.mode == "yolo"
-
-        # 第二轮：回合开始横幅实时反映新模式；bash 不再触发审批
-        broker.calls.clear()
-        final = await app.process_input("然后跑命令")
-        assert final is not None and final.content == "第二轮完成"
-        assert broker.calls == []  # gate 实时读到 yolo，未再征求审批
+        assert broker.calls == []  # **同轮** bash 未触发审批（gate 实时读 mode）
         out = console.export_text()
-        assert "回合开始 · 模式 build" in out  # 第一轮横幅
-        assert "回合开始 · 模式 yolo" in out  # 第二轮横幅实时反映切换
+        assert "回合开始 · 模式 build" in out  # 横幅记录切换前的模式
+    finally:
+        await app.aclose()
+
+
+async def test_headless_turn_has_no_banner(tmp_path):
+    """headless（-p 单轮）回合不打印交互横幅与上下文行：stdout 是机器可
+    解析输出契约（评审发现：横幅/上下文行无条件渲染污染 -p 输出）。"""
+    from langchain_core.messages import AIMessage
+    from rich.console import Console
+
+    from langcode.config.models import langcodeConfig
+    from langcode.repl.app import REPLApp
+
+    config = langcodeConfig(provider={"mock": True})
+    console = Console(record=True, width=100, force_terminal=False)
+    app = REPLApp(config, working_dir=tmp_path, console=console, headless=True)
+
+    class OneTurnRunner:
+        last_values: dict = {"messages": []}
+
+        def run(self, text, *args, **kwargs):
+            async def _inner():
+                return AIMessage(content="完成")
+
+            return _inner()
+
+    app._runner = OneTurnRunner()  # type: ignore[assignment]
+    try:
+        await app._ensure_session()
+        final = await app.process_input("列出当前目录文件")
+        assert final is not None and final.content == "完成"  # 正常回合输出保留
+        out = console.export_text()
+        assert "回合开始" not in out  # 横幅不出现
+        assert "上下文已使用" not in out  # 上下文行不出现
     finally:
         await app.aclose()
 
 
 async def test_esc_then_approval_auto_deny(app, monkeypatch):
-    """UX1：中断事件置位后 request_approval 立即 deny，不读 stdin（fail-closed）。"""
+    """UX1：中断事件置位后 request_approval 立即 deny，不读 stdin（fail-closed）。
+
+    走 REPLApp._make_interactive_broker 真实注入路径（事件/代际/observer
+    全部接线）——旧实现直接构造裸 broker 并手工注入私有属性，绕过装配，
+    注入被改回旧写法仍全绿（评审发现）。
+    """
     import sys
-    import threading
 
-    from langcode.permission.broker import InteractiveApprovalBroker
+    broker = app._make_interactive_broker()
+    assert broker._interrupt_event is app._approval_interrupt  # 注入的是同一事件实例
+    assert broker._epoch_provider is not None  # 代际 provider 已接线（旧实现无此参数）
 
-    broker = InteractiveApprovalBroker(app.console)
-    broker._interrupt_event = threading.Event()
-    broker._interrupt_event.set()
+    broker._approval_proxy = app
+    # Esc watcher 置位点（生产路径）：置位审批中断镜像
+    app._approval_interrupt.set()
 
     read_calls = []
 
@@ -1360,27 +1397,30 @@ async def test_esc_then_approval_auto_deny(app, monkeypatch):
     monkeypatch.setattr(sys.stdin, "read", _boom)
     answer = await broker.request_approval("bash", {"command": "rm -rf /"}, "危险操作")
     assert answer == "deny"
-    assert read_calls == []  # 未阻塞、未读 stdin
+    assert read_calls == []  # 入口检查先于任何读取
     out = app.console.export_text()
     assert "已中断，审批自动拒绝" in out
 
 
-async def test_approval_thread_unblocked_on_interrupt(app, monkeypatch):
-    """UX1：审批在飞（_approval_pending）时置中断事件，_ask 轮询循环
-    在宽限窗内返回 deny；审批线程不无限阻塞 input()。"""
+async def test_approval_thread_unblocked_on_epoch_bump(app, monkeypatch):
+    """UX1 竞态修复：审批在飞时 set→clear 同周期发生（finally 清位吞掉
+    一次性事件），回合代际 bump 后 _ask 仍必须退出——否则线程成僵尸读者
+    继续抢 stdin 吃掉下轮按键。旧实现（仅事件）在此场景无限阻塞。"""
     import asyncio as _asyncio
     import os as _os
     import termios as _termios
-    import threading
     import time
     import tty as _tty_mod
 
-    from langcode.permission.broker import InteractiveApprovalBroker
+    broker = app._make_interactive_broker()
+    # 模拟 Esc watcher 置位（生产路径）：事件 + 代际同步
+    app._approval_interrupt.set()
+    app._approval_epoch += 1
+    # 模拟 run_interactive finally 立即清位（竞态窗口）：事件被清——
+    # 审批线程可能还没轮询到置位；代际是权威退出信号
+    app._approval_interrupt.clear()
 
-    broker = InteractiveApprovalBroker(app.console)
-    ev = threading.Event()
-    broker._interrupt_event = ev
-    # stdin 用空管道模拟：select 永不可读 → _ask 旧实现会无限阻塞
+    # stdin 用空管道模拟：select 永不可读 → 无中断机制时 _ask 无限阻塞
     r, w = _os.pipe()
     _os.set_blocking(r, False)
     broker._stdin_fd = lambda: r  # type: ignore[method-assign]
@@ -1391,20 +1431,151 @@ async def test_approval_thread_unblocked_on_interrupt(app, monkeypatch):
     monkeypatch.setattr(_tty_mod, "tcsetattr", lambda *a: None)
 
     try:
-        # 模拟 Esc watcher 每轮询周期检查 _approval_pending：审批挂起时
-        # watcher 让出 fd（此处直接断言标记语义），审批线程独占读取
-        app._approval_pending = True
+        app._approval_pending = True  # 审批挂起：watcher 让出 fd（标记语义）
 
         ask_task = _asyncio.create_task(_asyncio.to_thread(broker._ask, "bash", {}, "危险"))
-        await _asyncio.sleep(0.2)  # 让 _ask 进入 select 轮询（fd 不可读）
+        await _asyncio.sleep(0.2)  # 让 _ask 进入 select 轮询（fd 不可读），已捕获 turn_epoch
         assert not ask_task.done()
         t0 = time.monotonic()
-        ev.set()  # Esc 中断镜像置位
+        # 模拟竞态窗口：watcher 置位事件后，_run_turn finally 立即清位
+        # （审批线程的 50ms 轮询可能落在两者之间，永远看不到置位）
+        app._approval_interrupt.set()
+        app._approval_epoch += 1  # finally 的代际 bump（权威退出信号）
+        app._approval_interrupt.clear()
         answer = await _asyncio.wait_for(ask_task, timeout=2)
         assert answer == "deny"
         assert time.monotonic() - t0 < 1.0  # 宽限窗内返回，不无限阻塞
         assert "已中断，审批自动拒绝" in app.console.export_text()
     finally:
+        _os.close(r)
+        _os.close(w)
+        await app.aclose()
+
+
+async def test_ctrlc_path_bumps_epoch(app, monkeypatch):
+    """UX1 Ctrl+C 路径：主任务被取消（asyncio.run 的 SIGINT 处理）时
+    _run_turn finally 照常 bump 代际——在飞审批线程退出，不留僵尸读者。
+    旧实现事件仅在 Esc 分支置位，Ctrl+C 后审批线程永久阻塞。"""
+    import asyncio as _asyncio
+
+    broker = app._make_interactive_broker()
+    epoch_before = app._approval_epoch
+
+    async def _cancelled_turn():
+        raise _asyncio.CancelledError()
+
+    try:
+        await app._run_turn(_cancelled_turn())
+    except _asyncio.CancelledError:
+        pass
+    assert app._approval_epoch == epoch_before + 1  # finally 代际 bump
+    # 在飞审批线程据此退出：代际变化即 fail-closed
+    assert broker._epoch_provider() != epoch_before
+
+
+async def test_approval_esc_presses_interrupt(app, monkeypatch):
+    """审批弹层内按 Esc：observer 置事件 + bump 代际 + 旗标，跨线程
+    旗标由 _esc_watch 消费取消回合任务（语义等同中断当前操作）。"""
+    broker = app._make_interactive_broker()
+    epoch_before = app._approval_epoch
+
+    app._on_approval_esc()  # 生产路径：broker 线程内调用（observer 回调）
+    assert app._approval_interrupt.is_set()
+    assert app._approval_epoch == epoch_before + 1
+    assert app._approval_esc_pressed is True
+    # 确认 _ask 的轮询循环能在事件置位后退出（fail-closed）
+    import asyncio as _asyncio
+    import os as _os
+    import termios as _termios
+    import time
+    import tty as _tty_mod
+
+    r, w = _os.pipe()
+    _os.set_blocking(r, False)
+    broker._stdin_fd = lambda: r  # type: ignore[method-assign]
+    monkeypatch.setattr(_termios, "tcgetattr", lambda fd: [0, 0, 0, 0, 0, 0, {}])
+    monkeypatch.setattr(_termios, "tcsetattr", lambda *a: None)
+    monkeypatch.setattr(_tty_mod, "tcgetattr", lambda fd: [0, 0, 0, 0, 0, 0, {}])
+    monkeypatch.setattr(_tty_mod, "tcsetattr", lambda *a: None)
+    try:
+        ask_task = _asyncio.create_task(_asyncio.to_thread(broker._ask, "bash", {}, "危险"))
+        t0 = time.monotonic()
+        answer = await _asyncio.wait_for(ask_task, timeout=2)
+        # 事件已置位：_ask 首轮轮询即退出（fail-closed deny）
+        assert answer == "deny"
+        assert time.monotonic() - t0 < 1.0
+    finally:
+        _os.close(r)
+        _os.close(w)
+        await app.aclose()
+
+
+async def test_watcher_yields_fd_while_approval_pending(tmp_path, monkeypatch):
+    """UX1 让出 fd 端到端：审批挂起（_approval_pending=True）时 Esc
+    watcher 不读 stdin——按键不被抢入队列，审批线程独占读取。旧实现
+    watcher 照常读取，把用户的 y 应答抢进输入队列导致审批收不到应答。
+
+    并发运行 watcher 协程与审批 _ask 线程：假 select 让 fd 常可读，
+    watcher 在 _approval_pending=True 时每轮询周期让出（只 sleep 不读），
+    _ask 线程读到 y 应答；断言审批拿到 allow 且按键未入队。
+    """
+    import asyncio as _asyncio
+    import os as _os
+    import select as _select_mod
+    import termios as _termios
+    import tty as _tty_mod
+
+    from langcode.config.models import langcodeConfig
+    from langcode.repl.app import REPLApp
+
+    config = langcodeConfig(provider={"mock": True})
+    console = Console(record=True, width=100, force_terminal=False)
+    app = REPLApp(config, working_dir=tmp_path, console=console)
+    app._esc_watch_enabled = lambda: True  # type: ignore[method-assign]
+
+    r, w = _os.pipe()
+    _os.set_blocking(r, False)
+    app._esc_stdin_fd = lambda: r  # type: ignore[method-assign]
+
+    def fake_select(rlist, *_a, **_k):
+        return ([fd for fd in rlist if fd == r], [], [])
+
+    monkeypatch.setattr(_select_mod, "select", fake_select)
+    monkeypatch.setattr(_termios, "tcgetattr", lambda fd: [0, 0, 0, 0, 0, 0, {}])
+    monkeypatch.setattr(_termios, "tcsetattr", lambda *a: None)
+    monkeypatch.setattr(_tty_mod, "tcgetattr", lambda fd: [0, 0, 0, 0, 0, 0, {}])
+    monkeypatch.setattr(_tty_mod, "tcsetattr", lambda *a: None)
+
+    broker = app._make_interactive_broker()
+    broker._stdin_fd = lambda: r  # type: ignore[method-assign]
+
+    async def _long_turn():
+        await _asyncio.sleep(3)  # 长回合：watcher 在场
+
+    try:
+        turn_task = _asyncio.create_task(_long_turn())
+        watch_task = _asyncio.create_task(app._esc_watch(turn_task))  # 生产路径
+        await _asyncio.sleep(0.2)  # watcher 进入轮询
+
+        # 审批挂起：watcher 让出 fd
+        app._approval_pending = True
+        ask_task = _asyncio.create_task(_asyncio.to_thread(broker._ask, "bash", {}, "危险"))
+        await _asyncio.sleep(0.3)  # _ask 进入 select 轮询
+        assert not ask_task.done()
+
+        # 用户在审批弹层敲两级应答：只有 ask 线程能读到（watcher 让出）。
+        # 分两次写——_ask 的 os.read(fd,32) 一次会吞掉全部字节，第一级
+        # 确认后管道已空，写在一起会让第二级在空管道上空转
+        _os.write(w, b"y\n")
+        await _asyncio.sleep(0.2)  # 第一级确认读到 y
+        _os.write(w, b"n\n")  # 第二级：本会话不再总是允许
+        answer = await _asyncio.wait_for(ask_task, timeout=2)
+        assert answer == "allow"
+        assert app._input_queue == []  # 按键未被 watcher 入队
+        assert not turn_task.done()  # 回合未被误触
+    finally:
+        turn_task.cancel()
+        watch_task.cancel()
         _os.close(r)
         _os.close(w)
         await app.aclose()

@@ -14,16 +14,16 @@
 ### Fixed
 
 - Esc 中断后审批弹层仍挂死（fail-closed 未闭环）：`_ask` 跑在 `asyncio.to_thread` 的阻塞 `input()`，Esc 取消回合任务无法穿透线程——回合被取消后审批 y/n 弹层停在屏幕上下不去，用户敲的应答又被 Esc watcher 从 stdin 抢读入队（审批永远收不到应答）。现在 `InteractiveApprovalBroker` 新增 threading.Event 中断参数：`request_approval` 先查事件，置位即返回 deny（「已中断，审批自动拒绝」）；`_ask` 改为 cbreak 下 `select(50ms)+os.read` 轮询循环（复用 _esc_watch 既有模式），事件置位或读到 ESC 字节即 fail-closed 返回，线程不再无限阻塞；REPLApp 在中断路径置位 threading.Event（Esc watcher 同时置 asyncio.Event 双镜像，回合结束统一复位），审批挂起期间 watcher 让出 stdin fd 避免双读者抢键（`permission/broker.py`、`repl/app.py`）。
+- Esc 中断 fail-closed 的 set→clear 竞态与 Ctrl+C 路径残留（评审发现，已复现）：threading.Event 是一次性信号，回合收场（`_run_turn` finally）清位与审批线程 50ms 轮询可能落在同一周期——置位被清位吞掉，线程永远看不到而变成僵尸读者继续抢 stdin 吃掉下轮按键；Ctrl+C 取消主任务时事件从不置位，审批线程同样永久阻塞。修复：新增单调递增的回合代际计数 `_approval_epoch`，审批线程 `_ask` 启动时捕获当前代际，任一收场路径（Esc/Ctrl+C/审批内 Esc，统一经 `_run_turn` finally）bump 后下轮轮询必见变化即退出，与清位时序无关；审批弹层内按 Esc 语义等同「中断当前操作」——observer 置事件 + bump 代际 + 跨线程旗标由 watcher 消费取消回合任务（`permission/broker.py`、`repl/app.py`）。
 - 权限模式 rprompt 变宽残留：模式标签直接渲染模式名（plan/build/edit/yolo = 4/5/4/4 列不等宽），模式名变短（build→edit）时 prompt_toolkit 重绘在右侧留旧字符残留。现在定宽渲染「 模式 」+ 模式名 ljust(5)，四种模式恒 11 列（`repl/app.py`）。
+- headless `-p` 单轮输出被交互横幅污染：回合开始横幅与上下文使用量行无条件渲染，`langcode -p`（stdout 是机器可解析契约）输出中混入 UI 杂讯；现在两处加 headless 守卫（`repl/app.py`）。
+- `/queue` 预览行 MarkupError 击穿 REPL：队列项是回合期间捕获的用户按键（外部文本），却按 rich markup 渲染——含 `[/red]` 等标记时抛 MarkupError，handle_command 无兜底处异常穿透主循环崩溃；现在按项目惯例 markup=False 渲染（`repl/commands.py`）。
+- 危险命令前缀模式（`mkfs.`、`of=/dev/` 等）整条失效（已复现）：无空白模式走词边界正则，但负向字符类含 `.`/`/`，前缀模式后接字母/数字时永远匹配不上——yolo 下 `mkfs.ext4 /dev/sda`、`echo of=/dev/sda > /tmp/x` 直接 ALLOW。修复：无空白模式中含标点（`.`/`/`/`=`/`:`/`-`）的按前缀匹配（其后跟词字符/路径符即命中，这正是模式要匹配的危险目标），纯单词模式仍走词边界（`halt` 不误报 `halted`）。含空白模式（`rm -rf /`）的命令边界逻辑不变。补参数化回归（旧代码实测 5 failed），并补 yolo+gate 端到端拦截断言（`permission/service.py`、`tests/test_permission.py`）。
+- yolo 模式下 critical 危险命令被端到端静默放行（README「critical 除外」承诺失效）：`PermissionService` 的 always-ask 门只实现在决策层（返回 ASK），但 `PermissionGate` 把 ASK 交给 broker 后，yolo 装配的 `AllowAllBroker` 无条件返回 allow，`rm -rf /`、`dd of=/dev/sda` 等不经任何确认直接执行（deny 因在 gate 层短路不受影响，critical 无此保护；workflow 引擎透传同一 broker，同样受影响）。修复：`DecisionResult` 增加 `critical` 标记描述决策来源；broker 协议增加 `is_interactive()` 能力标记（Interactive=True、AllowAll/DenyAll=False、SerializedApprovalBroker 透传内层）；gate 对「critical ASK + 非交互 broker」组合 fail-closed 拦截——自动放行/自动拒绝的 broker 都征求不到用户决策，critical 一律不放行。交互模式弹层行为不变，yolo 下普通命令不受影响。补端到端回归测试（真实 bash spec + 完整 gate+broker 链路，旧代码实测失败；`test_critical_risk_always_asks_even_yolo` 只断言 service 层正是漏测根因）（`permission/service.py`、`permission/broker.py`、`permission/pipeline.py`、`tests/test_permission.py`）。
 
 ### Changed
 
 - 上下文压缩默认窗口从 128K（131072）调整为 1M（1000000），适配长上下文模型；`compaction` 全部五项阈值（context_window_tokens / buffer_tokens / reserve_output_tokens / keep_recent_messages / estimate_scale）补齐 `langcode_COMPACTION_*` 环境变量映射与 `.env.example` 示例，与既有分层配置（默认 < 用户 < 项目 < .env < 环境变量）口径一致；换小窗口模型时按实际值下调（`config/models.py`、`config/loader.py`、`.env.example`、`README.md`）。
-
-### Fixed
-
-- 危险命令前缀模式（`mkfs.`、`of=/dev/` 等）整条失效（已复现）：无空白模式走词边界正则，但负向字符类含 `.`/`/`，前缀模式后接字母/数字时永远匹配不上——yolo 下 `mkfs.ext4 /dev/sda`、`echo of=/dev/sda > /tmp/x` 直接 ALLOW。修复：无空白模式中含标点（`.`/`/`/`=`/`:`/`-`）的按前缀匹配（其后跟词字符/路径符即命中，这正是模式要匹配的危险目标），纯单词模式仍走词边界（`halt` 不误报 `halted`）。含空白模式（`rm -rf /`）的命令边界逻辑不变。补参数化回归（旧代码实测 5 failed），并补 yolo+gate 端到端拦截断言（`permission/service.py`、`tests/test_permission.py`）。
-- yolo 模式下 critical 危险命令被端到端静默放行（README「critical 除外」承诺失效）：`PermissionService` 的 always-ask 门只实现在决策层（返回 ASK），但 `PermissionGate` 把 ASK 交给 broker 后，yolo 装配的 `AllowAllBroker` 无条件返回 allow，`rm -rf /`、`dd of=/dev/sda` 等不经任何确认直接执行（deny 因在 gate 层短路不受影响，critical 无此保护；workflow 引擎透传同一 broker，同样受影响）。修复：`DecisionResult` 增加 `critical` 标记描述决策来源；broker 协议增加 `is_interactive()` 能力标记（Interactive=True、AllowAll/DenyAll=False、SerializedApprovalBroker 透传内层）；gate 对「critical ASK + 非交互 broker」组合 fail-closed 拦截——自动放行/自动拒绝的 broker 都征求不到用户决策，critical 一律不放行。交互模式弹层行为不变，yolo 下普通命令不受影响。补端到端回归测试（真实 bash spec + 完整 gate+broker 链路，旧代码实测失败；`test_critical_risk_always_asks_even_yolo` 只断言 service 层正是漏测根因）（`permission/service.py`、`permission/broker.py`、`permission/pipeline.py`、`tests/test_permission.py`）。
 
 ## [0.3.0] - 2026-12-13
 

@@ -185,7 +185,10 @@ def _cmd_queue(app: REPLApp, args: str) -> None:
     app.console.print(f"[bold]输入队列（{len(items)} 项）[/bold]")
     for idx, item in enumerate(items, start=1):
         preview = item if len(item) <= 60 else item[:60] + "…"
-        app.console.print(f"  {idx}. {preview}")
+        # 队列项是回合期间捕获的用户按键（外部文本）：markup=False 防
+        # rich 富文本标记（如 [/red]）抛 MarkupError——旧实现 markup=True
+        # 渲染，handle_command 无 try 包裹时异常穿透 REPL 主循环崩溃
+        app.console.print(f"  {idx}. {preview}", markup=False)
     app.console.print("[dim]（队列项在回合结束后自动执行；/queue clear 清空）[/dim]")
 
 
