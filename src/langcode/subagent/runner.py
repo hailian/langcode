@@ -10,7 +10,7 @@ from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, HumanMessage
 
 from langcode.agent.graph import build_agent_graph
-from langcode.config.models import langcodeConfig
+from langcode.config.models import CompactionConfig, langcodeConfig
 from langcode.llm.factory import build_model
 from langcode.permission.pipeline import PermissionGate
 from langcode.permission.service import PermissionService
@@ -36,7 +36,7 @@ class SubagentRunner:
         checkpointer: Any | None = None,
         model_factory: ModelFactory | None = None,
         event_forwarder: ToolEventForwarder | None = None,
-        compaction_config: Any | None = None,
+        compaction_config: CompactionConfig | None = None,
         cleanup_error_notifier: CleanupErrorNotifier | None = None,
         permission_service: Any | None = None,
         dispatcher: SubagentDispatcher | None = None,
@@ -59,10 +59,13 @@ class SubagentRunner:
         self.dispatcher = dispatcher
 
     def _default_model_factory(self, profile: AgentProfile) -> BaseChatModel:
-        config = self.config.model_copy(deep=True)
-        if profile.model:
-            config.provider.model = profile.model
-        return build_model(config)
+        # 只浅拷贝变更的子模型（provider.model），不深拷贝整个 langcodeConfig：
+        # build_model 只读 provider 字段，整树深拷贝是为改一个字段付全量开销；
+        # profile.model 为空（未指定覆盖模型）时直接复用原配置
+        if not profile.model:
+            return build_model(self.config)
+        sub_provider = self.config.provider.model_copy(update={"model": profile.model})
+        return build_model(self.config.model_copy(update={"provider": sub_provider}))
 
     async def _forward_event(self, profile: AgentProfile, kind: str, payload: dict[str, Any]) -> None:
         if self.event_forwarder is not None:

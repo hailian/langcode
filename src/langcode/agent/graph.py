@@ -19,6 +19,7 @@ from langgraph.graph.state import CompiledStateGraph
 from langcode.agent.prompts import build_system_prompt, load_project_instructions
 from langcode.agent.scheduler import execute_tool_calls
 from langcode.agent.state import AgentState
+from langcode.config.models import CompactionConfig
 from langcode.tools.base import ToolContext, ToolOutcome
 from langcode.tools.registry import ToolRegistry
 
@@ -34,7 +35,7 @@ def build_agent_graph(
     on_tool_event: Callable[[str, dict[str, Any]], Awaitable[None]] | None = None,
     gate: Callable[[Any, dict[str, Any]], Awaitable[Any]] | None = None,
     checkpointer: Any | None = None,
-    compaction_config: Any | None = None,
+    compaction_config: CompactionConfig | None = None,
     compaction_model: BaseChatModel | None = None,
     system_prefix: str = "",
     agent_catalog: list[tuple[str, str]] | None = None,

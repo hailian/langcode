@@ -13,6 +13,10 @@
 
 - `-p` 单轮模式错误信息区分：`run_once` 返回值从 `str | None` 改为 `(最终文本, 错误信息)`——`process_input` 捕获的回合异常存于 `_last_error`（每轮入口重置防串台），`-p` 失败时错误信息输出到 stderr 并以退出码 1 退出，不再统一呈现「失败」而无法区分「LLM 网络错误」与「hook 阻断」等不同原因（`repl/app.py`、`cli.py`，既有 FakeApp 调用方测试同步适配）。
 
+### Changed
+
+- `compaction_config` 参数类型从 `Any` 收敛为 `CompactionConfig | None`：`build_agent_graph`/`AgentRunner`/`SubagentRunner` 四处签名显式标注，传错类型在签名层面即报错（此前 `Any` 丢类型检查保护，mypy/pyright 无法发现误传）；`_build_compaction_model` 与 `SubagentRunner._default_model_factory` 的 `model_copy(deep=True)` 整树深拷贝改为只浅拷贝变更的子模型（`provider.model_copy(update=...)` + 顶层 `model_copy(update=...)`）——`build_model` 只读 provider 字段，深拷贝整个 langcodeConfig 是为改一个字段付全量开销（`agent/graph.py`、`agent/runner.py`、`subagent/runner.py`）。
+
 ## [0.4.0] - 2026-12-14
 
 ### Added

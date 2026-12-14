@@ -840,8 +840,10 @@ class REPLApp:
         model_name = self.config.compaction.model
         if not model_name:
             return None
-        sub_config = self.config.model_copy(deep=True)
-        sub_config.provider.model = model_name
+        # 只浅拷贝变更的子模型（provider），不深拷贝整个 langcodeConfig：
+        # build_model 只读 provider 字段，整树深拷贝是为改一个字段付全量开销
+        sub_provider = self.config.provider.model_copy(update={"model": model_name})
+        sub_config = self.config.model_copy(update={"provider": sub_provider})
         return build_model(sub_config, cwd=self.working_dir)
 
     def _log_hook_failures(self, outcome) -> None:

@@ -17,6 +17,7 @@ from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage
 from langgraph.graph.state import CompiledStateGraph
 
 from langcode.agent.graph import DEFAULT_MAX_TURNS, build_agent_graph
+from langcode.config.models import CompactionConfig
 from langcode.tools.base import ToolContext
 from langcode.tools.registry import ToolRegistry
 
@@ -63,7 +64,7 @@ class AgentRunner:
         permission_service: Any | None = None,
         approval_broker: Any | None = None,
         checkpointer: Any | None = None,
-        compaction_config: Any | None = None,
+        compaction_config: CompactionConfig | None = None,
         compaction_model: BaseChatModel | None = None,
         agent_catalog: list[tuple[str, str]] | None = None,
         skill_catalog: list[tuple[str, str]] | None = None,
