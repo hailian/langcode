@@ -99,7 +99,6 @@ class AgentRunner:
             post_tool_hook=post_tool_hook,
             on_compaction=on_compaction,
         )
-        self._token_counter = getattr(self.graph, "token_counter", None)
         self.config = {"configurable": {"thread_id": self.thread_id}}
 
     def rebuild_token_counter(self) -> None:

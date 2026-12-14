@@ -26,7 +26,10 @@ class PermissionGate:
         # 放行、headless 的 DenyAllBroker 只会自动拒绝，都征求不到用户决策，
         # 一律 fail-closed 拦截（文档承诺「critical always-ask 压过 yolo」在
         # 执行层成立，而不只是 service 决策层）
-        if result.critical and not self.broker.is_interactive():
+        # 兼容旧版自定义 broker：is_interactive 是协议新增方法，缺失时按
+        # False 处理（不会征求用户决策，critical fail-closed 拦截）
+        is_interactive_fn = getattr(self.broker, "is_interactive", None)
+        if result.critical and (is_interactive_fn is None or not is_interactive_fn()):
             return ToolOutcome(ok=False, output=f"权限拦截: {result.reason}（当前模式无法交互确认）")
         answer = await self.broker.request_approval(spec.name, args, result.reason)
         if answer == "always":

@@ -155,6 +155,11 @@ class REPLApp:
         # 的 set→clear 竞态（threading.Event 一次性信号被清位吞掉，线程成
         # 僵尸读者继续抢 stdin 吃掉下轮按键）
         self._approval_epoch = 0
+        # 代际计数锁：_approval_epoch 被两个线程写（broker 线程的审批内 Esc
+        #observer 与事件循环线程的 _run_turn finally），裸 += 是 load-add-
+        #store 三步，跨线程可交错导致丢一次 bump（在飞审批线程漏看代际
+        #变化）。加锁后 bump 与读取（epoch_provider lambda）同口径安全
+        self._approval_epoch_lock = threading.Lock()
         # 审批内 Esc 的跨线程旗标（broker 线程写、事件循环线程消费）：
         # (True, None) 表示审批弹层内用户按了 Esc，_run_turn 轮询到后
         # 取消回合任务（与 _esc_interrupt 复用同一取消语义）
@@ -231,7 +236,8 @@ class REPLApp:
         broker 线程无法安全触碰 asyncio 任务。
         """
         self._approval_interrupt.set()
-        self._approval_epoch += 1
+        with self._approval_epoch_lock:
+            self._approval_epoch += 1
         self._approval_esc_pressed = True
 
     def _set_approval_pending(self, pending: bool) -> None:
@@ -1198,9 +1204,15 @@ class REPLApp:
             # 事件与 asyncio 镜像；监听器 cancel+await 确保终端规范模式
             # 恢复（TCSADRAIN）先于下一轮 prompt_toolkit 的 raw 模式设置，
             # 避免两者竞争导致行编辑错乱
-            self._approval_epoch += 1
+            with self._approval_epoch_lock:
+                self._approval_epoch += 1
             self._esc_interrupt.clear()
             self._approval_interrupt.clear()
+            # 审批内 Esc 旗标必须在此复位：旗标由 broker 线程写、只有
+            # _esc_watch 消费；若回合在 watcher 首次轮询前结束（如回合
+            # 无审批立即完成），旗标残留会让下一轮 watcher 立刻误判
+            # 「审批内 Esc」而中断——任务自我中断的根因
+            self._approval_esc_pressed = False
             watcher, self._esc_watcher_task = self._esc_watcher_task, None
             if watcher is not None:
                 watcher.cancel()

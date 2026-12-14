@@ -112,6 +112,36 @@ def test_critical_risk_always_asks_even_yolo(registry):
     assert result.decision == PermissionDecision.ASK
 
 
+async def test_gate_legacy_broker_without_is_interactive(registry):
+    """评审建议3回归：is_interactive 是协议新增方法，旧版自定义 broker
+    （如测试的 AlwaysBroker）缺失时 critical 不得 AttributeError 穿透——
+    缺失按 False 处理，critical fail-closed 拦截。"""
+    import pydantic
+
+    from langcode.permission.pipeline import PermissionGate
+    from langcode.tools.base import RiskLevel, SideEffectScope, ToolSpec
+
+    class Args(pydantic.BaseModel):
+        x: int = 1
+
+    spec = ToolSpec(
+        name="nuke", description="critical 工具", handler=None, args_model=Args,
+        risk_level=RiskLevel.CRITICAL, side_effect_scope=SideEffectScope.SYSTEM,
+    )
+
+    class LegacyBroker:
+        """旧版自定义 broker：只有 request_approval，无 is_interactive。"""
+
+        async def request_approval(self, tool_name, args, reason):
+            return "allow"
+
+    service = PermissionService(mode="yolo")
+    gate = PermissionGate(service, LegacyBroker())
+    outcome = await gate.check(spec, {"x": 1})
+    assert outcome is not None and not outcome.ok
+    assert "无法交互确认" in outcome.output  # fail-closed 拦截，不 AttributeError
+
+
 def test_yolo_allows_non_critical(registry):
     service = PermissionService(PermissionConfig(), mode="yolo")
     assert service.check(_spec_of(registry, "bash"), {"command": "ls"}).decision == PermissionDecision.ALLOW
@@ -552,3 +582,23 @@ async def test_prefix_critical_patterns_block_at_gate_with_yolo(registry):
     gate = PermissionGate(PermissionService(mode="yolo"), AllowAllBroker())
     outcome = await gate.check(_spec_of(registry, "bash"), {"command": "mkfs.ext4 /dev/sda"})
     assert outcome is not None and outcome.ok is False
+
+
+def test_confirm_falls_back_without_termios(monkeypatch):
+    """评审警告1回归：_confirm 在无 termios 平台（Windows）不得让
+    ImportError 穿透审批弹层——应退回阻塞式 rich Confirm（旧行为）。"""
+    import sys
+    from unittest.mock import patch
+
+    from rich.console import Console
+
+    from langcode.permission.broker import InteractiveApprovalBroker
+
+    broker = InteractiveApprovalBroker(Console(record=True, width=100))
+    # 模拟无 termios 平台：sys.modules 置 None 使 import 抛 ImportError
+    monkeypatch.setitem(sys.modules, "termios", None)
+    monkeypatch.setitem(sys.modules, "tty", None)
+    with patch("rich.prompt.Confirm.ask", return_value=True) as mock_ask:
+        result = broker._confirm("允许执行？", default=False)
+    assert result is True
+    mock_ask.assert_called_once()  # 走了阻塞式 Confirm 降级路径

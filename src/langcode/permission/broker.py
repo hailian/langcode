@@ -130,8 +130,15 @@ class InteractiveApprovalBroker:
         取消后同样走下轮代际判定，语义等同中断当前操作）。fd 不可用或无
         termios 时退回阻塞式 rich Confirm（旧行为，非交互环境不变）。
         """
-        import termios
-        import tty
+        try:
+            import termios
+            import tty
+        except ImportError:
+            # Windows 等无 termios 平台：退回阻塞式 Confirm（旧行为），
+            # 不再让 ImportError 穿透审批弹层
+            from rich.prompt import Confirm
+
+            return Confirm.ask(prompt, console=self.console, default=default)
 
         fd = self._stdin_fd()
         if fd is None:
@@ -163,7 +170,7 @@ class InteractiveApprovalBroker:
                 if not readable:
                     continue
                 try:
-                    data = os.read(fd, 32)
+                    data = os.read(fd, 4096)
                 except BlockingIOError:
                     continue  # select 误报（非阻塞 fd 无数据）
                 if not data:
@@ -180,6 +187,20 @@ class InteractiveApprovalBroker:
                 buf += data
                 if b"\n" in buf or b"\r" in buf:
                     break
+            # 粘贴多行/超长输入（"y\n多行内容..."）：首行之后的残留字节留在
+            # stdin，会被回合结束后 prompt_toolkit 当成用户指令执行——
+            # 读完行后把已到达的批次一并 drain（一次 50ms 静默即止，不无限等）
+            while True:
+                readable, _, _ = select.select([fd], [], [], 0.05)
+                if not readable:
+                    break
+                try:
+                    extra = os.read(fd, 4096)
+                except BlockingIOError:
+                    break  # select 误报（非阻塞 fd 无数据）：drain 结束
+                if not extra:
+                    break
+                buf += extra
             self.console.print()  # 换行收尾
             line = buf.decode("utf-8", errors="replace").strip().lower()
             tokens = line.split()

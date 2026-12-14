@@ -1473,6 +1473,25 @@ async def test_ctrlc_path_bumps_epoch(app, monkeypatch):
     assert broker._epoch_provider() != epoch_before
 
 
+async def test_run_turn_resets_approval_esc_flag(app):
+    """评审警告2回归：_approval_esc_pressed 只在 _esc_watch 消费，
+    _run_turn finally 必须复位——否则旗标残留会让下一轮 watcher 首查
+    即误判「审批内 Esc」而中断任务（生产事故：长任务自我中断）：
+    审批内 Esc 后回合收场，再跑一轮正常任务不得被残留旗标打断。"""
+    app._on_approval_esc()  # 生产路径：broker 线程写旗标（事件+代际+旗标）
+    assert app._approval_esc_pressed is True
+    assert app._approval_interrupt.is_set()
+
+    async def _plain_turn():
+        return "done"
+
+    result = await app._run_turn(_plain_turn())
+    assert result == "done"
+    # 旗标与事件均已复位：下一轮 watcher 不会误判中断
+    assert app._approval_esc_pressed is False
+    assert not app._approval_interrupt.is_set()
+
+
 async def test_approval_esc_presses_interrupt(app, monkeypatch):
     """审批弹层内按 Esc：observer 置事件 + bump 代际 + 旗标，跨线程
     旗标由 _esc_watch 消费取消回合任务（语义等同中断当前操作）。"""
@@ -1504,6 +1523,46 @@ async def test_approval_esc_presses_interrupt(app, monkeypatch):
         # 事件已置位：_ask 首轮轮询即退出（fail-closed deny）
         assert answer == "deny"
         assert time.monotonic() - t0 < 1.0
+    finally:
+        _os.close(r)
+        _os.close(w)
+        await app.aclose()
+
+
+async def test_confirm_drains_paste_residue(app, monkeypatch):
+    """评审建议4回归：审批读行后 drain 已到达的 stdin——粘贴多行输入
+    （"y\\njunk..."）的首行之后的残留字节不得留在 stdin 被回合结束后
+    prompt_toolkit 当成用户指令执行。旧实现只读到 32 字节即 break。"""
+    import asyncio as _asyncio
+    import os as _os
+    import termios as _termios
+    import time
+    import tty as _tty_mod
+
+    broker = app._make_interactive_broker()
+    r, w = _os.pipe()
+    _os.set_blocking(r, False)
+    broker._stdin_fd = lambda: r  # type: ignore[method-assign]
+    monkeypatch.setattr(_termios, "tcgetattr", lambda fd: [0, 0, 0, 0, 0, 0, {}])
+    monkeypatch.setattr(_termios, "tcsetattr", lambda *a: None)
+    monkeypatch.setattr(_tty_mod, "tcgetattr", lambda fd: [0, 0, 0, 0, 0, 0, {}])
+    monkeypatch.setattr(_tty_mod, "tcsetattr", lambda *a: None)
+    try:
+        # 一次写入：y 应答行 + 粘贴的多行内容（超 32 字节——旧实现
+        # read(fd,32) 首块截断，即 break 时残留必非空）
+        _os.write(w, b"y\n" + b"pasted line content " * 8 + b"\n")
+        t0 = time.monotonic()
+        answer = await _asyncio.wait_for(
+            _asyncio.to_thread(broker._confirm, "允许执行？", False), timeout=3
+        )
+        assert answer is True
+        # 残留已被 drain：管道读不到任何字节（旧实现会留下 "second line\n..."）
+        try:
+            leftover = _os.read(r, 4096)  # 非阻塞：读到即残留
+        except BlockingIOError:
+            leftover = b""  # 无数据 = drain 干净（EOF 之外的正常状态）
+        assert leftover == b""
+        assert time.monotonic() - t0 < 2.0  # drain 有界（50ms 静默即止）
     finally:
         _os.close(r)
         _os.close(w)
