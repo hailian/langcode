@@ -86,6 +86,29 @@ class PermissionService:
         self.rules = PermissionRules(config.allow, config.ask, config.deny)
         self.session_rules = session_rules or SessionPermissionRules()
         self.critical_bash_patterns = list(config.critical_bash_patterns)
+        self.param_rules = config.param_rules
+
+    def _param_rule_hit(self, spec: ToolSpec, args: dict[str, Any], action: str) -> str | None:
+        """参数级规则命中：返回命中的规则描述（按声明序，首个该 action 命中者）。
+
+        param 缺失或非字符串时不命中——不能基于不存在的入参值判定；
+        value 尾随 * 为前缀匹配，否则精确匹配。
+        """
+        for rule in self.param_rules.rules:
+            if rule.action != action:
+                continue
+            if rule.tool not in ("*", spec.name):
+                continue
+            value = args.get(rule.param)
+            if not isinstance(value, str):
+                continue
+            if rule.value.endswith("*"):
+                if not value.startswith(rule.value[:-1]):
+                    continue
+            elif value != rule.value:
+                continue
+            return f"{rule.tool}:{rule.param}={rule.value}"
+        return None
 
     def _critical_bash_hit(self, tool_name: str, args: dict[str, Any]) -> str | None:
         """bash 命令命中危险模式（不可逆/系统级操作）时返回命中的模式串。
@@ -133,6 +156,11 @@ class PermissionService:
         deny_rule = self.rules.match_deny(spec.name, args)
         if deny_rule:
             return DecisionResult(PermissionDecision.DENY, f"命中 deny 规则: {deny_rule}", deny_rule)
+        # 1b. 参数级 deny：紧随内容 deny 之后（两者语义等价：任何模式不可绕过）；
+        # 同内容规则前缀语义——param value 尾随 * 为前缀匹配，否则精确
+        param_deny = self._param_rule_hit(spec, args, "deny")
+        if param_deny:
+            return DecisionResult(PermissionDecision.DENY, f"命中参数 deny 规则: {param_deny}", param_deny)
         # 2. plan 模式只放只读，必须先于 critical 判断：critical bash 如
         # rm -rf / 在 plan 下不得退化为"需要确认"，必须直接 deny
         if mode == "plan":
@@ -151,17 +179,23 @@ class PermissionService:
                 f"bash 命令命中危险操作模式「{critical_hit}」，即使 yolo 也需要确认",
                 critical=True,
             )
-        # 4. yolo 直通
+        # 4. yolo 直通（参数 deny 在第 1b 步已拦，参数 ask/allow 同内容规则位次）
         if mode == "yolo":
             return DecisionResult(PermissionDecision.ALLOW, "yolo 模式放行")
         # 5. ask 规则
         ask_rule = self.rules.match_ask(spec.name, args)
         if ask_rule:
             return DecisionResult(PermissionDecision.ASK, f"命中 ask 规则: {ask_rule}", ask_rule)
+        param_ask = self._param_rule_hit(spec, args, "ask")
+        if param_ask:
+            return DecisionResult(PermissionDecision.ASK, f"命中参数 ask 规则: {param_ask}", param_ask)
         # 6. allow 规则
         allow_rule = self.rules.match_allow(spec.name, args)
         if allow_rule:
             return DecisionResult(PermissionDecision.ALLOW, f"命中 allow 规则: {allow_rule}", allow_rule)
+        param_allow = self._param_rule_hit(spec, args, "allow")
+        if param_allow:
+            return DecisionResult(PermissionDecision.ALLOW, f"命中参数 allow 规则: {param_allow}", param_allow)
         # 7. 会话级放行
         if self.session_rules.match(spec.name, args):
             return DecisionResult(PermissionDecision.ALLOW, "会话内已批准（总是允许）")

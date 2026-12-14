@@ -45,6 +45,28 @@ class ProviderConfig(StrictBaseModel):
     mock: bool = False
 
 
+class ParamRule(StrictBaseModel):
+    """参数级规则：按工具入参的值做前缀/精确匹配（补工具内容规则的粒度缺口）。
+
+    适用场景：内容规则（`bash:git *`）只能匹配单一主体参数，而
+    「write_file 的 file_path 以 /etc/ 开头时拒绝」这类按其他入参字段
+    判定的诉求表达不了。param 为入参名（如 file_path），value 尾随 * 为
+    前缀匹配，否则精确匹配；param 缺失或非字符串时不命中（不能基于
+    不存在的值判定）。
+    """
+
+    tool: str = Field(description="工具名（* 表示所有工具）")
+    param: str = Field(description="入参名（如 file_path）")
+    value: str = Field(description="值（尾随 * 前缀匹配，否则精确）")
+    action: Literal["deny", "ask", "allow"] = "deny"
+
+
+class ParamRulesConfig(StrictBaseModel):
+    """参数级规则表：deny 紧随配置 deny 规则之后判定，其余同内容规则位次。"""
+
+    rules: list[ParamRule] = Field(default_factory=list)
+
+
 class PermissionConfig(StrictBaseModel):
     """权限模式与规则（规则在权限功能提交中生效）。"""
 
@@ -52,7 +74,7 @@ class PermissionConfig(StrictBaseModel):
     allow: list[str] = Field(default_factory=list)
     ask: list[str] = Field(default_factory=list)
     deny: list[str] = Field(default_factory=list)
-    # bash 命令命中这些模式（忽略大小写）时升级为 critical：always-ask 压过 yolo。
+    # 命中不可逆/系统级操作时升级为 critical：always-ask 压过 yolo。
     # 含空白的模式按子串匹配，单词模式按词边界匹配（"halt" 不误报 "echo halted"）。
     # 默认列表只收"不可逆/系统级"操作，日常构建测试命令不受影响。
     critical_bash_patterns: list[str] = Field(
@@ -74,6 +96,10 @@ class PermissionConfig(StrictBaseModel):
             ":(){ :|:& };:",
         ]
     )
+    # 参数级规则（可选）：按入参值放行前缀/精确匹配，粒度到入参字段——
+    # 内容规则只能匹配单一主体参数（如 bash 的 command），写「write_file 的
+    # file_path 以 /etc/ 开头时拒绝」这类规则需要参数级扩展
+    param_rules: ParamRulesConfig = Field(default_factory=ParamRulesConfig)
 
 
 class CompactionConfig(StrictBaseModel):

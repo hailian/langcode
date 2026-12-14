@@ -232,6 +232,80 @@ def test_allow_rule_before_mode_defaults(registry):
     assert result.decision == PermissionDecision.ALLOW
 
 
+def test_param_rules_deny_by_path_prefix(registry):
+    """参数级 deny：write_file 的 file_path 以 /etc/ 开头时拒绝。"""
+    from langcode.config.models import ParamRulesConfig, ParamRule
+
+    service = PermissionService(
+        PermissionConfig(
+            param_rules=ParamRulesConfig(
+                rules=[ParamRule(tool="write_file", param="file_path", value="/etc/*", action="deny")]
+            )
+        ),
+        mode="build",
+    )
+    write_spec = _spec_of(registry, "write_file")
+    assert service.check(write_spec, {"file_path": "/etc/nginx/http.conf"}).decision == PermissionDecision.DENY
+    # 非 /etc/ 路径不受影响（build 下 write_file 走模式默认：需确认而非拒绝）
+    assert service.check(write_spec, {"file_path": "src/main.py"}).decision == PermissionDecision.ASK
+
+
+def test_param_rules_deny_beats_yolo(registry):
+    """参数级 deny 压过 yolo：任何模式不可绕过（与内容 deny 同等优先级）。"""
+    from langcode.config.models import ParamRulesConfig, ParamRule
+
+    service = PermissionService(
+        PermissionConfig(
+            param_rules=ParamRulesConfig(
+                rules=[ParamRule(tool="*", param="file_path", value="/etc/*", action="deny")]
+            )
+        ),
+        mode="yolo",
+    )
+    assert service.check(_spec_of(registry, "write_file"), {"file_path": "/etc/shadow"}).decision == (
+        PermissionDecision.DENY
+    )
+
+
+def test_param_rules_allow_for_readonly_path(registry):
+    """参数级 allow：所有工具读 /proc/* 免确认（read_file 的 file_path 前缀）。"""
+    from langcode.config.models import ParamRulesConfig, ParamRule
+
+    service = PermissionService(
+        PermissionConfig(
+            param_rules=ParamRulesConfig(
+                rules=[ParamRule(tool="read_file", param="file_path", value="/proc/*", action="allow")]
+            )
+        ),
+        mode="build",
+    )
+    assert service.check(_spec_of(registry, "read_file"), {"file_path": "/proc/cpuinfo"}).decision == (
+        PermissionDecision.ALLOW
+    )
+    # 精确匹配的非前缀值不命中
+    assert service.check(_spec_of(registry, "read_file"), {"file_path": "/sys/cpuinfo"}).decision == (
+        PermissionDecision.ALLOW  # read_file 本身就是只读，build 默认放行——规则不命中但结果相同
+    )
+    assert "参数 allow" not in service.check(_spec_of(registry, "read_file"), {"file_path": "/sys/x"}).reason
+
+
+def test_param_rules_miss_when_param_missing_or_nonstring(registry):
+    """param 缺失或值非字符串时不命中——不能基于不存在的入参判定。"""
+    from langcode.config.models import ParamRulesConfig, ParamRule
+
+    service = PermissionService(
+        PermissionConfig(
+            param_rules=ParamRulesConfig(
+                rules=[ParamRule(tool="write_file", param="file_path", value="/etc/*", action="deny")]
+            )
+        )
+    )
+    # write_file 无 file_path 参数（模型传错键名）
+    assert service.check(_spec_of(registry, "bash"), {}).decision != PermissionDecision.DENY
+    # write_file 传了但值是 None
+    assert service.check(_spec_of(registry, "write_file"), {"file_path": None}).decision != PermissionDecision.DENY
+
+
 def test_session_rules_grant_then_allow(registry):
     service = PermissionService(PermissionConfig(), mode="build")
     assert service.check(_spec_of(registry, "bash"), {"command": "make test"}).decision == PermissionDecision.ASK
