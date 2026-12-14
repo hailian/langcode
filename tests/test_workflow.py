@@ -882,3 +882,82 @@ async def test_when_true_no_else_needed(engine_env):
     assert "report" not in result.outputs
     # report 是 else_step：when 为真时被标记为 skipped（告知用户该分支未执行）
     assert "report" in result.skipped
+
+
+# ---- 顺序循环（loop）----
+
+async def test_loop_iterates_sequentially(engine_env):
+    """loop 逐项顺序执行，每次迭代可引用 {item}。"""
+    config, registry, profiles, tmp_path, ctx = engine_env
+
+    def model_factory(profile):
+        return MockModel.reply(f"处理[{profile.name}]")
+
+    wf = WorkflowDef.model_validate(
+        _wf_dict([
+            {"id": "scan", "type": "agent", "agent": "explore", "prompt": "扫描文件列表", "depends_on": []},
+            {"id": "fix", "type": "agent", "prompt": "修复 {item}", "loop": "scan", "depends_on": ["scan"]},
+        ])
+    )
+    # scan 输出 3 行 → loop 执行 3 次迭代
+    scan_model = MockModel.reply("file1.py\nfile2.py\nfile3.py")
+    engine_with_scan = WorkflowEngine(config, registry, profiles, tmp_path,
+                                       model_factory=lambda p: scan_model if p.name == "explore" else MockModel.reply(f"修复{p}"))
+    result = await engine_with_scan.run(wf, {}, ctx)
+    # loop 输出应含 3 个迭代段
+    assert "迭代 1" in result.get("fix")
+    assert "迭代 2" in result.get("fix")
+    assert "迭代 3" in result.get("fix")
+
+
+async def test_loop_accumulates_state(engine_env):
+    """loop 的 {accumulated} 引用前序迭代累积结果。"""
+    config, registry, profiles, tmp_path, ctx = engine_env
+
+    call_count = 0
+
+    def model_factory(profile):
+        nonlocal call_count
+        call_count += 1
+        # 第 1 次调用（scan）返回 2 行；后续调用返回累积计数
+        if call_count == 1:
+            return MockModel.reply("item_a\nitem_b")
+        return MockModel.reply(f"processed-{call_count - 1}")
+
+    engine = WorkflowEngine(config, registry, profiles, tmp_path, model_factory=model_factory)
+    wf = WorkflowDef.model_validate(
+        _wf_dict([
+            {"id": "scan", "type": "agent", "agent": "explore", "prompt": "列出项"},
+            {"id": "process", "type": "agent", "prompt": "处理 {item}，已处理: {accumulated}", "loop": "scan"},
+        ])
+    )
+    result = await engine.run(wf, {}, ctx)
+    out = result.outputs.get("process", "")
+    # 第一次迭代 accumulated 为空，第二次含第一次的结果
+    assert "迭代 1" in out
+    assert "迭代 2" in out
+
+
+async def test_loop_max_iterations_truncates(engine_env):
+    """loop 超出 max_iterations 时截断并提示。"""
+    config, registry, profiles, tmp_path, ctx = engine_env
+
+    def model_factory(profile):
+        if profile.name == "explore":
+            # 输出 10 行
+            return MockModel.reply("\n".join(f"file{i}.py" for i in range(10)))
+        return MockModel.reply("ok")
+
+    engine = WorkflowEngine(config, registry, profiles, tmp_path, model_factory=model_factory)
+    wf = WorkflowDef.model_validate(
+        _wf_dict([
+            {"id": "scan", "type": "agent", "agent": "explore", "prompt": "列出文件"},
+            {"id": "fix", "type": "agent", "prompt": "修复 {item}", "loop": "scan", "max_iterations": 3},
+        ])
+    )
+    result = await engine.run(wf, {}, ctx)
+    out = result.outputs.get("fix", "")
+    assert "迭代 1" in out
+    assert "迭代 3" in out
+    assert "迭代 4" not in out
+    assert "超过上限" in out

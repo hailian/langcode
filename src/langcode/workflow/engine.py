@@ -352,6 +352,37 @@ class WorkflowEngine:
                 if truncation_note:
                     joined += f"\n{truncation_note}"
                 step_output = joined
+            elif step.loop:
+                # 顺序循环：逐项顺序执行，每次迭代可引用 {item} 与 {accumulated}
+                items = split_fanout_items(result.get(step.loop))
+                if not items:
+                    result.skipped.append(step.id)
+                    await self._emit("step_skip", {"step": step.id, "reason": f"{step.loop} 无循环项"})
+                    continue
+                max_items = step.max_iterations
+                truncation_note = ""
+                if len(items) > max_items:
+                    truncation_note = f"…[循环项数 {len(items)} 超过上限 {max_items}，已截断]"
+                    items = items[:max_items]
+                sections = []
+                accumulated_parts: list[str] = []
+                for idx, item in enumerate(items):
+                    local_values = build_interp_values(
+                        values,
+                        {**result.outputs, "item": item, "item_index": str(idx),
+                         "accumulated": "\n".join(accumulated_parts)},
+                    )
+                    task = render_template(template, local_values)
+                    try:
+                        out = await self._execute_with_retry(step, task, parent_ctx)
+                    except Exception as exc:
+                        out = f"错误: {type(exc).__name__}: {exc}"
+                    sections.append(f"### 迭代 {idx + 1}\n{out}")
+                    accumulated_parts.append(out)
+                    await self._emit("step_progress", {"step": step.id, "iteration": idx + 1, "total": len(items)})
+                step_output = "\n\n".join(sections)
+                if truncation_note:
+                    step_output += f"\n{truncation_note}"
             else:
                 local_values = build_interp_values(values, result.outputs)
                 task = render_template(template, local_values)

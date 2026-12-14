@@ -73,6 +73,13 @@ class WorkflowStep(pydantic.BaseModel):
     # 备选分支 id：本步骤 when 为假时执行此步骤（if/else 语义）
     # 备选步骤自身不再求 when（直接执行）
     else_step: str | None = None
+    # 顺序循环（loop）：引用前序步骤输出按非空行拆分，逐项**顺序**执行
+    # （区别于 parallel_for 的并行 fan-out）。每次迭代可引用 {item}（当前项）
+    # 与 {accumulated}（前序迭代累积结果，换行拼接）。适用场景：有状态迭代
+    # （逐文件修复并累积进度）、需要顺序依赖的批处理
+    loop: str | None = None
+    # loop 最大迭代次数（防失控）：超出截断并提示
+    max_iterations: int = pydantic.Field(default=50, ge=1, le=500)
 
 
 class WorkflowDef(pydantic.BaseModel):
