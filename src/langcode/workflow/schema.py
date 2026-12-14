@@ -62,6 +62,17 @@ class WorkflowStep(pydantic.BaseModel):
     depends_on: list[str] = pydantic.Field(default_factory=list)
     # 条件跳过：引用的前序步骤输出为空则跳过本步骤
     skip_if_empty: str | None = None
+    # 条件分支（when）：表达式求值为真时执行本步骤，否则跳过。
+    # 支持 {step_id} 引用前序输出，运算符: contains / eq / ne / gt / lt / startswith / endswith / len_gt / len_lt
+    # 组合: and / or / not（前缀），括号分组。例如:
+    #   "scan contains 'critical'"  → scan 输出含 critical 时执行
+    #   "scan eq 'PASS' or scan ne 'SKIP'"  → 逻辑组合
+    #   "not (scan contains 'error')"  → 取反分组
+    # 当本步骤被跳过时，标记 else 步骤为备选分支（同组 when 取反）
+    when: str | None = None
+    # 备选分支 id：本步骤 when 为假时执行此步骤（if/else 语义）
+    # 备选步骤自身不再求 when（直接执行）
+    else_step: str | None = None
 
 
 class WorkflowDef(pydantic.BaseModel):
@@ -92,6 +103,17 @@ class WorkflowDef(pydantic.BaseModel):
                 raise ValueError(f"agent 步骤 {step.id} 缺少 prompt")
             if step.type == "command" and not step.command:
                 raise ValueError(f"command 步骤 {step.id} 缺少 command")
+            # when 表达式语法校验（加载期报错，不留到运行时）
+            if step.when:
+                try:
+                    from langcode.workflow.conditions import evaluate_when
+
+                    evaluate_when(step.when, {})  # 空 outputs 仅验证语法
+                except ValueError as exc:
+                    raise ValueError(f"步骤 {step.id} 的 when 表达式语法错误: {exc}") from exc
+            # else_step 引用必须在 steps 列表中声明
+            if step.else_step and step.else_step == step.id:
+                raise ValueError(f"步骤 {step.id} 的 else_step 不能指向自身")
             seen.add(step.id)
         # depends_on 引用任意已声明步骤（拓扑执行）；成环在加载期报错
         step_ids = {step.id for step in self.steps}

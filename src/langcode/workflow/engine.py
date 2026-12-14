@@ -139,6 +139,52 @@ class WorkflowEngine:
         """子代理检查点清理失败的步骤事件通道（不静默吞掉）。"""
         await self._emit("step_error", {"message": message})
 
+    async def _execute_else_step(
+        self, step: WorkflowStep, result: WorkflowResult, values: dict[str, str], parent_ctx: ToolContext
+    ) -> None:
+        """执行 else_step 备选分支（when 为假时路由到此）。
+
+        备选步骤自身不再求 when（直接执行）；输出写入 result.outputs
+        供后续步骤引用。与主步骤共用同一执行管线（agent/command）。
+        """
+        template = step.prompt if step.type == "agent" else step.command
+        await self._emit("step_start", {"step": step.id, "type": step.type, "reason": "else 分支"})
+        local_values = build_interp_values(values, result.outputs)
+        task = render_template(template, local_values)
+        if step.parallel_for:
+            items = split_fanout_items(result.get(step.parallel_for))
+            if not items:
+                result.skipped.append(step.id)
+                await self._emit("step_skip", {"step": step.id, "reason": f"{step.parallel_for} 无 fan-out 项"})
+                return
+            sem = asyncio.Semaphore(step.max_concurrency)
+
+            async def run_item(idx: int, item: str, _sem: asyncio.Semaphore = sem, _step: WorkflowStep = step) -> str:
+                async with _sem:
+                    local_values = build_interp_values(values, {**result.outputs, "item": item, "item_index": str(idx)})
+                    task = render_template(template, local_values)
+                    return await self._execute_with_retry(_step, task, parent_ctx)
+
+            outcomes = await asyncio.gather(*[run_item(i, item) for i, item in enumerate(items)], return_exceptions=True)
+            sections = []
+            for i, out in enumerate(outcomes):
+                if isinstance(out, BaseException):
+                    sections.append(f"### 项 {i}\n错误: {type(out).__name__}: {out}")
+                else:
+                    sections.append(f"### 项 {i}\n{out}")
+            step_output = "\n\n".join(sections)
+        else:
+            try:
+                step_output = await self._execute_with_retry(step, task, parent_ctx)
+            except Exception as exc:
+                step_output = f"错误: 步骤 {step.id} 执行失败（已重试 {self.config.workflow.step_retries} 次）: {type(exc).__name__}: {exc}"
+        if step.type == "command":
+            step_output = strip_exit_code(step_output)
+        result.outputs[step.id] = step_output
+        if step.type == "agent":
+            result.final_report = step_output
+        await self._emit("step_done", {"step": step.id, "output": step_output})
+
     async def _run_agent_step(self, step: WorkflowStep, task: str, parent_ctx: ToolContext) -> str:
         profile = self.profiles.get(step.agent)
         if profile is None:
@@ -221,7 +267,33 @@ class WorkflowEngine:
         # 拓扑序执行：depends_on 真正决定先后（声明顺序只作同级稳定排序）
         order_index = {step_id: pos for pos, step_id in enumerate(workflow.topological_order())}
         steps_in_order = sorted(workflow.steps, key=lambda s: order_index[s.id])
+        # else 路由已消费的步骤 id（when 为真时 else_step 不执行，避免重复）
+        else_consumed: set[str] = set()
         for step in steps_in_order:
+            # 条件分支（when）：表达式求值为假时跳过本步骤，路由到 else_step
+            if step.when:
+                from langcode.workflow.conditions import evaluate_when
+
+                when_result = evaluate_when(step.when, result.outputs)
+                if not when_result:
+                    result.skipped.append(step.id)
+                    await self._emit("step_skip", {"step": step.id, "reason": f"when 条件不满足: {step.when}"})
+                    # 路由到 else_step 备选分支
+                    if step.else_step:
+                        else_step = next((s for s in steps_in_order if s.id == step.else_step), None)
+                        if else_step and else_step.id not in result.outputs and else_step.id not in result.skipped:
+                            await self._execute_else_step(else_step, result, values, parent_ctx)
+                            else_consumed.add(else_step.id)
+                    continue
+                else:
+                    # when 为真：标记 else_step 不执行（主循环到它时跳过）
+                    if step.else_step:
+                        else_consumed.add(step.else_step)
+            # else 路由已消费的步骤不再独立执行
+            if step.id in else_consumed:
+                result.skipped.append(step.id)
+                await self._emit("step_skip", {"step": step.id, "reason": "when 为真，else 分支不执行"})
+                continue
             # 条件跳过
             if step.skip_if_empty and not result.get(step.skip_if_empty):
                 result.skipped.append(step.id)

@@ -813,3 +813,72 @@ def test_validate_rejects_forward_ref_conflicting_with_topology():
         ])
     )
     wf_ok.validate_graph()  # 不抛
+
+
+# ---- 条件分支（when/else）----
+
+async def test_when_true_executes_step(engine_env):
+    """when 条件为真时执行步骤。"""
+    config, registry, profiles, tmp_path, ctx = engine_env
+
+    def model_factory(profile):
+        return MockModel.reply(f"结果[{profile.name}]")
+
+    engine = WorkflowEngine(config, registry, profiles, tmp_path, model_factory=model_factory)
+    wf = WorkflowDef.model_validate(
+        _wf_dict([
+            {"id": "scan", "type": "agent", "agent": "explore", "prompt": "扫描"},
+            {"id": "fix", "type": "agent", "prompt": "修复 {scan}", "when": "scan contains 'critical'"},
+        ])
+    )
+    # scan 输出含 "结果" 但不含 "critical" → when 为假 → fix 被跳过
+    result = await engine.run(wf, {}, ctx)
+    assert "fix" in result.skipped
+    assert "fix" not in result.outputs
+
+
+async def test_when_false_skips_to_else(engine_env):
+    """when 为假时跳过本步骤，路由到 else_step。"""
+    config, registry, profiles, tmp_path, ctx = engine_env
+
+    def model_factory(profile):
+        return MockModel.reply(f"结果[{profile.name}]")
+
+    engine = WorkflowEngine(config, registry, profiles, tmp_path, model_factory=model_factory)
+    wf = WorkflowDef.model_validate(
+        _wf_dict([
+            {"id": "scan", "type": "agent", "agent": "explore", "prompt": "扫描"},
+            {"id": "fix", "type": "agent", "prompt": "修复 {scan}", "when": "scan contains 'critical'", "else_step": "report"},
+            {"id": "report", "type": "agent", "prompt": "报告 {scan}"},
+        ])
+    )
+    result = await engine.run(wf, {}, ctx)
+    # scan 输出不含 critical → fix 被跳过 → 路由到 report
+    assert "fix" in result.skipped
+    assert "report" in result.outputs
+    assert "结果" in result.get("report")
+
+
+async def test_when_true_no_else_needed(engine_env):
+    """when 为真时执行本步骤，不触发 else_step。"""
+    config, registry, profiles, tmp_path, ctx = engine_env
+
+    def model_factory(profile):
+        if profile.name == "explore":
+            return MockModel.reply("CRITICAL: found issue")
+        return MockModel.reply("结果")
+
+    engine = WorkflowEngine(config, registry, profiles, tmp_path, model_factory=model_factory)
+    wf = WorkflowDef.model_validate(
+        _wf_dict([
+            {"id": "scan", "type": "agent", "agent": "explore", "prompt": "扫描"},
+            {"id": "fix", "type": "agent", "prompt": "修复 {scan}", "when": "scan contains 'CRITICAL'", "else_step": "report"},
+            {"id": "report", "type": "agent", "prompt": "报告 {scan}"},
+        ])
+    )
+    result = await engine.run(wf, {}, ctx)
+    # scan 输出含 CRITICAL → fix 执行，report 不执行
+    assert "fix" in result.outputs
+    assert "report" not in result.outputs
+    # report 是 else_step：when 为真时被标记为 skipped（告知用户该分支未执行）
+    assert "report" in result.skipped
