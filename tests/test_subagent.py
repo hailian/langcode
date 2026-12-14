@@ -10,7 +10,7 @@ from langcode.llm.mock import MockModel
 from langcode.subagent.builtins import EXPLORE_TOOLS, builtin_profiles
 from langcode.subagent.profile import discover_agents, parse_agent_md
 from langcode.subagent.runner import SubagentRunner
-from langcode.tools.base import ToolContext
+from langcode.tools.base import ToolContext, run_tool
 from langcode.tools.registry import create_default_registry
 
 
@@ -212,6 +212,61 @@ async def test_task_tool_dispatch_via_ctx(tmp_path, parent_ctx):
     runner = AgentRunner(model, registry, parent_ctx, thread_id="task1")
     final = await runner.run("派个探索任务", AgentCallbacks())
     assert final.content == "任务完成"
+
+
+async def test_task_tool_rejects_blank_prompt(parent_ctx):
+    """空/纯空白 prompt 必须被拒绝，不得透传启动子代理（旧代码会原样派发，本测试验证修复）。"""
+    from langcode.tools.task import _run_task
+
+    registry = create_default_registry()
+    spec = registry.get("task")
+    assert spec is not None
+    dispatched: list[tuple[str, str]] = []
+
+    async def spy_dispatcher(prompt, profile_name, ctx):
+        dispatched.append((prompt, profile_name))
+        return "不应到达这里"
+
+    parent_ctx.extra["subagent_dispatcher"] = spy_dispatcher
+
+    # 空字符串：schema 层（min_length=1）直接拒绝
+    result_empty = await run_tool(spec, {"prompt": "", "subagent_type": "explore"}, parent_ctx)
+    assert "prompt" in result_empty.output
+
+    # 纯空白：handler 层 strip 后拦截
+    result_blank = await run_tool(spec, {"prompt": "   \n\t  ", "subagent_type": "explore"}, parent_ctx)
+    assert "prompt 不能为空" in result_blank.output
+
+    # 非 blank 但无实质内容的边界：仅换行，同空白处理
+    result_ws = await run_tool(spec, {"prompt": "\n"}, parent_ctx)
+    assert "prompt 不能为空" in result_ws.output
+
+    # dispatcher 全程未被触达
+    assert dispatched == []
+    assert _run_task is not None  # 显式引用导入，避免 lint 误报未用
+
+
+async def test_task_tool_still_dispatches_normal_prompt(tmp_path, parent_ctx):
+    """正常 prompt 不受新校验影响，仍能派发并返回子代理结果。"""
+    config = langcodeConfig(provider={"mock": True})
+    subagent_runner = SubagentRunner(
+        config=config,
+        registry=create_default_registry(),
+        approval_broker=None,
+        parent_mode="yolo",
+        model_factory=lambda profile: MockModel.reply("子代理产出"),
+    )
+    from langcode.subagent.profile import discover_agents
+
+    profiles = discover_agents(tmp_path)
+
+    async def dispatcher(prompt, profile_name, ctx):
+        return await subagent_runner.run(profiles[profile_name], prompt, ctx)
+
+    parent_ctx.extra["subagent_dispatcher"] = dispatcher
+    registry = create_default_registry()
+    result = await run_tool(registry.get("task"), {"prompt": "搜索 Y", "subagent_type": "explore"}, parent_ctx)
+    assert result.output == "子代理产出"
 
 
 async def test_explore_child_denied_write(tmp_path, parent_ctx):

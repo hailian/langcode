@@ -18,7 +18,11 @@ SubagentDispatcher = Callable[[str, str, ToolContext], Awaitable[str]]
 
 
 class TaskArgs(pydantic.BaseModel):
-    prompt: str = pydantic.Field(description="给子代理的完整任务指令，需自包含（子代理看不到父会话上下文）")
+    # min_length=1：pydantic 对 str 的 min_length 按字符数计，空串直接拒绝；
+    # 纯空白串由派发入口 strip 后拦截（schema 层无法表达 strip 语义）
+    prompt: str = pydantic.Field(
+        min_length=1, description="给子代理的完整任务指令，需自包含（子代理看不到父会话上下文）"
+    )
     subagent_type: str = pydantic.Field(
         default="general-purpose", description="子代理类型（见系统提示词中的 agent 目录）"
     )
@@ -28,7 +32,10 @@ async def _run_task(args: dict[str, Any], ctx: ToolContext) -> str:
     dispatcher: SubagentDispatcher | None = ctx.extra.get("subagent_dispatcher")
     if dispatcher is None:
         return "错误: 当前环境不允许派发子代理（缺少 dispatcher）"
-    return await dispatcher(args["prompt"], args["subagent_type"], ctx)
+    prompt = args["prompt"].strip()
+    if not prompt:
+        return "错误: prompt 不能为空（子代理需要自包含的任务指令才能执行）"
+    return await dispatcher(prompt, args["subagent_type"], ctx)
 
 
 def task_tool() -> ToolSpec:
