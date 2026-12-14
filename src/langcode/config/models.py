@@ -126,6 +126,14 @@ class CompactionConfig(StrictBaseModel):
     estimate_scale: float = Field(default=1.0, gt=0)
 
 
+class SearchConfig(StrictBaseModel):
+    """搜索工具配置：glob/grep 额外跳过的目录名（项目内置 SKIP_DIRS 之外）。"""
+
+    # 附加跳过目录（如 tests/fixtures、.storybook 等项目特定噪音目录）：
+    # 内置 SKIP_DIRS 覆盖通用依赖/缓存目录，项目特化目录在此补充
+    skip_dirs: list[str] = Field(default_factory=list)
+
+
 class SessionConfig(StrictBaseModel):
     """会话存储位置；None 时落到 ~/.langcode/state/。"""
 
@@ -204,6 +212,7 @@ class langcodeConfig(StrictBaseModel):
     provider: ProviderConfig = Field(default_factory=ProviderConfig)
     permission: PermissionConfig = Field(default_factory=PermissionConfig)
     compaction: CompactionConfig = Field(default_factory=CompactionConfig)
+    search: SearchConfig = Field(default_factory=SearchConfig)
     session: SessionConfig = Field(default_factory=SessionConfig)
     workflow: WorkflowConfig = Field(default_factory=WorkflowConfig)
     hooks: HooksConfig = Field(default_factory=HooksConfig)

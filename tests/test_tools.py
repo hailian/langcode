@@ -719,3 +719,37 @@ async def test_glob_exact_limit_no_false_truncation(ctx, tmp_path):
     assert outcome.ok
     assert outcome.output.count(".txt") == 200
     assert "已截断" not in outcome.output  # 恰好满额 ≠ 截断
+
+
+async def test_glob_respects_configured_skip_dirs(ctx, tmp_path):
+    """search.skip_dirs 配置：glob/grep 跳过项目特化噪音目录（如 tests/fixtures）。"""
+    from langcode.tools.base import ToolContext
+
+    (tmp_path / "tests" / "fixtures").mkdir(parents=True)
+    (tmp_path / "tests" / "fixtures" / "fixture.py").write_text("F = 1\n", encoding="utf-8")
+    (tmp_path / "app.py").write_text("A = 2\n", encoding="utf-8")
+
+    # 注入配置的附加跳过目录（REPLApp 装配口径：ctx.extra["skip_dirs"]）
+    configured_ctx = ToolContext(
+        working_dir=tmp_path,
+        session_id="t",
+        extra={"todo_store": [], "skip_dirs": ["tests/fixtures"]},
+    )
+    outcome = await run("glob", create_default_registry(), {"pattern": "**/*.py"}, configured_ctx)
+    assert outcome.ok and "app.py" in outcome.output
+    assert "fixture.py" not in outcome.output
+
+    # grep 同口径：配置目录内的内容不出现在结果里
+    outcome = await run("grep", create_default_registry(), {"pattern": "F|2"}, configured_ctx)
+    assert outcome.ok and "app.py" in outcome.output
+    assert "fixture.py" not in outcome.output
+
+
+async def test_glob_without_config_keeps_default_skip_dirs(ctx, tmp_path):
+    """未配置 skip_dirs 时退化为内置 SKIP_DIRS 口径（既有行为不变）。"""
+    (tmp_path / "node_modules" / "pkg").mkdir(parents=True)
+    (tmp_path / "node_modules" / "pkg" / "dep.py").write_text("z = 3\n", encoding="utf-8")
+    (tmp_path / "app.py").write_text("a = 0\n", encoding="utf-8")
+    outcome = await run("glob", create_default_registry(), {"pattern": "**/*.py"}, ctx)
+    assert outcome.ok and "app.py" in outcome.output
+    assert "node_modules" not in outcome.output

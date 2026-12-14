@@ -22,6 +22,24 @@ from langcode.tools.base import RiskLevel, SideEffectScope, ToolContext, ToolSpe
 SKIP_DIRS = {".git", "__pycache__", "node_modules", ".venv", "venv", ".ruff_cache", ".pytest_cache", "dist", "build", ".zcode"}
 SKIP_FILES = {".DS_Store"}
 
+
+def _effective_skip_dirs(ctx: ToolContext) -> set[str]:
+    """内置 SKIP_DIRS + 用户配置的附加跳过目录（search.skip_dirs 经 ctx.extra 注入）。
+
+    配置项支持两种写法：目录名（如 `fixtures`，按相对路径任一段匹配，与内置
+    SKIP_DIRS 同口径）与相对路径（如 `tests/fixtures`，同时注册其末段名——
+    两种写法都按名匹配，配置项按名注册后统一走段匹配）。
+    """
+    extra = ctx.extra.get("skip_dirs") or []
+    effective = set(SKIP_DIRS)
+    for entry in extra:
+        if not entry:
+            continue
+        effective.add(entry)
+        if "/" in entry:
+            effective.add(entry.rsplit("/", 1)[-1])
+    return effective
+
 # glob 结果条数上限
 GLOB_MAX_RESULTS = 200
 # grep 单行输出截断长度
@@ -83,6 +101,7 @@ async def _run_glob(args: dict, ctx: ToolContext) -> str:
     root = _resolve_root(ctx, args)
     pattern = args["pattern"]
     working_dir = ctx.working_dir
+    skip_dirs = _effective_skip_dirs(ctx)
 
     def _glob_sync() -> tuple[list[str], bool]:
         """返回 (匹配列表, 是否确有超限)。多读一条区分「恰好满额」与「真截断」：
@@ -93,7 +112,7 @@ async def _run_glob(args: dict, ctx: ToolContext) -> str:
             # 与 grep 同口径：跳过常见噪音目录（node_modules/.git 等），
             # 避免海量依赖文件顶掉真实结果占满上限
             rel_parts = path.relative_to(root).parts if path != root else ()
-            if any(part in SKIP_DIRS for part in rel_parts):
+            if any(part in skip_dirs for part in rel_parts):
                 continue
             if len(matches) >= GLOB_MAX_RESULTS:
                 truncated = True  # 第 上限+1 个真实命中：确有超限
@@ -120,13 +139,14 @@ class GrepArgs(pydantic.BaseModel):
     max_results: int = pydantic.Field(default=100, ge=1, le=500, description="最多返回条数")
 
 
-def _iter_files(root: Path, glob_filter: str | None):
+def _iter_files(root: Path, glob_filter: str | None, skip_dirs: set[str] | None = None):
     """递归产出待搜索文件（跳过常见噪音目录）。"""
+    skip = skip_dirs if skip_dirs is not None else SKIP_DIRS
     if root.is_file():
         yield root
         return
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
+        dirnames[:] = [d for d in dirnames if d not in skip]
         for name in filenames:
             if name in SKIP_FILES:
                 continue
@@ -141,8 +161,10 @@ async def _grep_with_ripgrep(
     glob_filter: str | None,
     case_insensitive: bool,
     max_results: int,
+    skip_dirs: set[str] | None = None,
 ) -> str:
     """rg 快路径：多线程、大仓库快一个数量级；输出与纯 Python 版相同的 文件:行号: 内容格式。"""
+    skip = skip_dirs if skip_dirs is not None else SKIP_DIRS
     cmd: list[str] = [
         "rg", "--line-number", "--with-filename", "--no-ignore", "--hidden",
         "--max-count", str(max_results), "-e", pattern, str(root),
@@ -151,8 +173,8 @@ async def _grep_with_ripgrep(
         cmd.append("-i")
     if glob_filter:
         cmd += ["--glob", glob_filter]
-    for skip in SKIP_DIRS:
-        cmd += ["--glob", f"!{skip}"]
+    for skip_dir in skip:
+        cmd += ["--glob", f"!{skip_dir}"]
     try:
         proc = await asyncio.create_subprocess_exec(
             *cmd,
@@ -207,7 +229,7 @@ def _grep_python_sync(args: dict, root: Path, ctx: ToolContext) -> str:
     flags = re.IGNORECASE if args["case_insensitive"] else 0
     regex = re.compile(args["pattern"], flags)
     lines_out: list[str] = []
-    for file in _iter_files(root, args.get("glob")):
+    for file in _iter_files(root, args.get("glob"), _effective_skip_dirs(ctx)):
         try:
             if file.stat().st_size > 2 * 1024 * 1024:
                 continue
@@ -234,11 +256,17 @@ async def _grep_python(args: dict, root: Path, ctx: ToolContext) -> str:
 
 async def _run_grep(args: dict, ctx: ToolContext) -> str:
     root = _resolve_root(ctx, args)
+    skip_dirs = _effective_skip_dirs(ctx)
     rg_ok, _reason = await _rg_available()
     if rg_ok:
         try:
             return await _grep_with_ripgrep(
-                root, args["pattern"], args.get("glob"), args["case_insensitive"], args["max_results"]
+                root,
+                args["pattern"],
+                args.get("glob"),
+                args["case_insensitive"],
+                args["max_results"],
+                skip_dirs,
             )
         except (RuntimeError, OSError):
             pass  # rg 失败（非法正则/执行错误/超时）回退纯 Python，错误走统一通道

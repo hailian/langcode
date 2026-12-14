@@ -96,7 +96,7 @@ class REPLApp:
         self.ctx = ToolContext(
             working_dir=self.working_dir,
             session_id=thread_id or uuid.uuid4().hex,
-            extra={"todo_store": []},
+            extra={"todo_store": [], "skip_dirs": list(config.search.skip_dirs)},
         )
         # bash 流式输出：长命令（npm install 等）执行期间实时推送输出行，
         # 而非等工具返回一次性显示（完成前完全不可见）
