@@ -234,7 +234,7 @@ def test_allow_rule_before_mode_defaults(registry):
 
 def test_param_rules_deny_by_path_prefix(registry):
     """参数级 deny：write_file 的 file_path 以 /etc/ 开头时拒绝。"""
-    from langcode.config.models import ParamRulesConfig, ParamRule
+    from langcode.config.models import ParamRule, ParamRulesConfig
 
     service = PermissionService(
         PermissionConfig(
@@ -252,7 +252,7 @@ def test_param_rules_deny_by_path_prefix(registry):
 
 def test_param_rules_deny_beats_yolo(registry):
     """参数级 deny 压过 yolo：任何模式不可绕过（与内容 deny 同等优先级）。"""
-    from langcode.config.models import ParamRulesConfig, ParamRule
+    from langcode.config.models import ParamRule, ParamRulesConfig
 
     service = PermissionService(
         PermissionConfig(
@@ -269,7 +269,7 @@ def test_param_rules_deny_beats_yolo(registry):
 
 def test_param_rules_allow_for_readonly_path(registry):
     """参数级 allow：所有工具读 /proc/* 免确认（read_file 的 file_path 前缀）。"""
-    from langcode.config.models import ParamRulesConfig, ParamRule
+    from langcode.config.models import ParamRule, ParamRulesConfig
 
     service = PermissionService(
         PermissionConfig(
@@ -291,7 +291,7 @@ def test_param_rules_allow_for_readonly_path(registry):
 
 def test_param_rules_miss_when_param_missing_or_nonstring(registry):
     """param 缺失或值非字符串时不命中——不能基于不存在的入参判定。"""
-    from langcode.config.models import ParamRulesConfig, ParamRule
+    from langcode.config.models import ParamRule, ParamRulesConfig
 
     service = PermissionService(
         PermissionConfig(
@@ -676,3 +676,58 @@ def test_confirm_falls_back_without_termios(monkeypatch):
         result = broker._confirm("允许执行？", default=False)
     assert result is True
     mock_ask.assert_called_once()  # 走了阻塞式 Confirm 降级路径
+
+
+def test_session_rules_ttl_expires(monkeypatch):
+    """会话规则 TTL：有限值时规则授予 N 秒后自动失效（不再命中）。"""
+    import time
+
+    from langcode.permission.service import SessionPermissionRules
+
+    fake_clock = [1000.0]
+    monkeypatch.setattr(time, "monotonic", lambda: fake_clock[0])
+
+    rules = SessionPermissionRules(ttl_seconds=60)
+    rules.grant("bash", {"command": "make test"})
+    assert rules.match("bash", {"command": "make test -j2"})  # 授予后立即生效
+    fake_clock[0] += 61  # 超过 60s TTL
+    assert not rules.match("bash", {"command": "make test -j2"})  # 过期不再命中
+    # list_entries 与判定口径一致：过期条目不展示
+    assert rules.list_entries() == []
+
+
+def test_session_rules_no_ttl_never_expires(monkeypatch):
+    """TTL=None（默认）：规则永不过期（兼容既有行为）。"""
+    import time
+
+    from langcode.permission.service import SessionPermissionRules
+
+    fake_clock = [1000.0]
+    monkeypatch.setattr(time, "monotonic", lambda: fake_clock[0])
+
+    rules = SessionPermissionRules(ttl_seconds=None)
+    rules.grant("bash", {"command": "make test"})
+    fake_clock[0] += 10_000  # 长时间后
+    assert rules.match("bash", {"command": "make test -j2"})
+
+
+def test_session_rules_ttl_from_config(registry, monkeypatch):
+    """session_rules_ttl_seconds 经 PermissionConfig 透传：过期后回落模式默认。"""
+    import time
+
+    fake_clock = [1000.0]
+    monkeypatch.setattr(time, "monotonic", lambda: fake_clock[0])
+
+    service = PermissionService(PermissionConfig(session_rules_ttl_seconds=60), mode="build")
+    service.session_rules.grant("bash", {"command": "make test"})
+    # 授予后：会话规则位次放行（build 默认是 ASK）
+    assert service.check(_spec_of(registry, "bash"), {"command": "make test"}).decision == (
+        PermissionDecision.ALLOW
+    )
+    fake_clock[0] += 61  # TTL 到期
+    # 过期后回落模式默认：build 下 bash 需确认
+    assert service.check(_spec_of(registry, "bash"), {"command": "make test"}).decision == (
+        PermissionDecision.ASK
+    )
+    # 过期条目不出现在 /permissions 展示口径中
+    assert service.session_rules.list_entries() == []

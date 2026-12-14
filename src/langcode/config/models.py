@@ -100,6 +100,10 @@ class PermissionConfig(StrictBaseModel):
     # 内容规则只能匹配单一主体参数（如 bash 的 command），写「write_file 的
     # file_path 以 /etc/ 开头时拒绝」这类规则需要参数级扩展
     param_rules: ParamRulesConfig = Field(default_factory=ParamRulesConfig)
+    # 会话级「总是允许」规则的过期时间（秒）：None = 永不过期（默认，
+    # 兼容既有行为）；设为有限值时规则在授予 N 秒后自动失效——长期会话
+    # 下规则累积放大授权的风险（安全敏感场景的推荐设置）
+    session_rules_ttl_seconds: int | None = Field(default=None, ge=1)
 
 
 class CompactionConfig(StrictBaseModel):

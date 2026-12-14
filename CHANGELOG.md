@@ -8,6 +8,7 @@
 ### Added
 
 - 参数级权限规则（`permission.param_rules`）：补内容规则的粒度缺口——内容规则（`bash:git *`）只能匹配单一主体参数，「write_file 的 file_path 以 /etc/ 开头时拒绝」这类按其他入参字段判定的诉求此前表达不了。`ParamRule`（tool/param/value/action）按入参值做前缀（尾随 `*`）或精确匹配，param 缺失或非字符串时不命中（不能基于不存在的值判定）；判定位次：deny 紧随内容 deny 之后（压过 yolo，与内容 deny 同等不可绕过），ask/allow 与内容规则同序位次（ask 在 allow 之前）。配置示例：`"param_rules": {"rules": [{"tool": "write_file", "param": "file_path", "value": "/etc/*", "action": "deny"}]}`（`config/models.py`、`permission/service.py`、`tests/test_permission.py`）。
+- 会话规则 TTL（`permission.session_rules_ttl_seconds`）：长期会话下「总是允许」规则永久累积放大授权的风险化解——配置有限值（秒）后规则在授予 N 秒自动失效（`match` 不再命中、`list_entries` 展示口径同步过滤过期条目）；默认 None 永不过期，兼容既有行为。授予时刻用 `time.monotonic()`（不受系统时间回拨影响），同模式重复批准保留首次授予时刻（TTL 从首次计起）（`config/models.py`、`permission/service.py`、`tests/test_permission.py`）。
 - 结构化日志：`langcode/logging.py`（零依赖标准库 logging 封装）——`setup_logging()` 从 CLI 入口初始化一次（幂等不覆盖已有 handler），支持 `langcode_LOG_LEVEL`（默认 WARNING，终端不刷屏）、`langcode_LOG_FILE`（落盘文件）、`langcode_LOG_FORMAT=json`（结构化行，方便日志聚合）；`get_logger()` 自动加 `langcode.` 前缀，审计日志走 `tool.audit`/`permission.audit` 命名空间——工具调用（scheduler 执行后）与权限判定（gate check 后）按 DEBUG 记录工具名/参数摘要/判定结果/session_id；排查线上问题时 `langcode_LOG_LEVEL=DEBUG` 即可开启全链路追溯（`logging.py`、`agent/scheduler.py`、`permission/pipeline.py`）。
 
 ### Fixed

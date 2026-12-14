@@ -43,24 +43,36 @@ class DecisionResult:
 class SessionPermissionRules:
     """会话级规则：用户选择"总是允许"后累积，会话生命周期内生效。
 
+    TTL：config.permission.session_rules_ttl_seconds 有限值时，规则在授予
+    N 秒后自动失效（长期会话下规则累积放大授权的风险化解；None=永不过期）。
     内部按工具名索引（dict[tool_name, list[pattern]]）：match 只扫当前
     工具的规则，不再遍历全部条目——此前线性扫 list，多次"总是允许"
     后条目累积，每条工具调用 O(n) 匹配。
     """
 
-    def __init__(self) -> None:
-        self._by_tool: dict[str, list[str]] = {}
+    def __init__(self, ttl_seconds: int | None = None) -> None:
+        # 按工具名索引：list[(pattern, 授予时刻)]，match 只扫当前工具的规则
+        self._by_tool: dict[str, list[tuple[str, float]]] = {}
+        self._ttl_seconds = ttl_seconds
 
     def grant(self, tool_name: str, args: dict[str, Any]) -> None:
         subject = subject_of(tool_name, args)
         pattern = f"{subject}*"
-        patterns = self._by_tool.setdefault(tool_name, [])
-        if pattern not in patterns:
-            patterns.append(pattern)
+        entries = self._by_tool.setdefault(tool_name, [])
+        if any(entry[0] == pattern for entry in entries):
+            return  # 同模式重复批准：保留首次授予时刻（TTL 从首次计起）
+        import time
+
+        entries.append((pattern, time.monotonic() if self._ttl_seconds is not None else 0.0))
 
     def match(self, tool_name: str, args: dict[str, Any]) -> bool:
         subject = subject_of(tool_name, args)
-        for pattern in self._by_tool.get(tool_name, []):
+        import time
+
+        now = time.monotonic() if self._ttl_seconds is not None else 0.0
+        for pattern, granted_at in self._by_tool.get(tool_name, []):
+            if self._ttl_seconds is not None and now - granted_at > self._ttl_seconds:
+                continue  # 已过期：TTL 到期后不再命中（保留条目供 /permissions 展示）
             if pattern.endswith("*") and subject.startswith(pattern[:-1]):
                 # 与配置规则同一防线：前缀之外拼 shell 操作符的命令不再放行
                 if not prefix_tail_has_shell_meta(subject[len(pattern) - 1:]):
@@ -71,7 +83,17 @@ class SessionPermissionRules:
         return False
 
     def list_entries(self) -> list[tuple[str, str]]:
-        return [(name, pattern) for name, patterns in self._by_tool.items() for pattern in patterns]
+        """列出未过期规则（tool, pattern）；过期规则过滤掉（展示口径与判定一致）。"""
+        import time
+
+        now = time.monotonic() if self._ttl_seconds is not None else 0.0
+        entries: list[tuple[str, str]] = []
+        for tool_name, rules in self._by_tool.items():
+            for pattern, granted_at in rules:
+                if self._ttl_seconds is not None and now - granted_at > self._ttl_seconds:
+                    continue
+                entries.append((tool_name, pattern))
+        return entries
 
 
 class PermissionService:
@@ -84,7 +106,9 @@ class PermissionService:
         config = config or PermissionConfig()
         self.mode = mode
         self.rules = PermissionRules(config.allow, config.ask, config.deny)
-        self.session_rules = session_rules or SessionPermissionRules()
+        self.session_rules = session_rules or SessionPermissionRules(
+            ttl_seconds=config.session_rules_ttl_seconds
+        )
         self.critical_bash_patterns = list(config.critical_bash_patterns)
         self.param_rules = config.param_rules
 
