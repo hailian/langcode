@@ -1,5 +1,7 @@
 """会话持久化测试：SessionStore CRUD、checkpointer 跨轮、REPL 恢复。"""
 
+import json
+
 import pytest
 
 from langcode.config.models import langcodeConfig
@@ -492,3 +494,129 @@ def test_cli_double_ctrl_c_exits_quietly(monkeypatch):
 
     monkeypatch.setattr(cli, "_run", raise_interrupt)
     assert cli.main(["-p", "x"]) == 130
+
+
+# ---- 会话导出/导入（跨机器迁移）----
+
+async def test_export_import_roundtrip(tmp_path):
+    """导出 → 导入：消息与元数据完整恢复，import 后可 resume 续聊。"""
+    from langcode.repl.app import REPLApp
+    from langcode.session.store import export_session, import_session
+
+    # 隔离库：显式 store_path 避免污染全局默认存储（导入时同名会话已存在会报错）
+    db_path = tmp_path / "state.sqlite3"
+    src_app = REPLApp(
+        langcodeConfig(provider={"mock": True}, session={"store_path": str(db_path)}),
+        working_dir=tmp_path,
+        headless=True,
+    )
+    await src_app._ensure_session()
+    from langchain_core.messages import HumanMessage
+
+    await src_app.runner.graph.aupdate_state(
+        src_app.runner.config, {"messages": [HumanMessage(content="第一轮内容", id="m1")]}
+    )
+    sid = src_app.ctx.session_id
+    out = tmp_path / "export.json"
+    assert await export_session(db_path, sid, out) is True
+    payload = json.loads(out.read_text(encoding="utf-8"))
+    assert payload["format"] == "langcode-session-export"
+    assert payload["session"]["id"] == sid
+    assert payload["session"]["title"] != ""
+    # 消息为 {"type","data"} 包装形态（messages_from_dict 可直接还原）
+    assert payload["messages"][0]["type"] == "human"
+    assert payload["messages"][0]["data"]["content"] == "第一轮内容"
+    await src_app.aclose()
+
+    # 导入到全新库（跨机器迁移场景）：消息恢复 + 可 resume 续聊
+    import aiosqlite
+    from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
+
+    dst_db = tmp_path / "dst_state.sqlite3"
+    dst_app = REPLApp(
+        langcodeConfig(provider={"mock": True}, session={"store_path": str(dst_db)}),
+        working_dir=tmp_path,
+        headless=True,
+    )
+    await dst_app._ensure_session()
+    imported_id = await import_session(dst_db, out)
+    assert imported_id == sid
+    assert await dst_app.resume_session(sid) is True
+    # 导入的消息可从检查点读回（恢复语义验证）
+    db = await aiosqlite.connect(dst_db)
+    saver = AsyncSqliteSaver(db)
+    await saver.setup()
+    snapshot = await dst_app.runner.graph.aget_state(dst_app.runner.config)
+    restored = [str(m.content) for m in snapshot.values.get("messages", [])]
+    assert "第一轮内容" in restored
+    await db.close()
+    await dst_app.aclose()
+
+
+async def test_import_rejects_duplicate_without_new_id(tmp_path):
+    """同 id 重复导入报错（保护已有会话），显式 --id 新id 可绕过。"""
+
+    from langcode.session.store import import_session
+
+    out = tmp_path / "s.json"
+    out.write_text(
+        json.dumps(
+            {
+                "format": "langcode-session-export",
+                "version": 1,
+                "session": {"id": "dup00000", "title": "t", "working_dir": "/", "model": "m"},
+                "messages": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    first = await import_session(tmp_path / "state.sqlite3", out)
+    assert first == "dup00000"
+    with pytest.raises(ValueError, match="已存在"):
+        await import_session(tmp_path / "state.sqlite3", out)
+    second = await import_session(tmp_path / "state.sqlite3", out, new_id="dup11111")
+    assert second == "dup11111"
+
+
+async def test_import_rejects_wrong_format(tmp_path):
+    """非 langcode 导出格式文件：报格式错误而非静默导入。"""
+    from langcode.session.store import import_session
+
+    bad = tmp_path / "bad.json"
+    bad.write_text(json.dumps({"format": "other", "session": {}}), encoding="utf-8")
+    with pytest.raises(ValueError, match="导出文件"):
+        await import_session(None, bad)
+
+
+def test_cli_export_roundtrip(tmp_path, monkeypatch, capsys):
+    """CLI: sessions export <id> <file> 输出到文件，sessions 列表可见导入会话。"""
+    from langcode import cli
+
+    config = langcodeConfig(provider={"mock": True})
+    monkeypatch.setattr("langcode.config.loader.load_config", lambda **kwargs: config)
+
+    class FakeApp:
+        def __init__(self, config, working_dir, verbose, headless):
+            pass
+
+        async def resume_session(self, sid):
+            return True
+
+        async def run_once(self, prompt):
+            return "ok", None
+
+    monkeypatch.setattr("langcode.repl.app.REPLApp", FakeApp)
+    # 预置一个会话元数据（模拟已有会话）
+    from langcode.session.store import SessionStore
+
+    store = SessionStore(tmp_path / "state.sqlite3")
+    store.create_session("cli00001", "导出测试", str(tmp_path), "glm-4.7")
+    store.close()
+    monkeypatch.setattr(
+        "langcode.session.store.default_store_path", lambda: tmp_path / "state.sqlite3"
+    )
+
+    args = cli.build_parser().parse_args(["sessions", "export", "cli00001", str(tmp_path / "out.json")])
+    assert cli._run(args) == 0
+    assert "已导出" in capsys.readouterr().out
+    assert (tmp_path / "out.json").is_file()

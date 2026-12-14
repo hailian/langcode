@@ -107,6 +107,50 @@ def _run(args: argparse.Namespace) -> int:
         # 自定义存储时 CLI 列表/删除与 REPL 操作同一套库
         meta_path = Path(config.session.store_path) if config.session.store_path else None
         store = SessionStore(meta_path)
+        # sessions export <id 前缀> <文件>：导出会话为可移植 JSON（元数据+消息）
+        if args.extra_args and args.extra_args[0] in ("export", "dump"):
+            if len(args.extra_args) < 3:
+                print("错误: 用法 langcode sessions export <id 前缀> <输出文件>", file=sys.stderr)
+                return 2
+            from langcode.session.store import export_session
+
+            record = store.get(args.extra_args[1]) or store.find(args.extra_args[1])
+            if record is None:
+                print(f"未找到会话（前缀不唯一或不存在）: {args.extra_args[1]}", file=sys.stderr)
+                return 2
+            ok = asyncio.run(export_session(meta_path, record.id, Path(args.extra_args[2])))
+            if not ok:
+                print(f"导出失败: 会话 {record.id[:8]} 无检查点数据", file=sys.stderr)
+                return 1
+            print(f"已导出会话 {record.id[:8]}: {args.extra_args[2]}")
+            return 0
+        # sessions import <文件> [--id 新id]：从导出 JSON 恢复会话
+        if args.extra_args and args.extra_args[0] in ("import", "restore"):
+            if len(args.extra_args) < 2:
+                print("错误: 用法 langcode sessions import <文件> [--id 新id]", file=sys.stderr)
+                return 2
+            from langcode.session.store import import_session
+
+            rest = args.extra_args[1:]
+            new_id = None
+            if "--id" in rest:
+                idx = rest.index("--id")
+                if idx + 1 >= len(rest):
+                    print("错误: --id 后需要指定新会话 id", file=sys.stderr)
+                    return 2
+                new_id = rest[idx + 1]
+                rest = rest[:idx] + rest[idx + 2 :]
+            # rest 应只剩一个位置参数（文件路径）；多余参数显式报错不静默
+            if len(rest) != 1:
+                print(f"错误: 用法 langcode sessions import <文件> [--id 新id]（无效参数: {', '.join(rest)}）", file=sys.stderr)
+                return 2
+            try:
+                session_id = asyncio.run(import_session(meta_path, Path(rest[0]), new_id))
+            except ValueError as exc:
+                print(f"错误: {exc}", file=sys.stderr)
+                return 2
+            print(f"已导入会话 {session_id[:8]}")
+            return 0
         # sessions rm <id 前缀>：删除会话（检查点数据 + 元数据）
         if args.extra_args and args.extra_args[0] in ("rm", "delete"):
             if len(args.extra_args) < 2:

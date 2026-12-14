@@ -11,10 +11,13 @@ from __future__ import annotations
 
 import asyncio
 import datetime
+import json
 import sqlite3
 import threading
 from dataclasses import dataclass
 from pathlib import Path
+
+from typing_extensions import TypedDict
 
 
 @dataclass
@@ -192,3 +195,144 @@ async def delete_thread_data(db_path: Path | None, thread_id: str) -> bool:
     finally:
         await db.close()
     return True
+
+
+async def _read_thread_messages(db_path: Path | None, session_id: str) -> list[dict] | None:
+    """读取某 thread 的检查点消息（编译图 aget_state，与 /compact 同口径）。
+
+    返回 None 表示会话不存在或库文件缺失（无检查点的 thread 返回空列表）。
+    """
+    import aiosqlite
+    from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
+    from langgraph.graph import END, START, StateGraph
+
+    path = Path(db_path) if db_path else default_store_path()
+    if not path.is_file():
+        return None
+    db = await aiosqlite.connect(path)
+    try:
+        saver = AsyncSqliteSaver(db)
+        await saver.setup()
+
+        class _MessagesState(TypedDict):
+            messages: list
+
+        graph = StateGraph(_MessagesState)
+        graph.add_node("pass", lambda s: s)
+        graph.add_edge(START, "pass")
+        graph.add_edge("pass", END)
+        compiled = graph.compile(checkpointer=saver)
+        snapshot = await compiled.aget_state({"configurable": {"thread_id": session_id}})
+        messages = snapshot.values.get("messages", []) if snapshot else []
+        # messages_to_dict 产出 messages_from_dict 可还原的 {"type","data"} 形态
+        from langchain_core.messages import messages_to_dict
+
+        return messages_to_dict(messages)
+    finally:
+        await db.close()
+
+
+async def _write_thread_messages(db_path: Path | None, session_id: str, messages: list) -> None:
+    """写入某 thread 的检查点消息（编译图 aupdate_state，与 /compact 同口径）。
+
+    先删旧 thread 数据（同 id 重复导入不叠加），再整体写入导出消息。
+    """
+    import aiosqlite
+    from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
+    from langgraph.graph import END, START, StateGraph
+
+    path = Path(db_path) if db_path else default_store_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    db = await aiosqlite.connect(path)
+    try:
+        saver = AsyncSqliteSaver(db)
+        await saver.setup()
+        if hasattr(saver, "adelete_thread"):
+            await saver.adelete_thread(session_id)
+
+        class _MessagesState(TypedDict):
+            messages: list
+
+        graph = StateGraph(_MessagesState)
+        graph.add_node("pass", lambda s: s)
+        graph.add_edge(START, "pass")
+        graph.add_edge("pass", END)
+        compiled = graph.compile(checkpointer=saver)
+        await compiled.aupdate_state(
+            {"configurable": {"thread_id": session_id}}, {"messages": messages}
+        )
+    finally:
+        await db.close()
+
+
+async def export_session(
+    db_path: Path | None,
+    session_id: str,
+    out_path: Path,
+) -> bool:
+    """导出会话为可移植 JSON：元数据 + 检查点消息。
+
+    消息经编译图的 aget_state 读取（/compact 同一口径），按 LangGraph
+    标准序列化形态 model_dump 落盘，导入侧用 messages_from_dict 还原
+    ——跨机器迁移会话无需操作数据库。返回 False 表示会话不存在。
+    """
+    messages = await _read_thread_messages(db_path, session_id)
+    if messages is None:
+        return False
+    path = Path(db_path) if db_path else default_store_path()
+    record = await asyncio.to_thread(SessionStore(path).get, session_id) if path.is_file() else None
+    if record is None:
+        return False
+    payload = {
+        "format": "langcode-session-export",
+        "version": 1,
+        "session": {
+            "id": record.id,
+            "title": record.title,
+            "working_dir": record.working_dir,
+            "model": record.model,
+            "created_at": record.created_at,
+            "updated_at": record.updated_at,
+        },
+        "messages": messages,
+    }
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    return True
+
+
+async def import_session(
+    db_path: Path | None,
+    in_path: Path,
+    new_id: str | None = None,
+) -> str:
+    """从导出 JSON 恢复会话：注册元数据 + 重建检查点消息。
+
+    new_id 缺省时沿用导出时的 id（同库导入时若已存在则报错，显式传
+    新 id 可避免）。返回实际写入的会话 id。
+    """
+    from langchain_core.messages import messages_from_dict
+
+    payload = json.loads(in_path.read_text(encoding="utf-8"))
+    if payload.get("format") != "langcode-session-export":
+        raise ValueError(f"不是 langcode 会话导出文件（format={payload.get('format')!r}）: {in_path}")
+    session = payload["session"]
+    session_id = new_id or session["id"]
+    path = Path(db_path) if db_path else default_store_path()
+    store = SessionStore(path)
+    # 同步方法在事件循环内调用会触发运行守卫：get/create 均经 to_thread
+    existing = await asyncio.to_thread(store.get, session_id)
+    if existing is not None and new_id is None:
+        raise ValueError(f"会话已存在: {session_id}（传 new_id 指定新 id 避免覆盖）")
+
+    messages = messages_from_dict(payload["messages"])
+    await _write_thread_messages(db_path, session_id, messages)
+
+    await asyncio.to_thread(
+        store.create_session,
+        session_id,
+        session["title"],
+        session["working_dir"],
+        session["model"],
+    )
+    return session_id
