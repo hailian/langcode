@@ -16,7 +16,7 @@ from langchain_core.messages import (
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 
-from langcode.agent.prompts import build_system_prompt
+from langcode.agent.prompts import build_system_prompt, load_project_instructions
 from langcode.agent.scheduler import execute_tool_calls
 from langcode.agent.state import AgentState
 from langcode.tools.base import ToolContext, ToolOutcome
@@ -70,12 +70,15 @@ def build_agent_graph(
     # 系统提示词在图构建时组装一次：依赖项（工作目录/模型名/agent/skill 目录）
     # 全部在构建期固定，call_model 每轮重新组装是纯浪费（长任务数百轮
     # 每轮重复拼接 + 读 .git/HEAD）。日期跨天才变，会话内忽略。
+    # 项目指令（AGENTS.md）同样构建期加载一次：会话内项目指令不变；
+    # /reload 或子代理 profile 变更会重建图，自然拿到最新内容。
     system_content = build_system_prompt(
         ctx.working_dir,
         getattr(model, "model_name", "unknown"),
         system_prefix=system_prefix,
         agent_catalog=agent_catalog,
         skill_catalog=skill_catalog,
+        project_instructions=load_project_instructions(ctx.working_dir),
     )
 
     # 增量 token 计数器：call_model 每轮只算新增消息的估算，替代全量遍历

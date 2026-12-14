@@ -7,6 +7,7 @@
 
 ### Added
 
+- 项目指令注入（AGENTS.md）：系统提示词新增「项目指令」段，构建图时加载项目根目录 `AGENTS.md`（缺失/空白不注入空段；超 20000 字符截断并提示原始字符数，与工具输出截断同口径），声明「覆盖默认行为、必须严格遵循、仅当与当前任务无关时忽略」；注入 system 角色（compact 逻辑要求 messages[0] 为 SystemMessage），同时保留「这是项目提供的上下文」语义（`agent/prompts.py`、`agent/graph.py`）。
 - 回合开始模式横幅：每轮对话开始时 renderer.info 显示「回合开始 · 模式 {mode}」，模式取实时值——`PermissionGate` 捕获 service 引用 + `check` 实时读 `self.mode`，回合进行中切换模式对同轮后续工具判定立即生效（`repl/app.py`）。
 - 上下文使用量显示：每轮成功对话后渲染 dim 行「上下文已使用 X / Y tokens」——X 取回合末消息 token 估算（复用 `count_message_tokens`/`IncrementalTokenCounter` 口径，消息扫描经 `asyncio.to_thread`），Y=`config.compaction.context_window_tokens`（默认 1M）；压缩阈值口径与 auto compact 一致（`repl/app.py`）。
 - 输入队列 `/queue`：回合计中 Esc 监听捕获的用户按键入 `_input_queue`（按 `\n`/`\r` 切行、残行缓冲），回合结束后自动依次执行（不等回车）；新增 `/queue`（列序号队列项）与 `/queue clear`（清空）命令。回合进行中的「立即执行」唯一通道是 Esc 打断当前回合（prompt_toolkit 未激活、watcher 是唯一输入面），最小实现按「回合结束自动注入 + 命令取消」落地（`repl/app.py`、`repl/commands.py`）。
