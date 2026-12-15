@@ -1098,3 +1098,58 @@ def test_variables_declaration_only_affects_render():
     from langcode.workflow.engine import render_template
 
     assert render_template("报告 {scan}", {"scan": "x", "unused": "y"}) == "报告 x"
+
+
+async def test_on_error_step_not_reexecuted_by_main_loop(engine_env):
+    """回归：on_error 路由执行的兜底步骤不被主循环重复执行覆盖。
+
+    真实场景（E2E 验证发现）：build2 失败路由到 fallback 后，主循环
+    走到 fallback 步骤时再次执行并覆盖兜底结果——兜底 prompt 注入的
+    {_error}/{_failed_step} 丢失。修复：on_error_consumed 集合跳过。
+    用调用计数锁定：fallback 的模型只被调用一次。
+    """
+    config, registry, profiles, tmp_path, ctx = engine_env
+
+    agents_dir = tmp_path / ".langcode" / "agents"
+    agents_dir.mkdir(parents=True, exist_ok=True)
+    (agents_dir / "broken.md").write_text("---\nname: broken\ndescription: 坏模型\n---\n", encoding="utf-8")
+    (agents_dir / "recovery.md").write_text("---\nname: recovery\ndescription: 兜底\n---\n", encoding="utf-8")
+    profiles = discover_agents(tmp_path)
+
+    call_log: list[str] = []
+
+    class FailingModel(MockModel):
+        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+            raise RuntimeError("持续崩溃")
+        def _stream(self, messages, stop=None, run_manager=None, **kwargs):
+            raise RuntimeError("持续崩溃")
+            yield  # pragma: no cover
+
+    class LoggingRecovery(MockModel):
+        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+            call_log.append(messages[-1].content if messages else "")
+            from langchain_core.messages import AIMessage
+            from langchain_core.outputs import ChatGeneration, ChatResult
+
+            return ChatResult(generations=[ChatGeneration(message=AIMessage(content="兜底结果"))])
+
+    def model_factory(profile):
+        if profile.name == "broken":
+            return FailingModel.from_steps([])
+        if profile.name == "recovery":
+            return LoggingRecovery.from_steps([])
+        return MockModel.reply("ok")
+
+    engine = WorkflowEngine(config, registry, profiles, tmp_path, model_factory=model_factory)
+    wf = WorkflowDef.model_validate(
+        _wf_dict([
+            {"id": "risky", "type": "agent", "agent": "broken", "prompt": "高风险", "on_error": "recovery"},
+            {"id": "recovery", "type": "agent", "agent": "recovery", "prompt": "从 {_error} 恢复"},
+        ])
+    )
+    result = await engine.run(wf, {}, ctx)
+    # 兜底步骤只执行一次（主循环不再重复）
+    assert len(call_log) == 1, f"recovery 应只执行一次，实际 {len(call_log)} 次"
+    assert "RuntimeError" in call_log[0], "兜底 prompt 应含 {_error} 注入"
+    assert "兜底结果" in result.get("recovery")
+    assert "recovery" in result.skipped, "被 on_error 消费的步骤标记 skipped"

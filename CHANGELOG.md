@@ -23,6 +23,7 @@
 
 ### Fixed
 
+- workflow `on_error` 路由的兜底步骤被主循环重复执行覆盖（E2E 验证发现）：步骤失败路由到 `on_error` 兜底步骤后，主循环走到该兜底步骤时再次执行并覆盖兜底结果——兜底 prompt 注入的 `{_error}`/`{_failed_step}` 丢失（第一次路由执行的注入结果被第二次无变量调用的结果覆盖）。修复：`on_error_consumed` 集合记录被路由消费的步骤，主循环跳过（与 `when`/`else` 的 `else_consumed` 同口径）。回归测试锁定兜底步骤只执行一次（调用计数）（`workflow/engine.py`、`tests/test_workflow.py`）。
 - `-p` 单轮模式错误信息区分：`run_once` 返回值从 `str | None` 改为 `(最终文本, 错误信息)`——`process_input` 捕获的回合异常存于 `_last_error`（每轮入口重置防串台），`-p` 失败时错误信息输出到 stderr 并以退出码 1 退出，不再统一呈现「失败」而无法区分「LLM 网络错误」与「hook 阻断」等不同原因（`repl/app.py`、`cli.py`，既有 FakeApp 调用方测试同步适配）。
 
 ### Changed

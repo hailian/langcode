@@ -281,6 +281,8 @@ class WorkflowEngine:
         steps_in_order = sorted(workflow.steps, key=lambda s: order_index[s.id])
         # else 路由已消费的步骤 id（when 为真时 else_step 不执行，避免重复）
         else_consumed: set[str] = set()
+        # on_error 路由已执行的兜底步骤 id（避免主循环重复执行覆盖兜底结果）
+        on_error_consumed: set[str] = set()
         for step in steps_in_order:
             # 条件分支（when）：表达式求值为假时跳过本步骤，路由到 else_step
             if step.when:
@@ -305,6 +307,11 @@ class WorkflowEngine:
             if step.id in else_consumed:
                 result.skipped.append(step.id)
                 await self._emit("step_skip", {"step": step.id, "reason": "when 为真，else 分支不执行"})
+                continue
+            # on_error 路由已执行的兜底步骤不再独立执行（兜底结果不被覆盖）
+            if step.id in on_error_consumed:
+                result.skipped.append(step.id)
+                await self._emit("step_skip", {"step": step.id, "reason": "已被 on_error 路由执行"})
                 continue
             # 条件跳过
             if step.skip_if_empty and not result.get(step.skip_if_empty):
@@ -424,6 +431,7 @@ class WorkflowEngine:
                         if on_error_step.type == "command":
                             step_output = strip_exit_code(step_output)
                         result.outputs[on_error_step.id] = step_output
+                        on_error_consumed.add(on_error_step.id)  # 主循环走到它时跳过（兜底结果不覆盖）
                         if on_error_step.type == "agent":
                             result.final_report = step_output
                         await self._emit("step_done", {"step": on_error_step.id, "output": step_output})
