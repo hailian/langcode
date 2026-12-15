@@ -961,3 +961,68 @@ async def test_loop_max_iterations_truncates(engine_env):
     assert "迭代 3" in out
     assert "迭代 4" not in out
     assert "超过上限" in out
+
+
+# ---- 错误路由（on_error）----
+
+async def test_on_error_routes_on_failure(engine_env):
+    """步骤执行失败时路由到 on_error_step 兜底。"""
+    config, registry, profiles, tmp_path, ctx = engine_env
+
+    # 创建 broken 和 recovery 的 agent profile
+    agents_dir = tmp_path / ".langcode" / "agents"
+    agents_dir.mkdir(parents=True, exist_ok=True)
+    (agents_dir / "broken.md").write_text("---\nname: broken\ndescription: 持续失败的模型\n---\n", encoding="utf-8")
+    (agents_dir / "recovery.md").write_text("---\nname: recovery\ndescription: 兜底修复\n---\n", encoding="utf-8")
+    profiles = discover_agents(tmp_path)
+
+    def model_factory(profile):
+        if profile.name == "broken":
+            class FailingModel(MockModel):
+                def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+                    raise RuntimeError("子代理持续崩溃")
+                def _stream(self, messages, stop=None, run_manager=None, **kwargs):
+                    raise RuntimeError("子代理持续崩溃")
+                    yield  # pragma: no cover
+            return FailingModel.from_steps([])
+        return MockModel.reply("兜底修复完成")
+
+    engine = WorkflowEngine(config, registry, profiles, tmp_path, model_factory=model_factory)
+    wf = WorkflowDef.model_validate(
+        _wf_dict([
+            {"id": "init", "type": "agent", "agent": "explore", "prompt": "初始化"},
+            {"id": "risky", "type": "agent", "agent": "broken", "prompt": "高风险操作", "on_error": "recovery"},
+            {"id": "recovery", "type": "agent", "agent": "recovery", "prompt": "从 {_error} 中恢复"},
+        ])
+    )
+    result = await engine.run(wf, {}, ctx)
+    # risky 失败 → 路由到 recovery
+    assert "recovery" in result.outputs
+    assert "兜底修复完成" in result.get("recovery")
+    # risky 产出错误文本（下游步骤可见失败原因）
+    assert "错误" in result.get("risky") or "路由" in result.get("risky")
+
+
+async def test_no_on_error_produces_error_text(engine_env):
+    """无 on_error 时，步骤失败产出错误文本（既有行为不变）。"""
+    config, registry, profiles, tmp_path, ctx = engine_env
+
+    call_count = 0
+
+    def model_factory(profile):
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            return MockModel.reply("初始")
+        raise RuntimeError("失败")
+
+    engine = WorkflowEngine(config, registry, profiles, tmp_path, model_factory=model_factory)
+    wf = WorkflowDef.model_validate(
+        _wf_dict([
+            {"id": "init", "type": "agent", "agent": "explore", "prompt": "初始化"},
+            {"id": "risky", "type": "agent", "prompt": "高风险操作", "step_retries": 0},
+        ])
+    )
+    result = await engine.run(wf, {}, ctx)
+    # 无 on_error → 错误文本作为输出
+    assert "错误" in result.get("risky")

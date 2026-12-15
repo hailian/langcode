@@ -80,6 +80,10 @@ class WorkflowStep(pydantic.BaseModel):
     loop: str | None = None
     # loop 最大迭代次数（防失控）：超出截断并提示
     max_iterations: int = pydantic.Field(default=50, ge=1, le=500)
+    # 错误路由（on_error）：本步骤执行抛异常时路由到此步骤（兜底路径），
+    # 而非产出错误文本继续。与 else_step（when 语义路由）互补——
+    # else 处理条件分支，on_error 处理执行失败
+    on_error: str | None = None
 
 
 class WorkflowDef(pydantic.BaseModel):

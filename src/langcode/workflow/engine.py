@@ -386,9 +386,34 @@ class WorkflowEngine:
             else:
                 local_values = build_interp_values(values, result.outputs)
                 task = render_template(template, local_values)
+                # 错误路由：执行抛异常时路由到 on_error_step（兜底路径）
+                on_error_step = None
+                if step.on_error:
+                    on_error_step = next((s for s in steps_in_order if s.id == step.on_error), None)
                 try:
                     step_output = await self._execute_with_retry(step, task, parent_ctx)
-                except Exception as exc:  # noqa: BLE001 —— 重试耗尽后转错误文本，下游步骤拿到的就是错误信息
+                except Exception as exc:
+                    if on_error_step and on_error_step.id not in result.outputs:
+                        # 路由到 on_error 步骤（兜底路径产出结果），本步骤标记为失败但不产出错误文本
+                        await self._emit("step_error", {"step": step.id, "message": f"路由到 on_error: {type(exc).__name__}: {exc}"})
+                        result.outputs[step.id] = f"错误: {type(exc).__name__}: {exc}（已路由到 {on_error_step.id}）"
+                        result.skipped.append(step.id)  # 标记原步骤为 skipped（被 on_error 替代）
+                        # 执行 on_error 步骤
+                        err_template = on_error_step.prompt if on_error_step.type == "agent" else on_error_step.command
+                        err_values = build_interp_values(values, {**result.outputs, "_error": f"{type(exc).__name__}: {exc}", "_failed_step": step.id})
+                        err_task = render_template(err_template, err_values)
+                        try:
+                            step_output = await self._execute_with_retry(on_error_step, err_task, parent_ctx)
+                        except Exception as exc2:
+                            step_output = f"错误: on_error 步骤 {on_error_step.id} 也失败: {type(exc2).__name__}: {exc2}"
+                        if on_error_step.type == "command":
+                            step_output = strip_exit_code(step_output)
+                        result.outputs[on_error_step.id] = step_output
+                        if on_error_step.type == "agent":
+                            result.final_report = step_output
+                        await self._emit("step_done", {"step": on_error_step.id, "output": step_output})
+                        await self._emit("step_error", {"step": step.id, "message": f"已被 on_error 步骤 {on_error_step.id} 替代"})
+                        continue
                     step_output = f"错误: 步骤 {step.id} 执行失败（已重试 {self.config.workflow.step_retries} 次）: {type(exc).__name__}: {exc}"
             if step.type == "command":
                 step_output = strip_exit_code(step_output)
