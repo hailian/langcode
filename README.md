@@ -116,6 +116,49 @@ steps:
 output_file: report.md
 ```
 
+编排能力（条件分支 / 顺序循环 / 错误路由 / 派生变量）：
+
+```yaml
+name: gated-fix
+steps:
+  - id: scan
+    type: agent
+    agent: explore
+    prompt: "扫描 {target}"
+  # 条件分支：scan 输出含 CRITICAL 时执行 repair，否则路由到 notify
+  - id: repair
+    type: agent
+    prompt: "修复 {scan}"
+    when: "scan contains 'CRITICAL'"
+    else_step: notify
+  - id: notify
+    type: agent
+    prompt: "无需修复：{scan}"
+  # 顺序循环：逐项修复（{item} 当前项、{accumulated} 前序累积），
+  # 区别于 parallel_for 的并行 fan-out
+  - id: fix-all
+    type: agent
+    prompt: "修复 {item}，已处理: {accumulated}"
+    loop: scan
+    max_iterations: 20
+  # 错误路由：build 失败时走 fallback（{_error} 为失败异常文本）
+  - id: build
+    type: command
+    command: "make build"
+    on_error: fallback
+  - id: fallback
+    type: agent
+    prompt: "构建失败（{_error}），记录并人工介入"
+variables:
+  # 派生变量：从步骤输出计算，步骤 prompt 可引用 {var_name}
+  build_status: "{build} 的结果摘要"
+```
+
+- **条件分支** `when`：表达式（前序输出引用 + `contains`/`eq`/`ne`/`gt`/`lt`/`startswith`/`endswith`/`len_gt`/`len_lt` 九个比较运算符 + `and`/`or`/`not` 组合）为真时执行本步骤，否则路由到 `else_step`（if/else 语义）
+- **顺序循环** `loop`：逐项顺序执行（有状态迭代），引用 `{item}` 与 `{accumulated}`；`max_iterations` 防失控
+- **错误路由** `on_error`：步骤失败（重试耗尽）时路由到兜底步骤（`{_error}`/`{_failed_step}` 可引用），流程继续不终止
+- **派生变量** `variables`：模板表达式派生中间值，每步执行前从已完成步骤输出计算注入模板上下文
+
 ```bash
 .venv/bin/langcode workflow code-review target=src/
 ```

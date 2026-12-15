@@ -7,6 +7,7 @@
 
 ### Added
 
+- workflow 编排能力四件套（README「Workflow」一节同步示例）：条件分支（`when`/`else_step`，if/else 语义）、顺序循环（`loop`/`{accumulated}`，有状态迭代）、错误路由（`on_error`，兜底路径）、派生变量（`variables` 段，跨步骤中间值）。README 编排示例自洽（引用步骤均已声明，可直接加载）（`README.md`）。
 - workflow 派生变量（`variables`）：步骤 prompt 引用步骤输出只能传原文，变量是跨步骤传递结构化中间值的通道。`variables` 段声明派生变量（名称 → 模板表达式），引擎在每步执行前从已完成步骤输出渲染变量值，注入模板上下文——未声明的引用保持原样（既有语义），引用了变量的步骤正常渲染。变量之间按声明序计算（前声明的可被后声明引用）；引用步骤未产出时变量值为空串不阻塞流程。适用场景：复用同一计算避免模板重复、传递变换后的值（如截取/计数摘要）（`workflow/schema.py`、`workflow/engine.py`、`tests/test_workflow.py`）。
 - workflow 错误路由（`on_error`）：步骤执行失败（重试耗尽后异常穿透）时路由到 `on_error` 声明的兜底步骤，而非产出错误文本继续——与 `else_step`（when 条件路由）互补：else 处理条件分支，on_error 处理执行失败。路由时原步骤产出「错误: …（已路由到 X）」文本供下游诊断，兜底步骤可引用 `{_error}`（失败异常文本）与 `{_failed_step}`（失败步骤 id）；兜底步骤自身失败则产出双层错误文本（`on_error 步骤 X 也失败`），流程继续不终止。加载期校验 on_error 引用存在（复用 output_step 同通道）（`workflow/schema.py`、`workflow/engine.py`、`tests/test_workflow.py`）。
 - workflow 顺序循环（`loop`）：提取 ZCode 动态工作流设计中的循环编排原语。`loop` 引用前序步骤输出按非空行拆分，逐项**顺序**执行（区别于 `parallel_for` 的并行 fan-out）；每次迭代可引用 `{item}`（当前项）与 `{accumulated}`（前序迭代累积结果，换行拼接）——适用有状态迭代（逐文件修复并累积进度）、需要顺序依赖的批处理。`max_iterations`（默认 50，上限 500）防失控，超出截断并提示；进度经 `step_progress` 事件实时推送 UI（`workflow/schema.py`、`workflow/engine.py`、`tests/test_workflow.py`）。
