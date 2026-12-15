@@ -149,3 +149,22 @@ def test_readme_claimed_capabilities_exist():
     assert hasattr(wf_engine.WorkflowEngine, "run"), "workflow 引擎 run 能力漂移"
     # topological_order 是 WorkflowDef 的方法（schema.py），能力表声称拓扑排序成立
     assert callable(WorkflowDef.topological_order), "depends_on 拓扑排序能力漂移"
+
+
+def test_readme_workflow_orchestration_fields_exist():
+    """README「编排能力」示例声明的字段在 WorkflowStep/WorkflowDef 中存在（防漂移）。"""
+    from langcode.workflow.schema import WorkflowDef, WorkflowStep
+
+    step_fields = set(WorkflowStep.model_fields.keys())
+    # README 编排示例：条件分支（when/else_step）、循环（loop/max_iterations）、
+    # 错误路由（on_error）
+    assert {"when", "else_step", "loop", "max_iterations", "on_error"} <= step_fields, (
+        f"README 编排示例字段漂移: {sorted(step_fields)}"
+    )
+    # 派生变量段：WorkflowDef.variables
+    def_fields = set(WorkflowDef.model_fields.keys())
+    assert "variables" in def_fields, "README 派生变量段漂移（WorkflowDef.variables 不存在）"
+    # 条件表达式求值器存在且 README 声称的运算符可用
+    from langcode.workflow.conditions import evaluate_when
+
+    assert evaluate_when("scan contains 'CRITICAL' or not (scan eq 'CLEAN')", {"scan": "CRITICAL: x"}) is True
