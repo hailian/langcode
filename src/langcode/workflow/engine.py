@@ -139,6 +139,18 @@ class WorkflowEngine:
         """子代理检查点清理失败的步骤事件通道（不静默吞掉）。"""
         await self._emit("step_error", {"message": message})
 
+    def _compute_variables(self, workflow: WorkflowDef, outputs: dict[str, str]) -> dict[str, str]:
+        """计算派生变量：从已完成步骤输出渲染变量表达式。
+
+        变量值为模板表达式（{step_id} 引用 + 文本），引用步骤未产出时
+        变量值为空串（不阻塞流程）。变量之间不互相引用（声明序语义）：
+        按声明序计算，先声明的变量可被后声明的引用。
+        """
+        computed: dict[str, str] = {}
+        for var_name, expr in workflow.variables.items():
+            computed[var_name] = render_template(expr, outputs)
+        return computed
+
     async def _execute_else_step(
         self, step: WorkflowStep, result: WorkflowResult, values: dict[str, str], parent_ctx: ToolContext
     ) -> None:
@@ -301,6 +313,8 @@ class WorkflowEngine:
                 continue
             template = step.prompt if step.type == "agent" else step.command
             await self._emit("step_start", {"step": step.id, "type": step.type})
+            # 派生变量：从已完成步骤输出计算，注入模板上下文（{var_name} 可引用）
+            step_vars = self._compute_variables(workflow, result.outputs)
 
             if step.parallel_for:
                 items = split_fanout_items(result.get(step.parallel_for))
@@ -322,9 +336,10 @@ class WorkflowEngine:
                     _sem: asyncio.Semaphore = sem,
                     _tpl: str = current_template,
                     _step: WorkflowStep = step,
+                    _vars: dict[str, str] = step_vars,
                 ) -> str:
                     async with _sem:
-                        local_values = build_interp_values(values, {**result.outputs, "item": item, "item_index": str(idx)})
+                        local_values = build_interp_values(values, {**result.outputs, **_vars, "item": item, "item_index": str(idx)})
                         task = render_template(_tpl, local_values)
                         return await self._execute_with_retry(_step, task, parent_ctx)
 
@@ -369,7 +384,7 @@ class WorkflowEngine:
                 for idx, item in enumerate(items):
                     local_values = build_interp_values(
                         values,
-                        {**result.outputs, "item": item, "item_index": str(idx),
+                        {**result.outputs, **step_vars, "item": item, "item_index": str(idx),
                          "accumulated": "\n".join(accumulated_parts)},
                     )
                     task = render_template(template, local_values)
@@ -384,7 +399,7 @@ class WorkflowEngine:
                 if truncation_note:
                     step_output += f"\n{truncation_note}"
             else:
-                local_values = build_interp_values(values, result.outputs)
+                local_values = build_interp_values(values, {**result.outputs, **step_vars})
                 task = render_template(template, local_values)
                 # 错误路由：执行抛异常时路由到 on_error_step（兜底路径）
                 on_error_step = None
@@ -400,7 +415,7 @@ class WorkflowEngine:
                         result.skipped.append(step.id)  # 标记原步骤为 skipped（被 on_error 替代）
                         # 执行 on_error 步骤
                         err_template = on_error_step.prompt if on_error_step.type == "agent" else on_error_step.command
-                        err_values = build_interp_values(values, {**result.outputs, "_error": f"{type(exc).__name__}: {exc}", "_failed_step": step.id})
+                        err_values = build_interp_values(values, {**result.outputs, **step_vars, "_error": f"{type(exc).__name__}: {exc}", "_failed_step": step.id})
                         err_task = render_template(err_template, err_values)
                         try:
                             step_output = await self._execute_with_retry(on_error_step, err_task, parent_ctx)

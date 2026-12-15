@@ -91,6 +91,11 @@ class WorkflowDef(pydantic.BaseModel):
     description: str = ""
     inputs: dict[str, WorkflowInput] = pydantic.Field(default_factory=dict)
     steps: list[WorkflowStep] = pydantic.Field(min_length=1)
+    # 派生变量（variables）：基于步骤输出计算的中间值，步骤 prompt 可引用 {var_name}
+    # 值为模板表达式（{step_id} 引用 + 文本变换），在引用步骤执行前从已完成
+    # 步骤输出计算。适用场景：跨步骤传递结构化中间结果（如「critical 计数」）
+    # 而不污染 prompt 文本，或复用同一计算避免重复模板
+    variables: dict[str, str] = pydantic.Field(default_factory=dict)
     # 步骤产出的汇总报告写入此文件（相对工作目录）；None 只返回文本
     output_file: str | None = None
     # 写入 output_file 的步骤；None = 最后一个 agent 步骤

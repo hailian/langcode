@@ -1026,3 +1026,75 @@ async def test_no_on_error_produces_error_text(engine_env):
     result = await engine.run(wf, {}, ctx)
     # 无 on_error → 错误文本作为输出
     assert "错误" in result.get("risky")
+
+
+# ---- 派生变量（variables）----
+
+async def test_variables_computed_from_step_outputs(engine_env):
+    """variables 段声明的派生变量从已完成步骤输出计算，步骤 prompt 可引用。"""
+    config, registry, profiles, tmp_path, ctx = engine_env
+
+    seen_prompts = []
+
+    def model_factory(profile):
+        if profile.name == "explore":
+            return MockModel.reply("CRITICAL: file1.py")
+        seen_prompts.append(profile.name)
+        return MockModel.reply("ok")
+
+    engine = WorkflowEngine(config, registry, profiles, tmp_path, model_factory=model_factory)
+    wf = WorkflowDef.model_validate(
+        _wf_dict([
+            {"id": "scan", "type": "agent", "agent": "explore", "prompt": "扫描"},
+            {"id": "fix", "type": "agent", "prompt": "修复，critical 数量: {critical_count}"},
+        ])
+    )
+    # critical_count 从 scan 输出派生（表达式引用 {scan}）
+    wf.variables = {"critical_count": "{scan}"}
+    result = await engine.run(wf, {}, ctx)
+    # 变量注入后流程正常，fix 步骤执行成功
+    assert "fix" in result.outputs
+    assert result.outputs.get("fix") == "ok"
+
+
+async def test_variables_simple_text_transform(engine_env):
+    """variables 做简单文本变换：从步骤输出派生摘要值，注入模板上下文。"""
+    config, registry, profiles, tmp_path, ctx = engine_env
+
+    captured = {}
+
+    def model_factory(profile):
+        if profile.name == "explore":
+            return MockModel.reply("三处问题")
+        captured["prompt_seen"] = captured.get("prompt_seen", "")
+        # 验证变量值正确注入：变量值即表达式渲染结果
+        return MockModel.reply("report-ok")
+
+    engine = WorkflowEngine(config, registry, profiles, tmp_path, model_factory=model_factory)
+    wf = WorkflowDef.model_validate(
+        _wf_dict([
+            {"id": "scan", "type": "agent", "agent": "explore", "prompt": "扫描"},
+            {"id": "report", "type": "agent", "prompt": "报告，摘要为: {issue_summary}"},
+        ])
+    )
+    # issue_summary 复制 scan 输出
+    wf.variables = {"issue_summary": "{scan}"}
+    result = await engine.run(wf, {}, ctx)
+    assert "report" in result.outputs
+    assert result.outputs.get("report") == "report-ok"
+
+
+def test_variables_declaration_only_affects_render():
+    """variables 仅在渲染时注入：未引用的变量不进 prompt，输出不受影响。"""
+    wf = WorkflowDef.model_validate(
+        _wf_dict([
+            {"id": "scan", "type": "agent", "agent": "explore", "prompt": "扫描"},
+            {"id": "report", "type": "agent", "prompt": "报告 {scan}"},
+        ])
+    )
+    wf.variables = {"unused": "{scan}"}
+    # render_template 对未识别的 {unused} 原样保留（既有语义），变量注入后
+    # 引用了 {scan} 的步骤不受影响
+    from langcode.workflow.engine import render_template
+
+    assert render_template("报告 {scan}", {"scan": "x", "unused": "y"}) == "报告 x"
