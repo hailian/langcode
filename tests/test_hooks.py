@@ -344,3 +344,23 @@ async def test_hook_without_limits_runs_normally(tmp_path):
     outcome = await runner.run_event("PreToolUse", {"tool_name": "bash", "args": {}})
     assert not outcome.blocked and not outcome.failures, outcome.failures
     assert "ok" in outcome.additional_context
+
+
+async def test_hook_unexpected_eof_downgrade_not_block(tmp_path):
+    """CI 回归：新版 bash 对未闭合引号报 unexpected EOF（非 syntax error）。
+
+    旧正则只匹配 `line N: syntax error`，unexpected EOF 被误判为显式策略
+    阻断（blocked=True），fail-closed 拦死该事件下全部工具调用。
+    崩溃降级放行语义必须覆盖此文案。
+    """
+    from langcode.config.models import HookDefinition
+
+    # 未闭合引号：CI 的 bash（新版）报 `unexpected EOF while looking for matching`
+    bad = tmp_path / "unclosed.sh"
+    bad.write_text("#!/bin/bash\necho 'unclosed quote\n", encoding="utf-8")
+    bad.chmod(0o755)
+    hook = HookDefinition(command="/bin/bash", args=[str(bad)])
+    runner = _runner(tmp_path, {"PreToolUse": [_group(None, [hook])]})
+    outcome = await runner.run_event("PreToolUse", {"tool_name": "bash", "args": {}})
+    assert not outcome.blocked, "unexpected EOF 是脚本崩溃，不应阻断"
+    assert any("脚本崩溃" in f for f in outcome.failures), outcome.failures

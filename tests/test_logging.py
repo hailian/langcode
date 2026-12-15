@@ -60,6 +60,11 @@ async def test_run_once_returns_error_on_exception(tmp_path):
             raise ConnectionError("LLM 端点不可达")
             yield  # pragma: no cover —— 生成器函数签名
 
+        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+            # 新版 langchain 的 ainvoke 可能走 _generate（非流式）路径——
+            # 两条路径都要炸，否则占位回复漏出（CI 实测漏出过）
+            raise ConnectionError("LLM 端点不可达")
+
     ctx = ToolContext(working_dir=tmp_path, session_id="t", extra={"todo_store": []})
     app._runner = AgentRunner(BoomModel.from_steps([]), create_default_registry(), ctx)
     text, error = await app.run_once("触发网络错误")

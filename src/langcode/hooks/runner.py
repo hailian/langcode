@@ -50,7 +50,18 @@ _CRASH_SIGNATURES = (
 # 故同时匹配英文 `line N: syntax error` 与中文 `行 N: 语法错误`；
 # 更稳的方案是给钩子子进程固定 LC_ALL=C，但那会改变钩子自身的输出语言，
 # 因此这里按已知 locale 文案做宽匹配。
-_BASH_SYNTAX_ERROR_RE = re.compile(r": (?:line \d+: syntax error|\u884c \d+: \u8bed\u6cd5\u9519\u8bef)")
+# 额外匹配 bash 解析类错误（unexpected EOF / unexpected token / syntax error
+# 近亲），这些是脚本崩溃而非显式策略阻断——旧正则只匹配 syntax error，
+# CI 上 `unexpected EOF while looking for matching` 漏过被误判为阻断。
+_BASH_SYNTAX_ERROR_RE = re.compile(
+    r": (?:"
+    r"line \d+: syntax error"
+    r"|\u884c \d+: \u8bed\u6cd5\u9519\u8bef"
+    r"|unexpected EOF while looking for matching"
+    r"|unexpected token"
+    r"|syntax error near"
+    r")"
+)
 
 
 @dataclass

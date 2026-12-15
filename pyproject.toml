@@ -14,10 +14,15 @@ authors = [{ name = "langcode contributors" }]
 keywords = ["agent", "langgraph", "llm", "cli", "multi-agent", "workflow"]
 
 dependencies = [
-    "langgraph>=0.2.60",
-    "langgraph-checkpoint-sqlite>=2.0.0",
-    "langchain-core>=0.3.0",
-    "langchain-openai>=0.2.0",
+    # 版本锁定（CI 实测漂移致 13 测挂：langgraph 回边/流式路径在新版行为变化，
+    # IndexError 与 token 计数差异均源于此）。升级须本地全量验证后同步改此表。
+    "langgraph==1.3.2",
+    "langgraph-checkpoint==4.3.2",
+    "langgraph-checkpoint-sqlite==3.2.0",
+    "langchain-core==1.9.4",
+    "langchain-openai==1.8.8",
+    # MCP 相关传递依赖（桥接工具转换）：与 langchain-core 同批锁定
+    "langchain-mcp-adapters==0.3.2",
     "pydantic>=2.0",
     "rich>=13.0",
     "prompt_toolkit>=3.0",
