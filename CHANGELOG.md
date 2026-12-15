@@ -23,6 +23,7 @@
 
 ### Fixed
 
+- 熔断器与真实流式端点不兼容（真实 API 验证发现，三处连锁问题）：① `CircuitBreakerChatModel(chat, config)` 位置参数构造在 pydantic v2 下抛 TypeError——改为关键字参数 `inner=/config=`；② `ChatOpenAI(streaming=True)` 的 `_agenerate` 对部分 OpenAI 兼容端点返回 AsyncStream 而非 dict（`ValueError: Unexpected response type...got Stream`）——`_agenerate` 增加流分片聚合（`__aiter__` 逐片累加），并对「Unexpected response type」走 `_astream` 聚合回退；③ 聚合结果是 `ChatGenerationChunk` 而 langchain `_agenerate_with_cache` 期望 `ChatResult`（`AttributeError: 'ChatGenerationChunk' object has no attribute 'generations'`）——统一转换为 ChatResult（chunk/AIMessage 两形态）。真实 API（智谱 GLM 端点）往返验证通过，新增 `tests/test_circuit_breaker_real.py` 五个回归（真实 key 存在时执行、CI 离线自动跳过：真实往返、成功计数归零、构造签名、流聚合、ValueError 回退）（`llm/factory.py`、`tests/test_circuit_breaker_real.py`）。
 - workflow `on_error` 路由的兜底步骤被主循环重复执行覆盖（E2E 验证发现）：步骤失败路由到 `on_error` 兜底步骤后，主循环走到该兜底步骤时再次执行并覆盖兜底结果——兜底 prompt 注入的 `{_error}`/`{_failed_step}` 丢失（第一次路由执行的注入结果被第二次无变量调用的结果覆盖）。修复：`on_error_consumed` 集合记录被路由消费的步骤，主循环跳过（与 `when`/`else` 的 `else_consumed` 同口径）。回归测试锁定兜底步骤只执行一次（调用计数）（`workflow/engine.py`、`tests/test_workflow.py`）。
 - `-p` 单轮模式错误信息区分：`run_once` 返回值从 `str | None` 改为 `(最终文本, 错误信息)`——`process_input` 捕获的回合异常存于 `_last_error`（每轮入口重置防串台），`-p` 失败时错误信息输出到 stderr 并以退出码 1 退出，不再统一呈现「失败」而无法区分「LLM 网络错误」与「hook 阻断」等不同原因（`repl/app.py`、`cli.py`，既有 FakeApp 调用方测试同步适配）。
 

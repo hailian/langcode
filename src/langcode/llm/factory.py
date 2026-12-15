@@ -71,6 +71,44 @@ class CircuitBreakerChatModel(BaseChatModel):
         if self._failures >= self.config.failure_threshold and self._opened_at == 0.0:
             self._opened_at = time.monotonic()
 
+    async def _agenerate(self, messages, stop=None, run_manager=None, **kwargs):
+        self._check()
+        try:
+            result = await self.inner._agenerate(messages, stop=stop, run_manager=run_manager, **kwargs)
+            # streaming=True 的内层对部分 OpenAI 兼容端点返回流对象而非 dict：
+            # 聚合分片为完整 AIMessage（langchain 官方聚合口径）
+            if hasattr(result, "__aiter__"):
+                final = None
+                async for chunk in result:
+                    final = chunk if final is None else final + chunk
+                result = final
+        except ValueError as exc:
+            if "Unexpected response type" not in str(exc):
+                self._record(False)
+                raise
+            # 内层 _generate 返回 AsyncStream：走 _astream 聚合回退
+            final = None
+            async for chunk in self.inner._astream(messages, stop=stop, run_manager=run_manager, **kwargs):
+                final = chunk if final is None else final + chunk
+            result = final
+        except Exception:
+            self._record(False)
+            raise
+        # 统一转换为 ChatResult（langchain _agenerate_with_cache 期望 ChatResult）
+        if hasattr(result, "generations"):
+            self._record(True)
+            return result
+        from langchain_core.messages import AIMessage
+        from langchain_core.outputs import ChatGeneration, ChatResult
+
+        if hasattr(result, "message"):
+            # ChatGenerationChunk → ChatResult
+            self._record(True)
+            return ChatResult(generations=[ChatGeneration(message=result.message)])
+        # AIMessage → ChatResult
+        self._record(True)
+        return ChatResult(generations=[ChatGeneration(message=AIMessage(content=result.content))])
+
     def _generate(self, messages, stop=None, run_manager=None, **kwargs):
         self._check()
         try:
@@ -121,5 +159,5 @@ def build_model(config: langcodeConfig, cwd: Path | None = None) -> BaseChatMode
     # 熔断包装（mock 不包装：离线无失败语义）；熔断失败快速失败而非
     # 每轮走完整重试链空耗时间，持续不可用时给用户明确恢复窗口
     if config.provider.circuit_breaker.enabled:
-        return CircuitBreakerChatModel(chat, config.provider.circuit_breaker)
+        return CircuitBreakerChatModel(inner=chat, config=config.provider.circuit_breaker)
     return chat
