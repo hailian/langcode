@@ -1758,3 +1758,20 @@ async def test_process_input_guards_command_sync_crash(app):
     app.commands.append(SlashCommand("boom", "测试", _boom))
     result = await app.process_input("/boom")
     assert result is None  # 未击穿，REPL 可继续输入
+
+
+async def test_queue_drain_continues_after_item_failure(app):
+    """队列 drain 单条提交失败继续提交剩余条目（旧实现 break 静默丢弃剩余指令）。"""
+    calls: list[str] = []
+
+    async def fake_process_input(text):
+        calls.append(text)
+        if text == "bad":
+            raise RuntimeError("提交失败")
+        return None
+
+    app.process_input = fake_process_input  # type: ignore[method-assign]
+    app._input_queue = ["bad", "good1", "good2"]
+    await app._drain_and_submit_queue()
+    assert calls == ["bad", "good1", "good2"], calls
+    assert app._input_queue == []  # 队列已取空，剩余指令不再滞留

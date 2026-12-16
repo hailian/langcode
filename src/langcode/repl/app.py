@@ -519,6 +519,25 @@ class REPLApp:
             items = [*items, partial]
         return items
 
+    async def _drain_and_submit_queue(self) -> None:
+        """回合结束后依次提交输入队列（含 Esc 中断路径捕获的按键，不等回车）。
+
+        单条提交失败渲染错误后继续提交剩余条目——旧实现在局部列表上
+        break：剩余条目既不在队列也不被执行，静默丢弃且无任何提示。
+        """
+        while True:
+            queued_items = self._drain_input_queue()
+            if not queued_items:
+                return
+            for queued in queued_items:
+                try:
+                    await self.process_input(queued)
+                except Exception as exc:  # noqa: BLE001 —— 队列提交失败不击穿主循环
+                    self.renderer.error(f"队列指令提交失败: {type(exc).__name__}: {exc}")
+                    continue
+                if self.request_quit:
+                    return
+
     # ---- 会话生命周期 ----
 
     async def _ensure_session(self) -> None:
@@ -1425,20 +1444,7 @@ class REPLApp:
                 # 回合期间 Esc 监听捕获的用户按键：入输入队列（_input_queue，
                 # 按 \n/\r 切行），回合结束后（含 Esc 中断路径）自动依次
                 # process_input（不等用户回车）
-                while True:
-                    queued_items = self._drain_input_queue()
-                    if not queued_items:
-                        break
-                    for queued in queued_items:
-                        try:
-                            await self.process_input(queued)
-                        except Exception as exc:  # noqa: BLE001 —— 队列提交失败不击穿主循环
-                            self.renderer.error(f"队列指令提交失败: {type(exc).__name__}: {exc}")
-                            break
-                        if self.request_quit:
-                            break
-                    if self.request_quit:
-                        break
+                await self._drain_and_submit_queue()
                 if self.request_quit:
                     break
             self.renderer.info("再见")
