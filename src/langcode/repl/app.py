@@ -1022,7 +1022,11 @@ class REPLApp:
         """手动 /compact：摘要替换旧消息（checkpointer 时经 aupdate_state 持久化）。"""
         from langchain_core.messages import RemoveMessage
 
-        from langcode.agent.compaction import split_for_compaction, summarize_messages_chunked
+        from langcode.agent.compaction import (
+            chunk_budget_tokens,
+            split_for_compaction,
+            summarize_messages_chunked,
+        )
 
         config = self.config.compaction
         # 手动压缩不设阈值：直接对当前状态全量执行
@@ -1048,7 +1052,9 @@ class REPLApp:
         summary = await summarize_messages_chunked(
             model,
             old,
-            chunk_budget_tokens=max(config.context_window_tokens // 4, 8_000),
+            # 与 auto compact 同口径：块预算以摘要模型窗口为上限（主窗口 1M
+            # 而摘要模型窗口小时，按主窗口推导会把摘要请求自身撑爆）
+            chunk_budget_tokens=chunk_budget_tokens(config),
             # 与 auto compact 同口径：非 OpenAI tokenizer 的分块预算要按
             # estimate_scale 校准，否则手动压缩的每块转写比自动压缩的更
             # 容易撑爆真实窗口

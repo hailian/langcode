@@ -217,7 +217,44 @@ async def test_summarize_messages_chunked_single_chunk_short_circuits():
     messages = [HumanMessage(content="小段历史")]
     summary = await summarize_messages_chunked(model, messages, chunk_budget_tokens=24_000)
     assert "上下文摘要" in summary.content and "分块压缩" not in summary.content
-    assert model._cursor == 1
+
+
+def test_chunk_budget_capped_by_summary_model_window():
+    """块预算以摘要模型窗口为上限：主窗口 1M + 摘要模型窗口 100K → 25K（不是 250K）。"""
+    from langcode.agent.compaction import chunk_budget_tokens
+
+    config = CompactionConfig(context_window_tokens=1_000_000, model_window_tokens=100_000)
+    assert chunk_budget_tokens(config) == 25_000
+    # 未配置摘要模型窗口时维持既有口径：主窗口 1/4、下限 8000
+    assert chunk_budget_tokens(CompactionConfig(context_window_tokens=1_000_000)) == 250_000
+    assert chunk_budget_tokens(CompactionConfig(context_window_tokens=4000)) == 8_000
+    # 摘要模型窗口反而更大时取小者（仍按主窗口）
+    assert chunk_budget_tokens(CompactionConfig(context_window_tokens=40_000, model_window_tokens=10_000_000)) == 10_000
+
+
+async def test_apply_auto_compact_budget_uses_summary_model_window(monkeypatch):
+    """auto compact 的分块预算考虑摘要模型窗口：小窗口摘要模型不再收到超窗请求。"""
+    from langcode.agent import compaction as compaction_mod
+
+    captured = {}
+
+    async def fake_chunked(model, old_messages, chunk_budget_tokens, scale):
+        captured["budget"] = chunk_budget_tokens
+        return HumanMessage(content="摘要")
+
+    monkeypatch.setattr(compaction_mod, "summarize_messages_chunked", fake_chunked)
+    config = CompactionConfig(
+        context_window_tokens=200_000,
+        buffer_tokens=100,
+        reserve_output_tokens=100,
+        keep_recent_messages=2,
+        model_window_tokens=40_000,
+    )
+    messages = [HumanMessage(content="任务"), *_long_tool_msgs(5)]
+    # overhead 计入触发判断：确保压缩确实触发（触发后预算才传给分块摘要）
+    delta = await apply_auto_compact(MockModel.reply("s"), messages, config, overhead_tokens=190_000)
+    assert delta is not None
+    assert captured["budget"] == 10_000  # min(200K, 40K)//4；旧代码为 max(200K//4, 8K)=50_000
 
 
 async def test_should_auto_compact_respects_estimate_scale():

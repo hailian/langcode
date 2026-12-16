@@ -24,6 +24,7 @@ ENV_OVERRIDES: dict[str, tuple[tuple[str, ...], Any]] = {
     "langcode_COMPACTION_BUFFER_TOKENS": (("compaction", "buffer_tokens"), int),
     "langcode_COMPACTION_RESERVE_OUTPUT_TOKENS": (("compaction", "reserve_output_tokens"), int),
     "langcode_COMPACTION_KEEP_RECENT_MESSAGES": (("compaction", "keep_recent_messages"), int),
+    "langcode_COMPACTION_MODEL_WINDOW_TOKENS": (("compaction", "model_window_tokens"), int),
     "langcode_COMPACTION_ESTIMATE_SCALE": (("compaction", "estimate_scale"), float),
 }
 

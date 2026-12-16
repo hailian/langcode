@@ -223,6 +223,19 @@ async def summarize_messages_chunked(
     return HumanMessage(content=f"[上下文摘要，此前 {len(old_messages)} 条消息已分块压缩]\n{text}")
 
 
+def chunk_budget_tokens(config: CompactionConfig) -> int:
+    """摘要请求的单块预算：按主模型窗口 1/4 推导，下限 8000（既有口径）。
+
+    配置了小窗口的独立摘要模型时（compaction.model_window_tokens），
+    预算以摘要模型窗口为上限——主窗口 1M 时按 1/4 推导出 250K 的块
+    预算会让分块摘要请求自身撑爆摘要模型的窗口（README 示例 glm-4.7-air）。
+    """
+    window = config.context_window_tokens
+    if config.model_window_tokens is not None:
+        window = min(window, config.model_window_tokens)
+    return max(window // 4, 8_000)
+
+
 async def apply_auto_compact(
     model: BaseChatModel,
     messages: list[BaseMessage],
@@ -240,7 +253,7 @@ async def apply_auto_compact(
     if not old:
         return None
     # 摘要请求按窗口比例分预算，防止压缩请求自身撑爆上下文
-    chunk_budget = max(config.context_window_tokens // 4, 8_000)
+    chunk_budget = chunk_budget_tokens(config)
     summary = await summarize_messages_chunked(
         model, old, chunk_budget_tokens=chunk_budget, scale=config.estimate_scale
     )
