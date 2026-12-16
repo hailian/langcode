@@ -119,7 +119,12 @@ def _parse_not(tokens: list[str], pos: list[int], outputs: dict[str, str]) -> bo
 
 
 def _parse_comparison(tokens: list[str], pos: list[int], outputs: dict[str, str]) -> bool:
-    """解析比较表达式：operand op operand 或裸操作数（truthy）。"""
+    """解析比较表达式：operand op operand 或裸操作数（truthy）。
+
+    任一侧引用了不存在的步骤时整体返回 False（fail-closed）：缺失引用
+    解析为空串，`ne` 之类「不相等为真」的运算符会把它当成有效比较——
+    `{scan} ne 'PASS'` 对缺失的 scan 求值为 True，靠缺失输出放行步骤。
+    """
     if pos[0] >= len(tokens):
         return False
 
@@ -130,11 +135,12 @@ def _parse_comparison(tokens: list[str], pos: list[int], outputs: dict[str, str]
             pos[0] += 1
         return result
 
-    left = _resolve_token(tokens[pos[0]], outputs)
+    missing: list[str] = []
+    left = _resolve_token(tokens[pos[0]], outputs, missing)
     pos[0] += 1
 
     if pos[0] >= len(tokens):
-        # 裸操作数：非空字符串为 True
+        # 裸操作数：非空字符串为 True（缺失引用解析为空串，自然为 False）
         return bool(left)
 
     op = tokens[pos[0]]
@@ -147,26 +153,37 @@ def _parse_comparison(tokens: list[str], pos: list[int], outputs: dict[str, str]
     if pos[0] >= len(tokens):
         raise ValueError(f"运算符 {op} 缺少右操作数")
 
-    right = _resolve_token(tokens[pos[0]], outputs)
+    right = _resolve_token(tokens[pos[0]], outputs, missing)
     pos[0] += 1
 
+    if missing:
+        return False  # 引用不存在：不做任何比较（fail-closed）
     return _apply_op(op, left, right)
 
 
-def _resolve_token(token: str, outputs: dict[str, str]) -> str:
+def _resolve_token(token: str, outputs: dict[str, str], missing: list[str]) -> str:
     """将 token 解析为字符串值：{ref} → outputs[ref]，'literal' → literal，
-    bare identifier → outputs 中的值（若存在）或原样字符串。"""
+    bare identifier → outputs 中的值（若存在）或原样字符串。
+
+    引用（{ref} 或 bare identifier）不在 outputs 时解析为空串并登记到
+    missing——调用方据此跳过比较（fail-closed），与「引用不存在返回
+    False」的声明一致。
+    """
     if token.startswith("{") and token.endswith("}"):
         ref_id = token[1:-1]
-        return outputs.get(ref_id, "")
+        if ref_id not in outputs:
+            missing.append(ref_id)
+            return ""
+        return outputs[ref_id]
     if len(token) >= 2 and token[0] in ("'", '"') and token[-1] == token[0]:
         return token[1:-1]
-    # bare identifier：优先匹配 outputs 中的步骤引用，不存在则返回空串（falsy）
+    # bare identifier：优先匹配 outputs 中的步骤引用，不存在则为缺失引用
     if token in outputs:
         return outputs[token]
     # 纯数字字面量（分词器已处理）
     if token.isdigit():
         return token
+    missing.append(token)
     return ""
 
 

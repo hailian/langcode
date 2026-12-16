@@ -65,6 +65,26 @@ def test_missing_ref_returns_false():
     assert evaluate_when("missing contains 'x'", {"other": "data"}) is False
 
 
+def test_ne_with_missing_reference_is_false():
+    """回归（fail-closed）：ne 对缺失引用返回 False 而非 True。
+
+    此前缺失引用解析为空串参与比较，`{scan} ne 'PASS'` → '' != 'PASS' → True
+    ——靠缺失输出放行步骤，docstring「引用不存在返回 False」对 ne 不成立。
+    """
+    # 缺失引用（{} 显式与裸标识符两种写法）：所有比较一律 False
+    assert evaluate_when("{scan} ne 'PASS'", {}) is False
+    assert evaluate_when("scan ne 'PASS'", {"other": "data"}) is False
+    assert evaluate_when("{scan} eq ''", {}) is False  # 缺失 ≠ 空输出
+    assert evaluate_when("{scan} startswith 'P'", {}) is False
+    # 引用存在时 ne 正常工作
+    assert evaluate_when("{scan} ne 'PASS'", {"scan": "SKIP"}) is True
+    assert evaluate_when("{scan} ne 'PASS'", {"scan": "PASS"}) is False
+    # 双侧字面量比较不受影响
+    assert evaluate_when("'a' ne 'b'", {}) is True
+    # 步骤产出空串（在 outputs 中存在）不算缺失：ne 正常比较
+    assert evaluate_when("{scan} ne 'PASS'", {"scan": ""}) is True
+
+
 def test_empty_expr_defaults_true():
     assert evaluate_when("", {"x": "y"}) is True
     assert evaluate_when("   ", {"x": "y"}) is True
