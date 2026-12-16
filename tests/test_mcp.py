@@ -1,5 +1,6 @@
 """MCP 客户端测试：真实 FastMCP stdio server 端到端桥接、状态、REPL 集成。"""
 
+import asyncio
 import sys
 
 import pytest
@@ -28,6 +29,16 @@ def add(a: int, b: int) -> int:
 def greet(name: str) -> str:
     \"\"\"打招呼\"\"\"
     return f"你好，{name}！"
+
+@mcp.resource("config://greeting")
+def greeting_resource() -> str:
+    \"\"\"问候配置\"\"\"
+    return "GREETING=你好"
+
+@mcp.prompt()
+def review_prompt(target: str) -> str:
+    \"\"\"生成评审提示\"\"\"
+    return f"请评审 {target}"
 
 if __name__ == "__main__":
     mcp.run()
@@ -390,3 +401,117 @@ def test_stdio_connection_env_strips_credentials(tmp_path, monkeypatch):
     assert env["PLAIN_VAR"] == "keep-me"
     assert env["MY_EXPLICIT_KEY"] == "intentional"
     assert env["langcode_TOKEN"] == "intentional-token"  # 显式配置优先于剥离
+
+
+# ---- 缺点 24：resources/prompts 桥接、并行连接、aclose 状态同步 ----
+
+async def test_bridge_resources_and_prompts(tmp_path, server_cfg):
+    """resources/prompts 桥接为标准命名的桥接工具并可调用（旧代码只桥接 tools）。
+
+    list_resources/read_resource/list_prompts/get_prompt 经同一
+    mcp__<server>__<tool> 命名管线暴露；tool_count 只计远程工具。
+    """
+    config = McpConfig(enabled=True, servers={"math": server_cfg})
+    manager = McpManager(config, tmp_path)
+    statuses = await manager.connect()
+    assert statuses[0].connected, statuses[0].error
+    names = {t.name for t in manager._tools["math"]}
+    assert {"list_resources", "read_resource", "list_prompts", "get_prompt"} <= names
+    assert statuses[0].tool_count >= 2  # 只计远程工具，不含 4 个桥接
+
+    by_name = {t.name: t for t in manager._tools["math"]}
+    listing = await by_name["list_resources"].ainvoke({})
+    assert "config://greeting" in listing
+    content = await by_name["read_resource"].ainvoke({"uri": "config://greeting"})
+    assert "GREETING=你好" in content
+    prompts = await by_name["list_prompts"].ainvoke({})
+    assert "review_prompt" in prompts and "target" in prompts
+    rendered = await by_name["get_prompt"].ainvoke(
+        {"prompt_name": "review_prompt", "arguments": {"target": "src/auth.py"}}
+    )
+    assert "请评审 src/auth.py" in rendered
+    await manager.aclose()
+
+
+async def test_bridge_tools_yield_to_same_name_remote_tool(tmp_path, server_cfg, monkeypatch):
+    """server 自身声明与桥接同名的工具时，桥接让位（不覆盖远程声明）。"""
+    import langchain_mcp_adapters.client as adapters_client
+
+    class FakeTool:
+        name = "list_resources"
+        description = "远程同名工具"
+        args_schema = None
+
+        async def ainvoke(self, args):
+            return "remote"
+
+    class FakeClient:
+        def __init__(self, connections) -> None:
+            pass
+
+        async def get_tools(self):
+            return [FakeTool()]
+
+        async def aclose(self):
+            pass
+
+    monkeypatch.setattr(adapters_client, "MultiServerMCPClient", FakeClient)
+    config = McpConfig(enabled=True, servers={"s": McpServerConfig(type="http", url="http://x/mcp")})
+    manager = McpManager(config, tmp_path)
+    statuses = await manager.connect()
+    assert statuses[0].connected
+    names = [t.name for t in manager._tools["s"]]
+    assert names.count("list_resources") == 1
+    assert "read_resource" in names  # 其余桥接照常
+    await manager.aclose()
+
+
+async def test_connect_servers_in_parallel(tmp_path, monkeypatch):
+    """多 server 并行连接：所有 get_tools 同时在途（串行实现会互等超时）。"""
+    import langchain_mcp_adapters.client as adapters_client
+
+    gate = asyncio.Event()
+    arrived = {"n": 0}
+
+    class FakeClient:
+        def __init__(self, connections) -> None:
+            pass
+
+        async def get_tools(self):
+            arrived["n"] += 1
+            if arrived["n"] == 2:
+                gate.set()  # 全部到齐才放行：串行实现下首个 get_tools 永远等不到
+            await asyncio.wait_for(gate.wait(), timeout=5)
+            return []
+
+        async def aclose(self):
+            pass
+
+    monkeypatch.setattr(adapters_client, "MultiServerMCPClient", FakeClient)
+    config = McpConfig(
+        enabled=True,
+        servers={
+            "a": McpServerConfig(type="http", url="http://a/mcp"),
+            "b": McpServerConfig(type="http", url="http://b/mcp"),
+        },
+    )
+    manager = McpManager(config, tmp_path)
+    statuses = await manager.connect()
+    assert arrived["n"] == 2  # 串行实现：首个 get_tools 永远等不到 gate 置位而超时
+    assert [s.name for s in statuses] == ["a", "b"]  # 结果顺序与配置声明序一致
+    assert all(s.connected for s in statuses)
+    await manager.aclose()
+
+
+async def test_aclose_marks_status_disconnected(tmp_path, server_cfg):
+    """aclose 后 status_list() 不再报 connected（旧代码保留旧状态）。"""
+    config = McpConfig(enabled=True, servers={"math": server_cfg})
+    manager = McpManager(config, tmp_path)
+    statuses = await manager.connect()
+    assert statuses[0].connected
+    await manager.aclose()
+    after = manager.status_list()
+    assert not after[0].connected
+    assert after[0].tool_count == 0
+    assert "已关闭" in after[0].error
+    assert manager.all_tools() == []

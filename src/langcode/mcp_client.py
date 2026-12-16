@@ -141,7 +141,11 @@ class McpManager:
         return None
 
     async def connect(self) -> list[McpServerStatus]:
-        """连接全部 enabled server 并拉取工具。"""
+        """连接全部 enabled server 并拉取工具。
+
+        各 server 并行连接（此前逐个串行，一个慢 server 拖长全部启动时间）；
+        结果顺序与配置声明序一致（gather 保序），单 server 失败隔离不变。
+        """
         self._status = {}
         self._tools = {}
         self._clients = {}
@@ -152,16 +156,16 @@ class McpManager:
             return self.status_list()
         from langchain_mcp_adapters.client import MultiServerMCPClient
 
-        for name, server in self.config.servers.items():
+        async def _connect_one(name: str, server: McpServerConfig) -> None:
             if not server.enabled:
                 self._status[name] = McpServerStatus(name, server.type, False, error="已禁用")
-                continue
+                return
             connection = self._connection(server)
             if connection is None:
                 self._status[name] = McpServerStatus(
                     name, server.type, False, error="缺少 command/url 配置"
                 )
-                continue
+                return
             try:
                 client = MultiServerMCPClient({name: connection})
                 try:
@@ -175,8 +179,11 @@ class McpManager:
                     # 不入 _clients 意味着 aclose 永远关不到它（进程/连接泄漏）
                     await self._close_client(client)
                     raise
+                bridge = self._build_bridge_tools(name, client, {t.name for t in tools})
                 self._clients[name] = client
-                self._tools[name] = tools
+                self._tools[name] = tools + bridge
+                # tool_count 只计 server 声明的远程工具（/mcp 展示口径不变），
+                # resources/prompts 桥接工具经 all_tools() 进入注册管线
                 self._status[name] = McpServerStatus(name, server.type, True, tool_count=len(tools))
             except asyncio.TimeoutError:
                 self._status[name] = McpServerStatus(
@@ -186,7 +193,94 @@ class McpManager:
                 self._status[name] = McpServerStatus(
                     name, server.type, False, error=f"{type(exc).__name__}: {exc}"
                 )
+
+        await asyncio.gather(*(_connect_one(name, server) for name, server in self.config.servers.items()))
         return self.status_list()
+
+    def _build_bridge_tools(self, name: str, client: Any, remote_names: set[str]) -> list[Any]:
+        """为已连接 server 构造 resources/prompts 桥接工具（此前只桥接 tools）。
+
+        四个标准 MCP 原语按同一 mcp__<server>__<tool> 命名入管线：
+        list_resources / read_resource / list_prompts / get_prompt——经
+        client.session 会话逐个调用（adapters 口径：按调用建会话用完即关）。
+        与 server 自身同名工具冲突时让位（不覆盖远程声明）。
+        """
+        import pydantic
+        from langchain_core.tools import StructuredTool
+
+        class ReadResourceArgs(pydantic.BaseModel):
+            uri: str = pydantic.Field(..., description="资源 URI（先经 list_resources 枚举）")
+
+        class GetPromptArgs(pydantic.BaseModel):
+            prompt_name: str = pydantic.Field(..., description="prompt 名称（先经 list_prompts 枚举）")
+            arguments: dict[str, str] | None = pydantic.Field(
+                default=None, description="prompt 模板参数"
+            )
+
+        async def list_resources() -> str:
+            async with client.session(name) as session:
+                result = await session.list_resources()
+            lines = [
+                "  ".join(filter(None, [str(r.uri), r.name, r.mimeType or "", r.description or ""]))
+                for r in result.resources
+            ]
+            return "\n".join(lines) or "（该 server 未声明 resource）"
+
+        async def read_resource(uri: str) -> str:
+            async with client.session(name) as session:
+                result = await session.read_resource(uri)
+            parts = []
+            for c in result.contents:
+                text = getattr(c, "text", None)
+                if text is not None:
+                    parts.append(f"[{c.uri}]\n{text}")
+                else:
+                    blob = getattr(c, "blob", "") or ""
+                    parts.append(f"[{c.uri}]（二进制内容 base64，{len(blob)} 字符）")
+            return "\n".join(parts) or "（空资源）"
+
+        async def list_prompts() -> str:
+            async with client.session(name) as session:
+                result = await session.list_prompts()
+            lines = []
+            for p in result.prompts:
+                args_desc = ", ".join(
+                    f"{a.name}{'(必填)' if getattr(a, 'required', False) else ''}"
+                    for a in (p.arguments or [])
+                )
+                lines.append(
+                    "  ".join(filter(None, [p.name, p.description or "", args_desc]))
+                )
+            return "\n".join(lines) or "（该 server 未声明 prompt）"
+
+        async def get_prompt(prompt_name: str, arguments: dict[str, str] | None = None) -> str:
+            async with client.session(name) as session:
+                result = await session.get_prompt(prompt_name, arguments)
+            rendered = []
+            for m in result.messages:
+                text = getattr(m.content, "text", None)
+                rendered.append(f"{m.role}: {text if text is not None else f'（非文本内容: {type(m.content).__name__}）'}")
+            return "\n".join(rendered) or "（空 prompt）"
+
+        builders = [
+            StructuredTool.from_function(
+                coroutine=list_resources, name="list_resources",
+                description="[MCP bridge] 枚举该 server 声明的 resources（uri/名称/类型/描述）",
+            ),
+            StructuredTool.from_function(
+                coroutine=read_resource, name="read_resource", args_schema=ReadResourceArgs,
+                description="[MCP bridge] 按 URI 读取 resource 内容",
+            ),
+            StructuredTool.from_function(
+                coroutine=list_prompts, name="list_prompts",
+                description="[MCP bridge] 枚举该 server 声明的 prompts（名称/描述/参数）",
+            ),
+            StructuredTool.from_function(
+                coroutine=get_prompt, name="get_prompt", args_schema=GetPromptArgs,
+                description="[MCP bridge] 渲染指定 prompt（含参数），返回消息文本",
+            ),
+        ]
+        return [b for b in builders if b.name not in remote_names]
 
     def all_tools(self) -> list[tuple[str, Any]]:
         """全部已连接 server 的工具 [(server, tool)]。"""
@@ -231,3 +325,9 @@ class McpManager:
             await self._close_client(client)
         self._clients = {}
         self._tools = {}
+        # 状态同步：关闭后不再报 connected——此前 _status 保留旧状态，
+        # status_list()（/mcp 展示）在 aclose 后仍显示「已连接」
+        for status in self._status.values():
+            status.connected = False
+            status.tool_count = 0
+            status.error = "已关闭"

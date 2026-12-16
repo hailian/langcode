@@ -14,7 +14,7 @@ LangGraph 版生产级 Agent CLI，用 Python + LangGraph 实现：
 | skills | SKILL.md 技能目录注入 + skill 工具按需加载 |
 | 项目指令 | 构建图时加载项目根目录 `AGENTS.md` 注入系统提示词（缺失不注入；超 20000 字符截断） |
 | hooks | SessionStart / UserPromptSubmit / PreToolUse / PostToolUse / Stop 进程钩子 |
-| MCP | stdio / http / sse server，工具桥接为 `mcp__<server>__<tool>` |
+| MCP | stdio / http / sse server，tools + resources/prompts 桥接为 `mcp__<server>__<tool>`（多 server 并行连接） |
 
 每个功能一次提交，见 [CHANGELOG.md](CHANGELOG.md)。
 
