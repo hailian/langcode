@@ -224,6 +224,28 @@ async def test_bash_strips_credential_env(monkeypatch, ctx, tmp_path):
     assert explicit["langcode_API_KEY"] == "intentional"
 
 
+def test_sanitized_env_strips_bare_credential_names(monkeypatch):
+    """裸名凭据变量（无分隔符）与 agent 签名通道必须剥离。
+
+    旧模式表只按子串匹配 `API_KEY`/`_TOKEN` 等——裸名 TOKEN/SECRET/
+    PASSWORD/PASSWD/APIKEY 不含下划线分隔符全部穿透；SSH_AUTH_SOCK
+    （子进程可借道完成任意 SSH 签名）与 GIT_ASKPASS/SSH_ASKPASS 未剥离。
+    """
+    from langcode.proc_env import sanitized_env
+
+    for name in ("TOKEN", "SECRET", "PASSWORD", "PASSWD", "APIKEY",
+                 "SSH_AUTH_SOCK", "GIT_ASKPASS", "SSH_ASKPASS"):
+        monkeypatch.setenv(name, f"leak-{name}")
+    monkeypatch.setenv("LANG", "C.UTF-8")  # 正常变量不误伤
+    monkeypatch.setenv("GPG_KEY", "keep")  # 曾被过粗模式误伤的变量保持放行
+    env = sanitized_env()
+    for name in ("TOKEN", "SECRET", "PASSWORD", "PASSWD", "APIKEY",
+                 "SSH_AUTH_SOCK", "GIT_ASKPASS", "SSH_ASKPASS"):
+        assert name not in env, f"{name} 穿透凭据剥离"
+    assert env.get("LANG") == "C.UTF-8"
+    assert env.get("GPG_KEY") == "keep"
+
+
 async def test_bash_cancelled_kills_process_group(ctx):
     """运行中取消（Ctrl+C 语义）时按进程组回收，不留孤儿进程。"""
     import asyncio

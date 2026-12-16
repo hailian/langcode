@@ -18,13 +18,24 @@ SENSITIVE_ENV_NAME_PATTERNS = (
     "_TOKEN", "_SECRET", "_PASSWORD", "_PASSWD", "_CREDENTIAL", "_CREDENTIALS",
 )
 
+# 裸名精确匹配：无分隔符的凭据变量名不含上述子串模式（TOKEN 不含 _TOKEN、
+# APIKEY 不含 API_KEY），按子串匹配全部穿透。另剥离 agent 签名/凭据交互
+# 通道——SSH_AUTH_SOCK 指向 ssh-agent 套接字（子进程可借道对任意挑战完成
+# SSH 签名），GIT_ASKPASS/SSH_ASKPASS 是凭据提示程序路径（可被读取/替换）。
+SENSITIVE_ENV_EXACT_NAMES = frozenset({
+    "TOKEN", "SECRET", "PASSWORD", "PASSWD", "APIKEY", "APIKEYS",
+    "CREDENTIAL", "CREDENTIALS",
+    "SSH_AUTH_SOCK", "GIT_ASKPASS", "SSH_ASKPASS",
+})
+
 
 def sanitized_env(extra: dict[str, str] | None = None) -> dict[str, str]:
     """剥离凭据类环境变量后返回子进程环境；extra 为调用方显式配置（优先且不剥离）。"""
     env = {
         key: value
         for key, value in os.environ.items()
-        if not any(pat in key.upper() for pat in SENSITIVE_ENV_NAME_PATTERNS)
+        if key.upper() not in SENSITIVE_ENV_EXACT_NAMES
+        and not any(pat in key.upper() for pat in SENSITIVE_ENV_NAME_PATTERNS)
     }
     if extra:
         env.update(extra)

@@ -23,6 +23,7 @@
 
 ### Fixed
 
+- 凭据剥离漏网裸名与签名通道：`SENSITIVE_ENV_NAME_PATTERNS` 按名子串匹配——裸名 `TOKEN`/`SECRET`/`PASSWORD`/`PASSWD`/`APIKEY`（无下划线分隔符，不含 `_TOKEN`/`API_KEY` 等模式）全部穿透传给 bash/MCP stdio/hooks 三类子进程；`SSH_AUTH_SOCK`（子进程可借道 ssh-agent 对任意挑战完成签名）、`GIT_ASKPASS`/`SSH_ASKPASS`（凭据提示程序路径）亦未剥离——bash 工具描述对用户的「凭据不外泄」承诺口径因此偏宽。新增 `SENSITIVE_ENV_EXACT_NAMES` 裸名精确匹配集（含上述签名通道），子串模式不变（GPG_KEY 等曾误伤变量保持放行），bash/MCP/hooks 三处同口径自动受益。补回归：8 个漏网名全部剥离、LANG/GPG_KEY 不误伤（旧代码实测穿透）（`proc_env.py`、`tests/test_tools.py`）。
 - 图片「预检」实为先全量读进内存再判大小，且 stat/read 间有 TOCTOU：`_read_image_bytes` 此前先 `read_bytes()` 全量读入、调用方再按 `stat.st_size` 判超限——GB 级图片先把整文件读进内存才被拒（防线挡的是 base64 进上下文，不是 I/O 与内存），且 stat 与 read 之间文件变大则超限数据漏网。现在 stat 预检在读取之前（超限不发起读取），读取后按 `len(data)` 返回供调用方复查。补两例回归：超限图片 stat 即拒且 `read_bytes` 不被调用（旧代码实测发起全量读取）、stat 谎报小尺寸而实际超限时按实际字节数拒绝（旧代码实测漏网）（`repl/app.py`、`tests/test_repl.py`）。
 - Stop hook 补充轮失败不记 `_last_error`，`-p` 模式错误文案误导：补充轮异常此前只渲染后 `return None`（对比首轮在 `_run_turn` 记录）——主轮已成功产出回答时补充轮失败，`run_once` 拿不到真实原因，stderr 显示误导性的「模型未产出最终回答（可能被中断或 hook 阻断）」且退出码 1，与真实失败原因（LLM 网络错误等）不符。现在补充轮与首轮同口径记录 `self._last_error`。补回归：补充轮抛连接异常后 `_last_error` 含真实原因（旧代码实测为 None）（`repl/app.py`、`tests/test_repl.py`）。
 - 输入队列 drain 单条提交失败静默丢弃剩余指令：`run_interactive` 的提交循环此前在某条 `process_input` 异常时 `break`——队列已被 `_drain_input_queue` 整体取空，局部列表里剩余条目既不在队列也不被执行，用户回合期间敲入的指令无声消失且无提示。提交循环抽为 `_drain_and_submit_queue` 方法：失败渲染错误行后继续提交剩余条目（`/quit` 语义不变，`request_quit` 即止）。补回归：`[bad, good1, good2]` 队列在 bad 抛异常后 good1/good2 仍被依次提交（旧代码实现不存在该方法、内联循环 break 丢弃）（`repl/app.py`、`tests/test_repl.py`）。
