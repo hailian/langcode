@@ -16,6 +16,7 @@ from pathlib import Path
 
 import pydantic
 
+from langcode.proc_util import STREAM_LINE_LIMIT
 from langcode.tools.base import RiskLevel, SideEffectScope, ToolContext, ToolSpec
 
 # 搜索时跳过的目录
@@ -180,6 +181,10 @@ async def _grep_with_ripgrep(
             *cmd,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            # 输出流单行上限调大（默认 64KiB）：rg 命中超长单行时 readline
+            # 抛 ValueError 且 CPython 超限路径丢缓冲——常规超长行在此直接
+            # 可读；病态行走 _run_grep 的 ValueError 回退纯 Python
+            limit=STREAM_LINE_LIMIT,
         )
     except OSError as exc:
         raise RuntimeError(f"ripgrep 启动失败: {exc}") from exc
@@ -268,8 +273,12 @@ async def _run_grep(args: dict, ctx: ToolContext) -> str:
                 args["max_results"],
                 skip_dirs,
             )
-        except (RuntimeError, OSError):
-            pass  # rg 失败（非法正则/执行错误/超时）回退纯 Python，错误走统一通道
+        except (RuntimeError, OSError, ValueError):
+            # rg 失败（非法正则/执行错误/超时/输出超长行超流上限）回退纯 Python，
+            # 错误走统一通道。ValueError：asyncio StreamReader limit=64KiB，
+            # rg 命中超长单行时 readline 抛出——旧实现不在捕获表内，
+            # 纯 Python 本可处理的文件整次失败
+            pass
     return await _grep_python(args, root, ctx)
 
 

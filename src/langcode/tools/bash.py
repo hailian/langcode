@@ -9,13 +9,12 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-import os
-import signal
 import sys
 
 import pydantic
 
 from langcode.proc_env import sanitized_env
+from langcode.proc_util import STREAM_LINE_LIMIT, kill_process_tree
 from langcode.tools.base import RiskLevel, SideEffectScope, ToolSpec
 
 
@@ -24,17 +23,6 @@ class BashArgs(pydantic.BaseModel):
     timeout_ms: int = pydantic.Field(
         default=120_000, ge=1, le=600_000, description="命令超时（毫秒），上限 10 分钟"
     )
-
-
-def _kill_process_tree(proc: asyncio.subprocess.Process) -> None:
-    """按进程组整体 SIGKILL；非 POSIX 平台退化为直接 kill。"""
-    if sys.platform == "win32" or not hasattr(os, "killpg"):
-        proc.kill()
-        return
-    try:
-        os.killpg(proc.pid, signal.SIGKILL)  # start_new_session 下 pgid == pid
-    except (ProcessLookupError, PermissionError):
-        proc.kill()
 
 
 async def _run_bash(args: dict, ctx) -> str:
@@ -54,19 +42,43 @@ async def _run_bash(args: dict, ctx) -> str:
         stderr=asyncio.subprocess.PIPE,
         env=env,
         start_new_session=(sys.platform != "win32"),
+        # 输出流通路单行上限调到 8MB（默认 64KiB）：超长单行使 readline 抛
+        # ValueError 且 CPython 超限路径 clear 缓冲、已缓冲内容不可恢复——
+        # 调大上限保住常规超长行内容；病态行由泵的 ValueError 分块降级兜底
+        limit=STREAM_LINE_LIMIT,
     )
 
     stdout_lines: list[str] = []
     stderr_lines: list[str] = []
 
     async def _pump_collect(stream, sink: list[str], is_stderr: bool) -> None:
+        # asyncio 流默认 limit=64KiB：超长单行（minified bundle、生成代码、
+        # yes 刷屏）使 readline 抛 ValueError——旧实现该异常穿透下方
+        # TimeoutError/CancelledError 两个回收分支，_kill_process_tree 不执行
+        # （子进程成孤儿继续跑）且全部输出丢弃。降级为分块续读：超长行内部
+        # 不再按行切（行结构近似），内容保真，进程与输出都可正常回收。
+        line_mode = True
+        merge_next = False  # 分块续读中且当前行未结束：下一块拼接进同一条目
         while True:
-            line = await stream.readline()
-            if not line:
+            try:
+                chunk = await (stream.readline() if line_mode else stream.read(65_536))
+            except ValueError:
+                line_mode = False  # 当前行超出 limit：本流降级为分块续读
+                continue
+            if not chunk:
                 break
-            text = line.decode("utf-8", errors="replace").rstrip("\n")
-            sink.append(text)
-            if is_stderr:
+            text = chunk.decode("utf-8", errors="replace")
+            if line_mode:
+                text = text.rstrip("\n")
+                sink.append(text)
+                merge_next = False
+            elif merge_next and sink:
+                sink[-1] += text
+                merge_next = "\n" not in text
+            else:
+                sink.append(text)
+                merge_next = "\n" not in text
+            if is_stderr and text:
                 text = f"[stderr] {text}"
             if on_output is not None and text:
                 try:
@@ -86,12 +98,12 @@ async def _run_bash(args: dict, ctx) -> str:
             timeout=args["timeout_ms"] / 1000,
         )
     except asyncio.TimeoutError:
-        _kill_process_tree(proc)
+        kill_process_tree(proc)
         await proc.wait()
         raise TimeoutError(f"命令超时（>{args['timeout_ms']}ms）：{args['command']}") from None
     except asyncio.CancelledError:
         # 运行中取消（Ctrl+C）：进程组一并回收，避免后台子进程成孤儿继续跑
-        _kill_process_tree(proc)
+        kill_process_tree(proc)
         try:
             await proc.wait()
         except Exception:  # noqa: BLE001 —— 取消上下文中等待失败不掩盖原始取消

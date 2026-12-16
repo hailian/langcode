@@ -273,6 +273,44 @@ async def test_grep_invalid_regex(ctx):
     assert not outcome.ok and "非法正则" in outcome.output
 
 
+async def test_bash_overlong_line_degrades_to_chunked_read(ctx):
+    """超长单行（>64KiB 流上限）不再炸泵：内容保真、退出码可取。
+
+    旧实现 readline 抛 ValueError 穿透超时/取消两个回收分支——
+    _kill_process_tree 不执行（子进程成孤儿）且全部输出丢弃。
+    """
+    registry = create_default_registry()
+    outcome = await run("bash", registry, {
+        "command": f"{sys.executable} -c \"print('x' * 100000); print('done')\"",
+        "timeout_ms": 60_000,
+    }, ctx)
+    assert outcome.ok, outcome.output
+    # 超长行完整捕获（旧实现读到的只有 'done'——CPython 超限路径 clear 缓冲丢行）
+    assert "x" * 1000 in outcome.output
+    assert "原始 100020 字符" in outcome.output  # 100000 x + \n + done + \n = 100020
+
+
+async def test_grep_overlong_line_falls_back_to_python(tmp_path):
+    """rg 命中超长行（>64KiB）时回退纯 Python，而非 ValueError 整次失败。
+
+    旧实现 _run_grep 的回退捕获表只有 (RuntimeError, OSError)，
+    asyncio 流上限抛的 ValueError 直接穿透。
+    """
+    from langcode.tools.search import _rg_available, _run_grep
+
+    big_line = "y" * 100_000 + " needle-here"
+    (tmp_path / "big.txt").write_text(big_line + "\nsmall needle\n", encoding="utf-8")
+    ctx = ToolContext(working_dir=tmp_path, session_id="test")
+    rg_ok, _reason = await _rg_available()
+    if not rg_ok:
+        pytest.skip("无 ripgrep，grep 本就走纯 Python 路径")
+    result = await _run_grep(
+        {"pattern": "needle", "max_results": 50, "case_insensitive": False}, ctx
+    )
+    assert "big.txt" in result
+    assert "small needle" in result
+
+
 async def test_grep_uses_ripgrep_when_available(ctx, tmp_path, monkeypatch):
     """rg 存在时走快路径：输出即 rg 的 文件:行号: 内容。"""
     from langcode.tools import search as search_mod
