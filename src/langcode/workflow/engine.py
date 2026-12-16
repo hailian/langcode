@@ -151,45 +151,213 @@ class WorkflowEngine:
             computed[var_name] = render_template(expr, outputs)
         return computed
 
+    async def _execute_shaped(
+        self,
+        step: WorkflowStep,
+        workflow: WorkflowDef,
+        values: dict[str, str],
+        outputs: dict[str, str],
+        parent_ctx: ToolContext,
+    ) -> tuple[str | None, str | None]:
+        """步骤本体统一执行入口（fan-out / loop / 单步三形态），返回 (输出, 首个失败)。
+
+        输出为 None 表示无 fan-out/循环项（调用方记 skipped 并发 step_skip）；
+        first_error 非 None 表示 fan-out 任一项或 loop 任一迭代失败（已按
+        既有语义转错误文本内联在输出里，调用方可据 on_error 决定是否整体
+        路由）。单步失败以异常上抛，由调用方承接（无 on_error 时转错误文本，
+        行为与旧版一致）。
+        """
+        template = step.prompt if step.type == "agent" else step.command
+        step_vars = self._compute_variables(workflow, outputs)
+        if step.parallel_for:
+            items = split_fanout_items(outputs.get(step.parallel_for, ""))
+            if not items:
+                return None, None
+            max_items = self.config.workflow.max_fanout_items
+            truncation_note = ""
+            if len(items) > max_items:
+                truncation_note = f"…[fan-out 项数 {len(items)} 超过上限 {max_items}，已截断；请收紧前序步骤输出]"
+                items = items[:max_items]
+            sem = asyncio.Semaphore(step.max_concurrency)
+
+            async def run_item(idx: int, item: str) -> str:
+                async with sem:
+                    local_values = build_interp_values(
+                        values, {**outputs, **step_vars, "item": item, "item_index": str(idx)}
+                    )
+                    task = render_template(template, local_values)
+                    return await self._execute_with_retry(step, task, parent_ctx)
+
+            # 单项失败不拖垮整步：异常转为该项的错误文本，汇总步骤可见
+            outcomes = await asyncio.gather(
+                *[run_item(i, item) for i, item in enumerate(items)], return_exceptions=True
+            )
+            sections: list[str] = []
+            first_error: str | None = None
+            for i, out in enumerate(outcomes):
+                if isinstance(out, BaseException):
+                    err_repr = f"{type(out).__name__}: {out}"
+                    sections.append(f"### 项 {i}\n错误: {err_repr}")
+                    if first_error is None:
+                        first_error = err_repr
+                else:
+                    sections.append(f"### 项 {i}\n{out}")
+            joined = "\n\n".join(sections)
+            # 拼接总量封顶：逐项有上限但项数放大仍可产出超大输出，
+            # 封顶防级联放大（见 MAX_FANOUT_TOTAL_CHARS 注释）
+            if len(joined) > MAX_FANOUT_TOTAL_CHARS:
+                included = joined[:MAX_FANOUT_TOTAL_CHARS].count("### 项")
+                kept = included if included else 1
+                joined = (
+                    joined[:MAX_FANOUT_TOTAL_CHARS]
+                    + f"\n…[fan-out 输出超过 {MAX_FANOUT_TOTAL_CHARS} 字符总量上限，"
+                    f"仅保留前 {kept}/{len(items)} 项；请收紧前序步骤输出或调大上限]"
+                )
+            if truncation_note:
+                joined += f"\n{truncation_note}"
+            return joined, first_error
+        if step.loop:
+            # 顺序循环：逐项顺序执行，每次迭代可引用 {item} 与 {accumulated}
+            items = split_fanout_items(outputs.get(step.loop, ""))
+            if not items:
+                return None, None
+            max_items = step.max_iterations
+            truncation_note = ""
+            if len(items) > max_items:
+                truncation_note = f"…[循环项数 {len(items)} 超过上限 {max_items}，已截断]"
+                items = items[:max_items]
+            sections = []
+            accumulated_parts: list[str] = []
+            first_error = None
+            for idx, item in enumerate(items):
+                local_values = build_interp_values(
+                    values,
+                    {**outputs, **step_vars, "item": item, "item_index": str(idx),
+                     "accumulated": "\n".join(accumulated_parts)},
+                )
+                task = render_template(template, local_values)
+                try:
+                    out = await self._execute_with_retry(step, task, parent_ctx)
+                except Exception as exc:
+                    out = f"错误: {type(exc).__name__}: {exc}"
+                    if first_error is None:
+                        first_error = f"{type(exc).__name__}: {exc}"
+                sections.append(f"### 迭代 {idx + 1}\n{out}")
+                accumulated_parts.append(out)
+                await self._emit("step_progress", {"step": step.id, "iteration": idx + 1, "total": len(items)})
+            step_output = "\n\n".join(sections)
+            if truncation_note:
+                step_output += f"\n{truncation_note}"
+            return step_output, first_error
+        # 单步
+        local_values = build_interp_values(values, {**outputs, **step_vars})
+        task = render_template(template, local_values)
+        return await self._execute_with_retry(step, task, parent_ctx), None
+
+    async def _run_error_fallback(
+        self,
+        step: WorkflowStep,
+        fb_step: WorkflowStep,
+        workflow: WorkflowDef,
+        err_repr: str,
+        result: WorkflowResult,
+        values: dict[str, str],
+        parent_ctx: ToolContext,
+    ) -> None:
+        """执行 on_error 兜底步骤（支持其声明的 fan-out/loop 形态）并记录结果。
+
+        兜底可引用 {_error}（失败异常文本）与 {_failed_step}（失败步骤 id）。
+        兜底自身失败 → 双层错误文本（既有语义）；兜底为空 fan-out → 记
+        skipped 与说明。此前兜底一律当单步执行：自带 parallel_for/loop 时
+        fan-out 语义静默丢失（{item} 字面残留进 prompt）。
+        """
+        err_values = build_interp_values(
+            values,
+            {**result.outputs, **self._compute_variables(workflow, result.outputs),
+             "_error": err_repr, "_failed_step": step.id},
+        )
+        try:
+            fb_output, _fb_first_error = await self._execute_shaped(
+                fb_step, workflow, err_values, result.outputs, parent_ctx
+            )
+            if fb_output is None:
+                ref = fb_step.parallel_for or fb_step.loop
+                result.skipped.append(fb_step.id)
+                await self._emit("step_skip", {"step": fb_step.id, "reason": f"{ref} 无 fan-out 项"})
+                fb_output = f"（on_error 步骤 {fb_step.id} 无 fan-out 项，未执行）"
+        except Exception as exc2:  # noqa: BLE001 —— 兜底失败转双层错误文本，流程继续
+            fb_output = f"错误: on_error 步骤 {fb_step.id} 也失败: {type(exc2).__name__}: {exc2}"
+        if fb_step.type == "command":
+            fb_output = strip_exit_code(fb_output)
+        result.outputs[fb_step.id] = fb_output
+        if fb_step.type == "agent":
+            result.final_report = fb_output
+        await self._emit("step_done", {"step": fb_step.id, "output": fb_output})
+
+    async def _maybe_route_on_error(
+        self,
+        step: WorkflowStep,
+        err_repr: str,
+        workflow: WorkflowDef,
+        result: WorkflowResult,
+        values: dict[str, str],
+        parent_ctx: ToolContext,
+        on_error_consumed: set[str],
+    ) -> bool:
+        """声明了 on_error 且兜底可用时路由到兜底步骤；返回是否已路由。
+
+        路由时原步骤产出「错误: …（已路由到 X）」供下游诊断（与既有
+        单步路由口径一致），兜底结果记 outputs[fb.id]，on_error_consumed
+        防主循环重复执行覆盖兜底结果。
+        """
+        if not step.on_error:
+            return False
+        fb = next((s for s in workflow.steps if s.id == step.on_error), None)
+        if fb is None or fb.id in result.outputs:
+            return False
+        await self._emit("step_error", {"step": step.id, "message": f"路由到 on_error: {err_repr}"})
+        result.outputs[step.id] = f"错误: {err_repr}（已路由到 {fb.id}）"
+        result.skipped.append(step.id)
+        await self._run_error_fallback(step, fb, workflow, err_repr, result, values, parent_ctx)
+        on_error_consumed.add(fb.id)
+        await self._emit("step_error", {"step": step.id, "message": f"已被 on_error 步骤 {fb.id} 替代"})
+        return True
+
     async def _execute_else_step(
-        self, step: WorkflowStep, result: WorkflowResult, values: dict[str, str], parent_ctx: ToolContext
+        self,
+        step: WorkflowStep,
+        workflow: WorkflowDef,
+        result: WorkflowResult,
+        values: dict[str, str],
+        parent_ctx: ToolContext,
+        on_error_consumed: set[str],
     ) -> None:
         """执行 else_step 备选分支（when 为假时路由到此）。
 
-        备选步骤自身不再求 when（直接执行）；输出写入 result.outputs
-        供后续步骤引用。与主步骤共用同一执行管线（agent/command）。
+        备选步骤自身不再求 when（直接执行）；与主路径同一执行管线
+        （_execute_shaped）：fan-out 项数上限、总量封顶、派生变量注入、
+        on_error 路由全部同口径——旧实现内联执行绕过两项总量防护、不注入
+        派生变量、异常不走 on_error，同一步骤经 else 路径行为不一致。
         """
-        template = step.prompt if step.type == "agent" else step.command
         await self._emit("step_start", {"step": step.id, "type": step.type, "reason": "else 分支"})
-        local_values = build_interp_values(values, result.outputs)
-        task = render_template(template, local_values)
-        if step.parallel_for:
-            items = split_fanout_items(result.get(step.parallel_for))
-            if not items:
-                result.skipped.append(step.id)
-                await self._emit("step_skip", {"step": step.id, "reason": f"{step.parallel_for} 无 fan-out 项"})
+        try:
+            step_output, first_error = await self._execute_shaped(
+                step, workflow, values, result.outputs, parent_ctx
+            )
+        except Exception as exc:  # noqa: BLE001 —— 无 on_error 时转错误文本继续（既有语义）
+            err_repr = f"{type(exc).__name__}: {exc}"
+            if await self._maybe_route_on_error(step, err_repr, workflow, result, values, parent_ctx, on_error_consumed):
                 return
-            sem = asyncio.Semaphore(step.max_concurrency)
-
-            async def run_item(idx: int, item: str, _sem: asyncio.Semaphore = sem, _step: WorkflowStep = step) -> str:
-                async with _sem:
-                    local_values = build_interp_values(values, {**result.outputs, "item": item, "item_index": str(idx)})
-                    task = render_template(template, local_values)
-                    return await self._execute_with_retry(_step, task, parent_ctx)
-
-            outcomes = await asyncio.gather(*[run_item(i, item) for i, item in enumerate(items)], return_exceptions=True)
-            sections = []
-            for i, out in enumerate(outcomes):
-                if isinstance(out, BaseException):
-                    sections.append(f"### 项 {i}\n错误: {type(out).__name__}: {out}")
-                else:
-                    sections.append(f"### 项 {i}\n{out}")
-            step_output = "\n\n".join(sections)
+            step_output = f"错误: 步骤 {step.id} 执行失败（已重试 {self.config.workflow.step_retries} 次）: {err_repr}"
         else:
-            try:
-                step_output = await self._execute_with_retry(step, task, parent_ctx)
-            except Exception as exc:
-                step_output = f"错误: 步骤 {step.id} 执行失败（已重试 {self.config.workflow.step_retries} 次）: {type(exc).__name__}: {exc}"
+            if step_output is None:
+                ref = step.parallel_for or step.loop
+                result.skipped.append(step.id)
+                await self._emit("step_skip", {"step": step.id, "reason": f"{ref} 无 fan-out 项"})
+                return
+            if first_error and step.on_error:
+                if await self._maybe_route_on_error(step, first_error, workflow, result, values, parent_ctx, on_error_consumed):
+                    return
         if step.type == "command":
             step_output = strip_exit_code(step_output)
         result.outputs[step.id] = step_output
@@ -296,7 +464,9 @@ class WorkflowEngine:
                     if step.else_step:
                         else_step = next((s for s in steps_in_order if s.id == step.else_step), None)
                         if else_step and else_step.id not in result.outputs and else_step.id not in result.skipped:
-                            await self._execute_else_step(else_step, result, values, parent_ctx)
+                            await self._execute_else_step(
+                                else_step, workflow, result, values, parent_ctx, on_error_consumed
+                            )
                             else_consumed.add(else_step.id)
                     continue
                 else:
@@ -318,126 +488,30 @@ class WorkflowEngine:
                 result.skipped.append(step.id)
                 await self._emit("step_skip", {"step": step.id, "reason": f"{step.skip_if_empty} 为空"})
                 continue
-            template = step.prompt if step.type == "agent" else step.command
             await self._emit("step_start", {"step": step.id, "type": step.type})
-            # 派生变量：从已完成步骤输出计算，注入模板上下文（{var_name} 可引用）
-            step_vars = self._compute_variables(workflow, result.outputs)
-
-            if step.parallel_for:
-                items = split_fanout_items(result.get(step.parallel_for))
-                if not items:
-                    result.skipped.append(step.id)
-                    await self._emit("step_skip", {"step": step.id, "reason": f"{step.parallel_for} 无 fan-out 项"})
-                    continue
-                max_items = self.config.workflow.max_fanout_items
-                truncation_note = ""
-                if len(items) > max_items:
-                    truncation_note = f"…[fan-out 项数 {len(items)} 超过上限 {max_items}，已截断；请收紧前序步骤输出]"
-                    items = items[:max_items]
-                sem = asyncio.Semaphore(step.max_concurrency)
-                current_template = template
-
-                async def run_item(
-                    idx: int,
-                    item: str,
-                    _sem: asyncio.Semaphore = sem,
-                    _tpl: str = current_template,
-                    _step: WorkflowStep = step,
-                    _vars: dict[str, str] = step_vars,
-                ) -> str:
-                    async with _sem:
-                        local_values = build_interp_values(values, {**result.outputs, **_vars, "item": item, "item_index": str(idx)})
-                        task = render_template(_tpl, local_values)
-                        return await self._execute_with_retry(_step, task, parent_ctx)
-
-                # 单项失败不拖垮整步：异常转为该项的错误文本，汇总步骤可见
-                outcomes = await asyncio.gather(
-                    *[run_item(i, item) for i, item in enumerate(items)], return_exceptions=True
+            # 统一执行：fan-out / loop / 单步三形态同管线；
+            # on_error 路由对三种形态一致生效（单步走异常分支，
+            # fan-out/loop 走 first_error 分支）
+            try:
+                step_output, first_error = await self._execute_shaped(
+                    step, workflow, values, result.outputs, parent_ctx
                 )
-                sections = []
-                for i, out in enumerate(outcomes):
-                    if isinstance(out, BaseException):
-                        sections.append(f"### 项 {i}\n错误: {type(out).__name__}: {out}")
-                    else:
-                        sections.append(f"### 项 {i}\n{out}")
-                joined = "\n\n".join(sections)
-                # 拼接总量封顶：逐项有上限但项数放大仍可产出超大输出，
-                # 封顶防级联放大（见 MAX_FANOUT_TOTAL_CHARS 注释）
-                if len(joined) > MAX_FANOUT_TOTAL_CHARS:
-                    included = joined[:MAX_FANOUT_TOTAL_CHARS].count("### 项")
-                    kept = included if included else 1
-                    joined = (
-                        joined[:MAX_FANOUT_TOTAL_CHARS]
-                        + f"\n…[fan-out 输出超过 {MAX_FANOUT_TOTAL_CHARS} 字符总量上限，"
-                        f"仅保留前 {kept}/{len(items)} 项；请收紧前序步骤输出或调大上限]"
-                    )
-                if truncation_note:
-                    joined += f"\n{truncation_note}"
-                step_output = joined
-            elif step.loop:
-                # 顺序循环：逐项顺序执行，每次迭代可引用 {item} 与 {accumulated}
-                items = split_fanout_items(result.get(step.loop))
-                if not items:
-                    result.skipped.append(step.id)
-                    await self._emit("step_skip", {"step": step.id, "reason": f"{step.loop} 无循环项"})
+            except Exception as exc:  # noqa: BLE001 —— 单步重试耗尽；无 on_error 时转错误文本（既有语义）
+                err_repr = f"{type(exc).__name__}: {exc}"
+                if await self._maybe_route_on_error(step, err_repr, workflow, result, values, parent_ctx, on_error_consumed):
                     continue
-                max_items = step.max_iterations
-                truncation_note = ""
-                if len(items) > max_items:
-                    truncation_note = f"…[循环项数 {len(items)} 超过上限 {max_items}，已截断]"
-                    items = items[:max_items]
-                sections = []
-                accumulated_parts: list[str] = []
-                for idx, item in enumerate(items):
-                    local_values = build_interp_values(
-                        values,
-                        {**result.outputs, **step_vars, "item": item, "item_index": str(idx),
-                         "accumulated": "\n".join(accumulated_parts)},
-                    )
-                    task = render_template(template, local_values)
-                    try:
-                        out = await self._execute_with_retry(step, task, parent_ctx)
-                    except Exception as exc:
-                        out = f"错误: {type(exc).__name__}: {exc}"
-                    sections.append(f"### 迭代 {idx + 1}\n{out}")
-                    accumulated_parts.append(out)
-                    await self._emit("step_progress", {"step": step.id, "iteration": idx + 1, "total": len(items)})
-                step_output = "\n\n".join(sections)
-                if truncation_note:
-                    step_output += f"\n{truncation_note}"
+                step_output = f"错误: 步骤 {step.id} 执行失败（已重试 {self.config.workflow.step_retries} 次）: {err_repr}"
             else:
-                local_values = build_interp_values(values, {**result.outputs, **step_vars})
-                task = render_template(template, local_values)
-                # 错误路由：执行抛异常时路由到 on_error_step（兜底路径）
-                on_error_step = None
-                if step.on_error:
-                    on_error_step = next((s for s in steps_in_order if s.id == step.on_error), None)
-                try:
-                    step_output = await self._execute_with_retry(step, task, parent_ctx)
-                except Exception as exc:
-                    if on_error_step and on_error_step.id not in result.outputs:
-                        # 路由到 on_error 步骤（兜底路径产出结果），本步骤标记为失败但不产出错误文本
-                        await self._emit("step_error", {"step": step.id, "message": f"路由到 on_error: {type(exc).__name__}: {exc}"})
-                        result.outputs[step.id] = f"错误: {type(exc).__name__}: {exc}（已路由到 {on_error_step.id}）"
-                        result.skipped.append(step.id)  # 标记原步骤为 skipped（被 on_error 替代）
-                        # 执行 on_error 步骤
-                        err_template = on_error_step.prompt if on_error_step.type == "agent" else on_error_step.command
-                        err_values = build_interp_values(values, {**result.outputs, **step_vars, "_error": f"{type(exc).__name__}: {exc}", "_failed_step": step.id})
-                        err_task = render_template(err_template, err_values)
-                        try:
-                            step_output = await self._execute_with_retry(on_error_step, err_task, parent_ctx)
-                        except Exception as exc2:
-                            step_output = f"错误: on_error 步骤 {on_error_step.id} 也失败: {type(exc2).__name__}: {exc2}"
-                        if on_error_step.type == "command":
-                            step_output = strip_exit_code(step_output)
-                        result.outputs[on_error_step.id] = step_output
-                        on_error_consumed.add(on_error_step.id)  # 主循环走到它时跳过（兜底结果不覆盖）
-                        if on_error_step.type == "agent":
-                            result.final_report = step_output
-                        await self._emit("step_done", {"step": on_error_step.id, "output": step_output})
-                        await self._emit("step_error", {"step": step.id, "message": f"已被 on_error 步骤 {on_error_step.id} 替代"})
+                if step_output is None:
+                    ref = step.parallel_for or step.loop
+                    result.skipped.append(step.id)
+                    await self._emit("step_skip", {"step": step.id, "reason": f"{ref} 无 fan-out 项"})
+                    continue
+                if first_error and step.on_error:
+                    # fan-out/loop 部分失败：声明 on_error 即整体路由到兜底
+                    # （项级失败通常是系统性故障，部分成功结果由兜底步骤处置）
+                    if await self._maybe_route_on_error(step, first_error, workflow, result, values, parent_ctx, on_error_consumed):
                         continue
-                    step_output = f"错误: 步骤 {step.id} 执行失败（已重试 {self.config.workflow.step_retries} 次）: {type(exc).__name__}: {exc}"
             if step.type == "command":
                 step_output = strip_exit_code(step_output)
 

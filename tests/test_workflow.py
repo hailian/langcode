@@ -1153,3 +1153,165 @@ async def test_on_error_step_not_reexecuted_by_main_loop(engine_env):
     assert "RuntimeError" in call_log[0], "兜底 prompt 应含 {_error} 注入"
     assert "兜底结果" in result.get("recovery")
     assert "recovery" in result.skipped, "被 on_error 消费的步骤标记 skipped"
+
+
+# ---- on_error 全分支覆盖 + else 路径与主路径同口径（高5/高6 修复）----
+
+def _broken_recovery_profiles(tmp_path):
+    """创建 broken（持续失败）与 recovery（兜底）两个自定义 profile。"""
+    agents_dir = tmp_path / ".langcode" / "agents"
+    agents_dir.mkdir(parents=True, exist_ok=True)
+    (agents_dir / "broken.md").write_text("---\nname: broken\ndescription: 持续失败的模型\n---\n", encoding="utf-8")
+    (agents_dir / "recovery.md").write_text("---\nname: recovery\ndescription: 兜底修复\n---\n", encoding="utf-8")
+    return discover_agents(tmp_path)
+
+
+def _failing_model_factory(profile):
+    if profile.name == "broken":
+        class FailingModel(MockModel):
+            def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+                raise RuntimeError("子代理持续崩溃")
+
+            def _stream(self, messages, stop=None, run_manager=None, **kwargs):
+                raise RuntimeError("子代理持续崩溃")
+                yield  # pragma: no cover
+        return FailingModel.from_steps([])
+    return MockModel.reply(f"输出-{profile.name}")
+
+
+async def test_on_error_routes_fanout_item_failure(engine_env):
+    """fan-out 步骤任一项失败时整体路由到 on_error 兜底。
+
+    旧实现 on_error 逻辑只在普通步骤分支——parallel_for 声明 on_error
+    永不触发，单项失败静默转错误文本。
+    """
+    config, registry, profiles, tmp_path, ctx = engine_env
+    profiles = _broken_recovery_profiles(tmp_path)
+    engine = WorkflowEngine(
+        config, registry, profiles, tmp_path,
+        model_factory=lambda p: (
+            MockModel.reply("发现 A\n发现 B") if p.name == "explore"
+            else MockModel.reply("输出-recovery") if p.name == "recovery"
+            else _failing_model_factory(p)
+        ),
+    )
+    wf = WorkflowDef.model_validate(
+        _wf_dict([
+            {"id": "scan", "type": "agent", "agent": "explore", "prompt": "扫描"},
+            {"id": "review", "type": "agent", "agent": "broken", "prompt": "复核 {item}",
+             "parallel_for": "scan", "on_error": "recovery"},
+            {"id": "recovery", "type": "agent", "agent": "recovery", "prompt": "兜底 {_failed_step}"},
+        ])
+    )
+    # explore 输出两行 → fan-out 两项，两项全部失败 → 整步路由
+    result = await engine.run(wf, {}, ctx)
+    assert "已路由到 recovery" in result.get("review"), result.get("review")
+    assert result.get("recovery") == "输出-recovery"
+    assert "recovery" in result.skipped  # 兜底被路由消费，主循环跳过
+
+
+async def test_on_error_routes_loop_iteration_failure(engine_env):
+    """loop 步骤迭代失败时路由到 on_error 兜底（旧实现 on_error 静默失效）。"""
+    config, registry, profiles, tmp_path, ctx = engine_env
+    profiles = _broken_recovery_profiles(tmp_path)
+    engine = WorkflowEngine(
+        config, registry, profiles, tmp_path,
+        model_factory=lambda p: (
+            MockModel.reply("发现 A\n发现 B") if p.name == "explore"
+            else MockModel.reply("输出-recovery") if p.name == "recovery"
+            else _failing_model_factory(p)
+        ),
+    )
+    wf = WorkflowDef.model_validate(
+        _wf_dict([
+            {"id": "scan", "type": "agent", "agent": "explore", "prompt": "扫描"},
+            {"id": "fix", "type": "agent", "agent": "broken", "prompt": "修复 {item}",
+             "loop": "scan", "on_error": "recovery"},
+            {"id": "recovery", "type": "agent", "agent": "recovery", "prompt": "兜底"},
+        ])
+    )
+    result = await engine.run(wf, {}, ctx)
+    assert "已路由到 recovery" in result.get("fix"), result.get("fix")
+    assert result.get("recovery") == "输出-recovery"
+
+
+async def test_on_error_fallback_supports_fanout(engine_env):
+    """兜底步骤自带 parallel_for 时按 fan-out 执行（旧实现被当单步，fan-out 语义丢失）。"""
+    config, registry, profiles, tmp_path, ctx = engine_env
+    profiles = _broken_recovery_profiles(tmp_path)
+    engine = WorkflowEngine(
+        config, registry, profiles, tmp_path,
+        model_factory=lambda p: (
+            MockModel.reply("发现 A\n发现 B") if p.name == "explore"
+            else MockModel.reply("输出-recovery") if p.name == "recovery"
+            else _failing_model_factory(p)
+        ),
+    )
+    wf = WorkflowDef.model_validate(
+        _wf_dict([
+            {"id": "scan", "type": "agent", "agent": "explore", "prompt": "扫描"},
+            {"id": "risky", "type": "agent", "agent": "broken", "prompt": "危险", "on_error": "fb"},
+            {"id": "fb", "type": "agent", "agent": "recovery", "prompt": "逐项修复 {item}", "parallel_for": "scan"},
+        ])
+    )
+    result = await engine.run(wf, {}, ctx)
+    # scan 两行 → 兜底按 fan-out 出两个分节（旧实现单步执行，0 个分节、{item} 字面残留）
+    assert result.get("fb").count("### 项") == 2, result.get("fb")
+    assert "{item}" not in result.get("fb")
+
+
+async def test_else_fanout_applies_guards_and_variables(engine_env):
+    """else 分支 fan-out 与主路径同口径：项数上限、总量封顶、派生变量注入。
+
+    旧实现 _execute_else_step 内联执行——无 max_fanout_items 截断、
+    无 MAX_FANOUT_TOTAL_CHARS 封顶、不注入派生变量。
+    """
+    config, registry, profiles, tmp_path, ctx = engine_env
+    config = config.model_copy(
+        update={"workflow": config.workflow.model_copy(update={"max_fanout_items": 2})}
+    )
+    engine = WorkflowEngine(
+        config, registry, profiles, tmp_path,
+        model_factory=lambda p: MockModel.reply(f"输出-{p.name}"),
+        approval_broker=AllowAllBroker(),  # command 步骤免确认
+    )
+    wf = WorkflowDef.model_validate(
+        _wf_dict([
+            {"id": "scan", "type": "command", "command": "printf 'i1\\ni2\\ni3\\n'"},
+            {"id": "gate", "type": "agent", "agent": "explore", "prompt": "判断",
+             "when": "scan contains 'NEVER_MATCH'", "else_step": "review"},
+            {"id": "review", "type": "command", "command": "echo V={v} ITEM={item}", "parallel_for": "scan"},
+        ], variables={"v": "前缀[{scan}]"})
+    )
+    result = await engine.run(wf, {}, ctx)
+    out = result.get("review")
+    assert out.count("### 项") == 2, out  # 3 项截断到上限 2
+    assert "超过上限" in out
+    assert "ITEM=i3" not in out  # 第 3 项被截断
+    assert "前缀[i1" in out, out  # 派生变量在 else 分支同样注入
+
+
+async def test_else_step_failure_routes_to_on_error(engine_env):
+    """else 分支步骤失败同样路由到 on_error（旧实现 else 内联捕获，on_error 失效）。"""
+    config, registry, profiles, tmp_path, ctx = engine_env
+    profiles = _broken_recovery_profiles(tmp_path)
+    engine = WorkflowEngine(
+        config, registry, profiles, tmp_path,
+        model_factory=lambda p: (
+            MockModel.reply("输出-explore") if p.name == "explore"
+            else MockModel.reply("输出-recovery") if p.name == "recovery"
+            else _failing_model_factory(p)
+        ),
+    )
+    wf = WorkflowDef.model_validate(
+        _wf_dict([
+            {"id": "scan", "type": "agent", "agent": "explore", "prompt": "扫描"},
+            {"id": "gate", "type": "agent", "agent": "explore", "prompt": "判断",
+             "when": "scan contains 'NEVER_MATCH'", "else_step": "boom"},
+            {"id": "boom", "type": "agent", "agent": "broken", "prompt": "炸", "on_error": "fb"},
+            {"id": "fb", "type": "agent", "agent": "recovery", "prompt": "兜底"},
+        ])
+    )
+    result = await engine.run(wf, {}, ctx)
+    assert "已路由到 fb" in result.get("boom"), result.get("boom")
+    assert result.get("fb") == "输出-recovery"
