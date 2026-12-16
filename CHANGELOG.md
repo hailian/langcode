@@ -21,6 +21,10 @@
 - 会话规则 TTL（`permission.session_rules_ttl_seconds`）：长期会话下「总是允许」规则永久累积放大授权的风险化解——配置有限值（秒）后规则在授予 N 秒自动失效（`match` 不再命中、`list_entries` 展示口径同步过滤过期条目）；默认 None 永不过期，兼容既有行为。授予时刻用 `time.monotonic()`（不受系统时间回拨影响），同模式重复批准保留首次授予时刻（TTL 从首次计起）（`config/models.py`、`permission/service.py`、`tests/test_permission.py`）。
 - 结构化日志：`langcode/logging.py`（零依赖标准库 logging 封装）——`setup_logging()` 从 CLI 入口初始化一次（幂等不覆盖已有 handler），支持 `langcode_LOG_LEVEL`（默认 WARNING，终端不刷屏）、`langcode_LOG_FILE`（落盘文件）、`langcode_LOG_FORMAT=json`（结构化行，方便日志聚合）；`get_logger()` 自动加 `langcode.` 前缀，审计日志走 `tool.audit`/`permission.audit` 命名空间——工具调用（scheduler 执行后）与权限判定（gate check 后）按 DEBUG 记录工具名/参数摘要/判定结果/session_id；排查线上问题时 `langcode_LOG_LEVEL=DEBUG` 即可开启全链路追溯（`logging.py`、`agent/scheduler.py`、`permission/pipeline.py`）。
 
+### Changed
+
+- REPL 拆分 God class：`repl/app.py` 单类约 20 项职责、`__init__` 136 行，watcher/审批协议与命令管理/会话/集成全部耦合在一个 1400+ 行文件里，测试只能靠整体注入驱动。按职责拆为四个 mixin 模块——Esc 中断监听与回合期输入队列（`repl/esc_input.py`，转义序列状态机 `escape_sequence_complete` 一并独立）、图片输入多模态构造（`repl/images.py`）、会话生命周期/配置重载/手动压缩（`repl/session_ops.py`）、hooks/MCP/子代理/技能/workflow 桥接（`repl/integrations.py`）；`REPLApp` 保留装配（各 mixin 的 `_init_*` 钩子）与主循环（审批协议、权限模式切换、prompt 会话、`process_input`/`_run_turn`/`run_once`/`run_interactive`）。对外表面零变化：属性、方法名、`__init__` 签名、`build_model` monkeypatch 目标、`MAX_SUBAGENT_DEPTH`/`MAX_STOP_HOOK_CONTINUES` 导出全部不变。补表面契约回归测试：组装结构（四 mixin）+ 40 余个依赖方法逐一锁定（`repl/app.py`、`repl/esc_input.py`、`repl/images.py`、`repl/session_ops.py`、`repl/integrations.py`、`tests/test_repl.py`）。
+
 ### Fixed
 
 - 三套标识符字符集不一致，带连字符的 id 同一引用两种行为：模板渲染正则只认 `[a-zA-Z0-9_]+`（engine.render_template）、step id 却允许连字符（schema pattern 含 `-`）、条件器引用正则也含 `-`（`_REF_RE`，实为未使用死代码）——`{my-step}` 在 prompt 里原样保留不渲染、在 when 里却正常求值。统一为 `[a-zA-Z0-9_]+`（模板渲染既成口径）：step id pattern 收紧（pydantic 加载期报错）、变量名/输入名在 validate_graph 校验（带中文错误说明，CLI `k=v` 可传连字符输入名但模板不渲染的同病一并封堵）、条件器未使用的 `_REF_RE` 删除。补回归：连字符 step id 加载期报错（旧代码放行）、变量名/输入名连字符报错、下划线命名不误伤且模板可引用（旧代码实测放行）（`workflow/schema.py`、`workflow/conditions.py`、`tests/test_workflow.py`）。

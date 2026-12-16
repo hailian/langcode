@@ -25,7 +25,7 @@ CI（`.github/workflows/ci.yml`）：Python 3.10–3.12 矩阵跑 ruff + pytest 
 - **权限**：`permission/service.py` 八级判定（deny > plan > critical > yolo > ask > allow > 会话规则 > 模式默认）。deny 不受元字符防护约束（meta_tail_matches=True），其余表受。fail-closed 兜底（DenyAllStub/DenyAllBroker）。交互审批 `InteractiveApprovalBroker` 支持 threading.Event 中断（Esc 中断时审批自动拒绝）+ pending_observer 挂起标记（审批期间 Esc watcher 让出 stdin fd），REPLApp 双镜像（threading.Event broker 轮询 + asyncio.Event watcher 置位，回合结束统一复位）。
 - **子代理**：`SubagentRunner` 独立子图 + 工具裁剪；permission_service/dispatcher 为可选注入（REPL 传活动服务实现互通）。深度上限 `MAX_SUBAGENT_DEPTH = 3`（repl/app.py），超限拒绝派发。
 - **workflow**：YAML → schema 校验 → depends_on 拓扑排序；parallel_for/skip_if_empty 要求声明序，depends_on 不要求。
-- **REPL**：`repl/app.py`（~1100 行）是装配与主循环；slash 命令挂起协程走 `app._pending_async`（同步 handler 里 `app._pending_async = awaitable`）。回合中按键由 Esc watcher 入 `_input_queue`（仅事件循环线程访问，按 `\n`/`\r` 切行），回合结束后自动依次执行；`/queue`/`/queue clear` 命令查看清空。
+- **REPL**：`repl/app.py` 是装配与主循环（审批协议/权限模式/输入处理），职责 mixin 拆分——Esc 监听与输入队列 `repl/esc_input.py`、图片输入 `repl/images.py`、会话生命周期与配置重载 `repl/session_ops.py`、hooks/MCP/子代理/workflow 桥接 `repl/integrations.py`；slash 命令挂起协程走 `app._pending_async`（同步 handler 里 `app._pending_async = awaitable`）。回合中按键由 Esc watcher 入 `_input_queue`（仅事件循环线程访问，按 `\n`/`\r` 切行），回合结束后自动依次执行；`/queue`/`/queue clear` 命令查看清空。
 - **审批线程**：`InteractiveApprovalBroker._ask` 在 `to_thread` 线程内跑 cbreak `select(50ms)+os.read` 轮询（非阻塞 input()）；broker 线程内 rich `console.print` 沿用既有口径，渲染不引入新通道。
 
 ## 约定
@@ -47,7 +47,7 @@ CI（`.github/workflows/ci.yml`）：Python 3.10–3.12 矩阵跑 ruff + pytest 
 
 - `langcode -p ""` 显式报错（不是落交互）；`/` 开头输入先查命令表，未命中交给模型。
 - auto compact 摘要以 HumanMessage 注入（GLM 要求请求含 user 消息）。
-- Esc 监听带转义序列状态机（`_escape_sequence_complete`），孤立 ESC 经宽限窗确认才中断；headless 关闭监听。
+- Esc 监听带转义序列状态机（`escape_sequence_complete`，`repl/esc_input.py`），孤立 ESC 经宽限窗确认才中断；headless 关闭监听。
 - tools/_truncate 输出是中文「输出已截断：原始 N 字符 > M 上限」——下游正则/断言按此文案对齐。
 - /reload 会作废已构建的 runner（构建期捕获了模型/权限服务，替换属性无效）。
 

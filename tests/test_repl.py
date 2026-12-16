@@ -1860,3 +1860,52 @@ async def test_image_oversize_skips_read_and_rechecks_actual_bytes(tmp_path, mon
         assert await app._image_content(str(big)) is None
     finally:
         REPLApp.MAX_IMAGE_BYTES = old_limit
+
+
+def test_repl_split_surface_contract():
+    """缺点 21 拆分后的表面契约：职责分散到四个 mixin 文件，REPLApp 属性与方法一个不少。
+
+    测试与嵌入方直接访问大量 REPLApp 内部属性（_input_queue/_approval_epoch 等），
+    拆分若丢了任何表面，注入式测试全部失明——此测试锁定组装结构与外部表面。
+    """
+    import langcode.repl.app as app_module
+    from langcode.repl.app import MAX_STOP_HOOK_CONTINUES, MAX_SUBAGENT_DEPTH, REPLApp
+    from langcode.repl.esc_input import EscInputMixin
+    from langcode.repl.images import ImageInputMixin
+    from langcode.repl.integrations import IntegrationMixin
+    from langcode.repl.session_ops import SessionOpsMixin
+
+    # 组装结构：四个职责 mixin（Esc 监听与输入队列 / 图片输入 / 会话生命周期 / 集成桥接）
+    for mixin in (EscInputMixin, ImageInputMixin, SessionOpsMixin, IntegrationMixin):
+        assert issubclass(REPLApp, mixin), f"REPLApp 缺少 {mixin.__name__}"
+    # 历史符号契约：测试从 app 模块导入这两个上限常量
+    assert MAX_SUBAGENT_DEPTH == 3
+    assert MAX_STOP_HOOK_CONTINUES == 3
+    # 表面契约：测试与嵌入方依赖的方法拆分后一个不少（可调用、且在类上可寻址）
+    required_methods = [
+        # 主循环与输入
+        "process_input", "run_once", "run_interactive", "handle_command",
+        "build_callbacks", "_run_turn", "_render_context_usage",
+        # 权限与审批协议
+        "set_permission_mode", "cycle_permission_mode", "_make_interactive_broker",
+        "_on_approval_esc", "_set_approval_pending",
+        # Esc 监听与输入队列（esc_input.py）
+        "_esc_watch", "_esc_watch_enabled", "_esc_stdin_fd", "_esc_note",
+        "_enqueue_input", "_drain_input_queue", "_drain_and_submit_queue",
+        # 图片输入（images.py）
+        "_image_content", "_read_image_bytes",
+        # 会话生命周期（session_ops.py）
+        "_ensure_session", "aclose", "reload_config", "new_session",
+        "resume_session", "delete_session_async", "clear_history",
+        "_compose_session_title", "_maybe_title_session", "compact_now",
+        "_build_compaction_model",
+        # 集成桥接（integrations.py）
+        "run_workflow", "_register_mcp_tools", "_dispatch_subagent",
+        "_pre_tool_hook", "_post_tool_hook", "_forward_subagent_event",
+        "_log_hook_failures", "_on_tool_output", "_on_compaction",
+        "_render_step_event",
+    ]
+    for name in required_methods:
+        assert callable(getattr(REPLApp, name, None)), f"REPLApp 缺少方法 {name}"
+    # build_model 仍是 app 模块属性（runner property 与压缩模型构建的 monkeypatch 目标）
+    assert callable(app_module.build_model)
