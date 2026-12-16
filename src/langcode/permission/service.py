@@ -151,6 +151,9 @@ class PermissionService:
         if tool_name != "bash" or not self.critical_bash_patterns:
             return None
         command = str(args.get("command", "")).lower()
+        # 空白归一化：多空格/tab 分隔的变体（`rm  -rf /`、`rm\t-rf /`）不再
+        # 逃过字面子串匹配；归一化只收紧命中面——边界判断同样基于归一化文本
+        command = " ".join(command.split())
         for pattern in self.critical_bash_patterns:
             needle = pattern.lower()
             if " " in needle:

@@ -731,3 +731,18 @@ def test_session_rules_ttl_from_config(registry, monkeypatch):
     )
     # 过期条目不出现在 /permissions 展示口径中
     assert service.session_rules.list_entries() == []
+
+
+def test_critical_bash_patterns_match_whitespace_and_flagswap_variants():
+    """空白变体（双空格/tab）与 flag 换序（rm -fr）必须命中危险模式。
+
+    旧实现字面子串匹配——`rm  -rf /`（双空格）、tab 分隔不命中，
+    yolo 下静默放行；README「critical 除外」承诺对这些平凡变体失效。
+    """
+    service = PermissionService(mode="yolo")
+    for cmd in ("rm  -rf /", "rm\t-rf /", "rm -fr /", "echo x; rm  -rf /", "rm -fr ~"):
+        hit = service._critical_bash_hit("bash", {"command": cmd})
+        assert hit is not None, f"{cmd!r} 未命中危险模式"
+    # 归一化不放宽既有边界：安全路径不误报
+    assert service._critical_bash_hit("bash", {"command": "rm -rf /tmp/x"}) is None
+    assert service._critical_bash_hit("bash", {"command": "rm -fr /tmp/x"}) is None
