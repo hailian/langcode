@@ -1338,3 +1338,68 @@ async def test_variables_can_reference_earlier_variables(engine_env):
     result = await engine.run(wf, {}, ctx)
     out = result.get("use")
     assert "WRAPPED=[CRITICAL-a]" in out, out  # wrapped 引用了先声明的 raw（旧代码 {raw} 字面残留）
+
+
+# ---- else_step/on_error 引用加载期校验（中9 修复）----
+
+def test_validate_graph_rejects_missing_else_step_ref():
+    """else_step 引用不存在的步骤必须加载期报错（旧实现静默：when 为假时什么都不发生）。"""
+    wf = WorkflowDef.model_validate(
+        _wf_dict([
+            {"id": "gate", "type": "agent", "prompt": "p", "when": "x contains 'y'", "else_step": "typo"},
+            {"id": "other", "type": "agent", "prompt": "q"},
+        ])
+    )
+    with pytest.raises(ValueError, match="else_step 引用了不存在"):
+        wf.validate_graph()
+
+
+def test_validate_graph_rejects_missing_on_error_ref():
+    """on_error 引用不存在的步骤必须加载期报错（旧实现静默退化为错误文本路径）。"""
+    wf = WorkflowDef.model_validate(
+        _wf_dict([
+            {"id": "risky", "type": "agent", "prompt": "p", "on_error": "typo"},
+        ])
+    )
+    with pytest.raises(ValueError, match="on_error 引用了不存在"):
+        wf.validate_graph()
+
+
+def test_validate_graph_rejects_self_on_error():
+    """on_error 指向自身必须加载期报错（失败即路由到自己，语义死循环）。"""
+    wf = WorkflowDef.model_validate(
+        _wf_dict([
+            {"id": "risky", "type": "agent", "prompt": "p", "on_error": "risky"},
+        ])
+    )
+    with pytest.raises(ValueError, match="不能指向自身"):
+        wf.validate_graph()
+
+
+def test_validate_graph_rejects_else_step_declared_before_when_step():
+    """else_step 必须在触发步骤之后执行（拓扑序；同级按声明序）。
+
+    else 分支声明在 when 步骤之前时会被当普通步骤先行执行完，
+    when 为假的路由落空，if/else 语义被破坏——旧实现无此约束。
+    """
+    wf = WorkflowDef.model_validate(
+        _wf_dict([
+            {"id": "else_branch", "type": "agent", "prompt": "备选"},
+            {"id": "gate", "type": "agent", "prompt": "判断", "when": "x contains 'y'", "else_step": "else_branch"},
+        ])
+    )
+    with pytest.raises(ValueError, match="必须在本步骤之后"):
+        wf.validate_graph()
+
+
+def test_validate_graph_allows_else_step_after_depends_on_reorder():
+    """声明序在前但 depends_on 保证执行序在后：合法（拓扑序判断而非纯声明序）。"""
+    wf = WorkflowDef.model_validate(
+        _wf_dict([
+            {"id": "else_branch", "type": "agent", "prompt": "{gate}"},
+            {"id": "gate", "type": "agent", "prompt": "判断", "when": "x contains 'y'", "else_step": "else_branch"},
+        ])
+    )
+    # else_branch depends_on gate → 拓扑序保证 gate 先执行
+    wf.steps[0].depends_on = ["gate"]
+    wf.validate_graph()  # 不抛

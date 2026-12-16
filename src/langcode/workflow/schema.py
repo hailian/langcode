@@ -104,6 +104,7 @@ class WorkflowDef(pydantic.BaseModel):
     def validate_graph(self) -> None:
         """结构校验：id 唯一、依赖无环、parallel_for/skip_if_empty 只向前、引用合法。"""
         seen: set[str] = set()
+        step_ids = {step.id for step in self.steps}
         # depends_on 的"必须先跑"边（dep -> step），用于判断引用步骤是否
         # 保证在引用方之前执行：声明序在前 ≠ 执行序在前（拓扑排序可因
         # depends_on 翻转声明序），仅声明序校验会放行"执行时尚未产出"的引用
@@ -127,12 +128,21 @@ class WorkflowDef(pydantic.BaseModel):
                     evaluate_when(step.when, {})  # 空 outputs 仅验证语法
                 except ValueError as exc:
                     raise ValueError(f"步骤 {step.id} 的 when 表达式语法错误: {exc}") from exc
-            # else_step 引用必须在 steps 列表中声明
-            if step.else_step and step.else_step == step.id:
-                raise ValueError(f"步骤 {step.id} 的 else_step 不能指向自身")
+            # else_step/on_error 引用存在性与自引用（加载期报错，不留到运行时）
+            # ——旧实现无此校验：typo 的 else_step 在 when 为假时静默什么都不
+            # 发生，typo 的 on_error 静默退化为错误文本路径
+            for ref_field in ("else_step", "on_error"):
+                ref = getattr(step, ref_field)
+                if not ref:
+                    continue
+                if ref == step.id:
+                    raise ValueError(f"步骤 {step.id} 的 {ref_field} 不能指向自身")
+                if ref not in step_ids:
+                    raise ValueError(
+                        f"步骤 {step.id} 的 {ref_field} 引用了不存在的步骤: {ref}（可用: {', '.join(sorted(step_ids))}）"
+                    )
             seen.add(step.id)
         # depends_on 引用任意已声明步骤（拓扑执行）；成环在加载期报错
-        step_ids = {step.id for step in self.steps}
         for step in self.steps:
             for dep in step.depends_on:
                 if dep == step.id:
@@ -141,6 +151,19 @@ class WorkflowDef(pydantic.BaseModel):
                     raise ValueError(f"步骤 {step.id} 的 depends_on 引用了不存在的步骤: {dep}")
                 must_run_before.setdefault(dep, set()).add(step.id)
         self._check_dependency_cycles()
+        # else_step/on_error 必须保证在本步骤之后执行（拓扑序；同级按声明序）：
+        # 兜底/备选分支在触发步骤之前执行会被当普通步骤先行跑完——when 为假的
+        # 路由落空、on_error 的兜底结果被主循环覆盖，if/else 与错误路由语义
+        # 双双失效。声明序在前但 depends_on 使其后于触发步骤的合法（拓扑序判断）
+        order_index = {sid: pos for pos, sid in enumerate(self.topological_order())}
+        for step in self.steps:
+            for ref_field in ("else_step", "on_error"):
+                ref = getattr(step, ref_field)
+                if ref and order_index[ref] < order_index[step.id]:
+                    raise ValueError(
+                        f"步骤 {step.id} 的 {ref_field} {ref} 必须在本步骤之后执行"
+                        f"（拓扑序；同级按声明序），否则会被先行执行破坏 when/on_error 语义"
+                    )
         # parallel_for/skip_if_empty 引用的步骤必须保证在引用方之前执行：
         # 若存在 dep 链使引用方先于被引用方跑步（引用方在拓扑序中被推向后），
         # 运行时被引用方输出为空 → 步骤被静默跳过，加载期直接拒绝
