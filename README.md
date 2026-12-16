@@ -158,6 +158,7 @@ variables:
 - **顺序循环** `loop`：逐项顺序执行（有状态迭代），引用 `{item}` 与 `{accumulated}`；`max_iterations` 防失控
 - **错误路由** `on_error`：步骤失败（重试耗尽）时路由到兜底步骤（`{_error}`/`{_failed_step}` 可引用），流程继续不终止
 - **派生变量** `variables`：模板表达式派生中间值，每步执行前从已完成步骤输出计算注入模板上下文
+- **输入校验**：未声明的输入名与漏传 `required: true` 的输入在运行期入口报错（fail-fast），不再静默空串继续；其余输入缺省取 `default`
 
 ```bash
 .venv/bin/langcode workflow code-review target=src/

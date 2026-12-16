@@ -25,6 +25,8 @@
 语义：
 - 引擎按 depends_on 拓扑排序执行（声明顺序只作同级排序的稳定依据）；
   depends_on 可引用任意已声明的步骤，成环在加载期报错
+- 输入：未声明的输入名与漏传 required: true 的输入在运行期入口报错；
+  其余输入缺省取 default（无 default 为空串）
 - type: agent → 派发子代理（默认禁止再派发 task）；type: command → bash 命令
 - parallel_for 引用前序步骤输出按非空行拆分，逐项并行执行本步骤
   （parallel_for/skip_if_empty 仍只能引用更早声明的步骤）
@@ -42,6 +44,9 @@ import pydantic
 class WorkflowInput(pydantic.BaseModel):
     description: str = ""
     default: str = ""
+    # 必填输入：运行期缺省（调用方未显式传入）即报错，不再一律空串继续——
+    # 漏传必填输入的 workflow 此前会带着空串跑完整流程，产出无意义结果
+    required: bool = False
 
 
 class WorkflowStep(pydantic.BaseModel):

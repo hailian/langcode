@@ -211,10 +211,13 @@ async def test_engine_sequential_agent_steps(engine_env):
 
     engine = WorkflowEngine(config, registry, profiles, tmp_path, model_factory=model_factory)
     wf = WorkflowDef.model_validate(
-        _wf_dict([
-            {"id": "first", "type": "agent", "agent": "explore", "prompt": "探索 {target}"},
-            {"id": "second", "type": "agent", "agent": "general-purpose", "prompt": "基于 {first} 完成"},
-        ])
+        _wf_dict(
+            [
+                {"id": "first", "type": "agent", "agent": "explore", "prompt": "探索 {target}"},
+                {"id": "second", "type": "agent", "agent": "general-purpose", "prompt": "基于 {first} 完成"},
+            ],
+            inputs={"target": {"description": "探索目标"}},
+        )
     )
     result = await engine.run(wf, {"target": "src"}, ctx)
     assert "结果[explore]" in result.get("first")
@@ -638,9 +641,10 @@ async def test_engine_step_retry_recovers_transient_failure(engine_env):
         model_factory=lambda profile: OnceFlakyModel.reply("恢复后的结论"),
     )
     wf = WorkflowDef.model_validate(
-        _wf_dict([
-            {"id": "work", "type": "agent", "agent": "explore", "prompt": "探索 {target}"},
-        ])
+        _wf_dict(
+            [{"id": "work", "type": "agent", "agent": "explore", "prompt": "探索 {target}"}],
+            inputs={"target": {"description": "探索目标"}},
+        )
     )
     result = await asyncio.wait_for(engine.run(wf, {"target": "src"}, ctx), timeout=10)
     assert "恢复后的结论" in result.get("work")
@@ -667,9 +671,10 @@ async def test_engine_step_retries_disabled_keeps_single_attempt(engine_env):
         model_factory=lambda profile: FlakyOnce.reply("不应到达"),
     )
     wf = WorkflowDef.model_validate(
-        _wf_dict([
-            {"id": "work", "type": "agent", "agent": "explore", "prompt": "探索 {target}"},
-        ])
+        _wf_dict(
+            [{"id": "work", "type": "agent", "agent": "explore", "prompt": "探索 {target}"}],
+            inputs={"target": {"description": "探索目标"}},
+        )
     )
     result = await asyncio.wait_for(engine.run(wf, {"target": "src"}, ctx), timeout=10)
     assert attempts["n"] == 1  # 不重试
@@ -1589,3 +1594,49 @@ async def test_partial_fanout_failure_counts_as_failed_for_downstream(engine_env
     assert "### 项 0" in result.get("fan") and "错误: RuntimeError" in result.get("fan")
     # 下游 skip_if_empty 按失败处理 → 跳过（旧代码拼接输出非空，照常执行）
     assert "after" in result.skipped
+
+
+# ---- 输入校验（未知输入名 / 必填输入缺省不再静默继续）----
+
+def _simple_input_wf(**inputs_extra):
+    # command 步骤回显输入值：MockModel 不感知 prompt 内容，插值断言需要真实模板渲染结果
+    steps = [{"id": "echo", "type": "command", "command": "printf '[%s]' {target}"}]
+    return _wf_dict(steps, inputs={"target": {"description": "目标", **inputs_extra}})
+
+
+async def test_unknown_input_name_rejected(engine_env):
+    """缺点 23：未声明的输入名运行期入口报错（旧代码静默接受）。
+
+    typo 的输入名此前被 values.update 原样收进模板上下文——workflow 带着
+    空串/默认值跑完整流程，产出与调用方意图无关的结果且无任何提示。
+    """
+    config, registry, profiles, tmp_path, ctx = engine_env
+    engine = WorkflowEngine(
+        config, registry, profiles, tmp_path,
+        model_factory=lambda p: MockModel.reply("ok"), approval_broker=AllowAllBroker(),
+    )
+    wf = WorkflowDef.model_validate(_simple_input_wf())
+    with pytest.raises(ValueError, match="未声明.*targ"):
+        await engine.run(wf, {"targ": "src"}, ctx)
+    # 正确名字不受影响
+    result = await engine.run(wf, {"target": "src"}, ctx)
+    assert "[src]" in result.get("echo")
+
+
+async def test_required_input_missing_rejected(engine_env):
+    """缺点 23：required 输入漏传报错（旧代码无必填概念，一律空串继续）。"""
+    config, registry, profiles, tmp_path, ctx = engine_env
+    engine = WorkflowEngine(
+        config, registry, profiles, tmp_path,
+        model_factory=lambda p: MockModel.reply("ok"), approval_broker=AllowAllBroker(),
+    )
+    wf = WorkflowDef.model_validate(_simple_input_wf(required=True))
+    with pytest.raises(ValueError, match="必填.*target"):
+        await engine.run(wf, {}, ctx)
+    # 显式传入（含空串）放行：required 约束的是「漏传」，不是非空校验
+    result = await engine.run(wf, {"target": ""}, ctx)
+    assert result.get("echo") == "[]"
+    # 非 required 输入漏传仍走默认值/空串（既有语义不变）
+    wf_optional = WorkflowDef.model_validate(_simple_input_wf(default="默认目录"))
+    result = await engine.run(wf_optional, {}, ctx)
+    assert "[默认目录]" in result.get("echo")

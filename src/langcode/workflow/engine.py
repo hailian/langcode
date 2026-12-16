@@ -457,6 +457,18 @@ class WorkflowEngine:
 
     async def run(self, workflow: WorkflowDef, inputs: dict[str, str], parent_ctx: ToolContext) -> WorkflowResult:
         workflow.validate_graph()
+        # 输入校验（fail-fast 在任何步骤执行前）：未知输入名与漏传必填输入
+        # 此前静默接受/空串继续，typo 的输入名产出的 workflow 结果无意义
+        unknown = sorted(set(inputs) - set(workflow.inputs))
+        if unknown:
+            declared = ", ".join(workflow.inputs) or "（无已声明输入）"
+            raise ValueError(f"未声明的 workflow 输入: {', '.join(unknown)}（已声明: {declared}）")
+        missing_required = [
+            name for name, spec in workflow.inputs.items()
+            if spec.required and name not in inputs
+        ]
+        if missing_required:
+            raise ValueError(f"缺少必填 workflow 输入: {', '.join(sorted(missing_required))}")
         result = WorkflowResult(workflow=workflow.name)
         values: dict[str, str] = {name: (spec.default or "") for name, spec in workflow.inputs.items()}
         values.update(inputs)  # 调用方显式传入的值（含空串）优先于默认值
