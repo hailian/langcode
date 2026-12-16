@@ -189,12 +189,14 @@ async def _grep_with_ripgrep(
     except OSError as exc:
         raise RuntimeError(f"ripgrep 启动失败: {exc}") from exc
 
-    # 流式读行：达到 max_results 即停；整个读循环受 RG_TIMEOUT_S 约束——
+    # 流式读行：读满 max_results+1 才停（多读一条区分「恰好满额」与「真截断」，
+    # 与 glob 同口径——旧实现读满 max_results 即停并附加截断说明，恰好满额
+    # 误报「已达上限」）；整个读循环受 RG_TIMEOUT_S 约束——
     # rg 卡死（NFS/巨型仓库等）时杀掉进程并回退纯 Python，而不是无限等待
     lines: list[str] = []
 
     async def _read_lines() -> None:
-        while len(lines) < max_results:
+        while len(lines) < max_results + 1:
             line = await proc.stdout.readline()
             if not line:
                 break
@@ -218,9 +220,12 @@ async def _grep_with_ripgrep(
     if proc.returncode == 2:
         # rg 对非法正则等错误返回 2：回退纯 Python 走统一错误通道
         raise RuntimeError("ripgrep 解析失败")
+    truncated = len(lines) > max_results
+    if truncated:
+        lines = lines[:max_results]
     if not lines:
         return f"无匹配: {pattern}"
-    if len(lines) == max_results:
+    if truncated:
         lines.append("…[结果已达上限，请缩小搜索范围]")
     return "\n".join(lines)
 
@@ -245,7 +250,10 @@ def _grep_python_sync(args: dict, root: Path, ctx: ToolContext) -> str:
         for lineno, line in enumerate(text.splitlines(), start=1):
             if regex.search(line):
                 lines_out.append(f"{rel}:{lineno}: {line.strip()[:_LINE_CLIP]}")
-                if len(lines_out) >= args["max_results"]:
+                if len(lines_out) > args["max_results"]:
+                    # 多读一条区分「恰好满额」与「真截断」（glob 同口径）——
+                    # 旧实现 len >= max 即附加截断说明，恰好满额误报
+                    lines_out.pop()
                     lines_out.append("…[结果已达上限，请缩小搜索范围]")
                     return "\n".join(lines_out)
     return "\n".join(lines_out) if lines_out else f"无匹配: {args['pattern']}"

@@ -813,3 +813,31 @@ async def test_glob_without_config_keeps_default_skip_dirs(ctx, tmp_path):
     outcome = await run("glob", create_default_registry(), {"pattern": "**/*.py"}, ctx)
     assert outcome.ok and "app.py" in outcome.output
     assert "node_modules" not in outcome.output
+
+
+async def test_grep_exact_max_results_no_false_truncation_notice(tmp_path):
+    """恰好命中 max_results 条不误报「已达上限」（glob 同款已修，grep 两条路径遗留）。
+
+    旧实现 rg 路径 `len(lines) == max_results` 即附加截断说明、纯 Python
+    路径 `len >= max` 即附加——恰好满额被误导为结果被截断。
+    """
+    from langcode.tools.search import _grep_python_sync, _rg_available, _run_grep
+
+    # 两个文件各一条匹配：rg 的 --max-count 按文件限制，单文件场景 rg 自身
+    # 就会把输出压到上限内，无法观察到「超出上限被截断」的分支
+    (tmp_path / "code1.py").write_text("alpha\n", encoding="utf-8")
+    (tmp_path / "code2.py").write_text("beta\n", encoding="utf-8")
+    ctx = ToolContext(working_dir=tmp_path, session_id="test")
+    full = {"pattern": "alpha|beta", "max_results": 2, "case_insensitive": False}
+    capped = {"pattern": "alpha|beta", "max_results": 1, "case_insensitive": False}
+    rg_ok, _reason = await _rg_available()
+    if rg_ok:
+        out = await _run_grep(full, ctx)
+        assert "alpha" in out and "beta" in out
+        assert "已达上限" not in out, f"恰好 2 条误报截断: {out}"
+        assert "已达上限" in await _run_grep(capped, ctx)
+    # 纯 Python 路径同口径（rg 缺失/回退路径）
+    out2 = _grep_python_sync(full, tmp_path, ctx)
+    assert "alpha" in out2 and "beta" in out2
+    assert "已达上限" not in out2
+    assert "已达上限" in _grep_python_sync(capped, tmp_path, ctx)
