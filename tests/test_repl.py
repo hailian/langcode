@@ -1724,3 +1724,37 @@ def test_queue_clear_command(app):
     # 空队列提示
     app.handle_command("/queue")
     assert "（输入队列为空）" in app.console.export_text()
+
+
+async def test_slash_sync_prints_survive_markup_like_external_text(app):
+    """命令通道同步打印外部文本不走 rich markup：`[/x]` 形态不得抛 MarkupError。
+
+    会话放行规则 pattern 源自审批时的工具入参（模型可控文本）；skill/agent
+    描述来自外部定义文件。旧实现 7 处同步打印默认 markup 内插外部文本，
+    含 `[/red]` 即抛 MarkupError，且 process_input 对 handle_command 同步段
+    无兜底——异常穿透 REPL 主循环崩溃。
+    """
+    from types import SimpleNamespace
+
+    app.permission_service.session_rules.grant("bash", {"command": "echo [/red]"})
+    app.skills = {"evil": SimpleNamespace(name="evil[/b]", source="t", description="desc [/red] 尾")}
+    app.agent_profiles = {
+        "boom": SimpleNamespace(name="boom[/i]", source="t", description="d [/green] 尾", permission_mode="plan")
+    }
+    # 旧代码：任一行抛 MarkupError 直接穿透 process_input
+    await app.process_input("/permissions")
+    await app.process_input("/skills")
+    await app.process_input("/agents")
+    app.handle_command("/model")
+
+
+async def test_process_input_guards_command_sync_crash(app):
+    """handle_command 同步段异常不击穿 REPL 主循环（挂起协程段已有兜底，此处补同步段）。"""
+    from langcode.repl.commands import SlashCommand
+
+    def _boom(_app, _args):
+        raise RuntimeError("命令同步段炸了")
+
+    app.commands.append(SlashCommand("boom", "测试", _boom))
+    result = await app.process_input("/boom")
+    assert result is None  # 未击穿，REPL 可继续输入

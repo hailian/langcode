@@ -50,7 +50,8 @@ def _cmd_clear(app: REPLApp, _args: str) -> None:
 def _cmd_model(app: REPLApp, _args: str) -> None:
     provider = app.config.provider
     source = "mock（离线）" if provider.mock else provider.base_url
-    app.console.print(f"模型: [bold]{provider.model}[/bold]  端点: {source}")
+    # 端点/模型名来自配置（外部文本）：markup=False 防 `[/x]` 形态抛 MarkupError
+    app.console.print(f"模型: {provider.model}  端点: {source}", markup=False)
 
 
 def _cmd_tools(app: REPLApp, _args: str) -> None:
@@ -73,12 +74,14 @@ def _cmd_permissions(app: REPLApp, _args: str) -> None:
     app.console.print(f"[bold]权限模式[/bold]: {service.mode}")
     for label, rules in (("allow", service.rules.allow), ("ask", service.rules.ask), ("deny", service.rules.deny)):
         if rules:
-            app.console.print(f"[bold]{label}[/bold]: {', '.join(rules)}")
+            # 规则文本来自配置（外部文本）：markup=False（与 /queue 同口径）
+            app.console.print(f"{label}: {', '.join(rules)}", markup=False)
     entries = service.session_rules.list_entries()
     if entries:
         app.console.print("[bold]会话内放行[/bold]:")
         for tool, pattern in entries:
-            app.console.print(f"  {tool}: {pattern}")
+            # 会话放行 pattern 源自审批时的工具入参（模型可控文本）：markup=False
+            app.console.print(f"  {tool}: {pattern}", markup=False)
     app.console.print("[dim]模式说明: plan=只读探索 build=默认确认写操作 edit=文件编辑免确认 yolo=全放行[/dim]")
 
 
@@ -115,7 +118,8 @@ def _list_sessions_coro(app: REPLApp):
         app.console.print("[bold]会话[/bold]（/resume <id 前缀> 恢复）")
         for record in sessions:
             current = " ←" if record.id == app.ctx.session_id else ""
-            app.console.print(f"  {record.id[:8]}  {record.updated_at}  {record.title}{current}")
+            # 标题源自用户输入（外部文本）：markup=False（挂起协程段虽有兜底，渲染不吞字）
+            app.console.print(f"  {record.id[:8]}  {record.updated_at}  {record.title}{current}", markup=False)
 
     return _list()
 
@@ -203,7 +207,7 @@ def _cmd_workflow(app: REPLApp, args: str) -> None:
             return
         app.console.print("[bold]可用 workflow[/bold]（/workflow run <name> [k=v ...]）")
         for name, path in found.items():
-            app.console.print(f"  {name}: {path}")
+            app.console.print(f"  {name}: {path}", markup=False)  # 路径外部文本
         return
     if parts[0] == "run":
         if len(parts) < 2:
@@ -228,8 +232,10 @@ def _cmd_mcp(app: REPLApp, _args: str) -> None:
         return
     app.console.print("[bold]MCP server[/bold]")
     for status in statuses:
-        state = f"[green]已连接（{status.tool_count} 个工具）[/green]" if status.connected else f"[red]未连接（{status.error}）[/red]"
-        app.console.print(f"  {status.name} [{status.type}]: {state}")
+        style = "green" if status.connected else "red"
+        state_text = f"已连接（{status.tool_count} 个工具）" if status.connected else f"未连接（{status.error}）"
+        # 名称/错误均为外部文本：markup=False，颜色经 style 参数施加（0.2.0 既有口径）
+        app.console.print(f"  {status.name} [{status.type}]: {state_text}", style=style, markup=False)
 
 
 def _cmd_hooks(app: REPLApp, _args: str) -> None:
@@ -243,7 +249,7 @@ def _cmd_hooks(app: REPLApp, _args: str) -> None:
         for group in groups:
             matcher = group.matcher or "（全部）"
             commands = ", ".join(h.command for h in group.hooks)
-            app.console.print(f"    matcher={matcher} → {commands}")
+            app.console.print(f"    matcher={matcher} → {commands}", markup=False)  # 命令外部文本
 
 
 def _cmd_skills(app: REPLApp, _args: str) -> None:
@@ -252,14 +258,16 @@ def _cmd_skills(app: REPLApp, _args: str) -> None:
         return
     app.console.print("[bold]技能[/bold]（skill 工具加载全文）")
     for skill in app.skills.values():
-        app.console.print(f"  [bold]{skill.name}[/bold]（{skill.source}）: {skill.description}")
+        # 名称/描述来自外部定义文件：markup=False（`[/x]` 形态防击穿 REPL）
+        app.console.print(f"  {skill.name}（{skill.source}）: {skill.description}", markup=False)
 
 
 def _cmd_agents(app: REPLApp, _args: str) -> None:
     app.console.print("[bold]子代理类型[/bold]（task 工具派发）")
     for profile in app.agent_profiles.values():
         mode = "plan/只读" if profile.permission_mode == "plan" else "auto"
-        app.console.print(f"  [bold]{profile.name}[/bold]（{profile.source}, {mode}）: {profile.description}")
+        # 名称/描述来自外部定义文件：markup=False（`[/x]` 形态防击穿 REPL）
+        app.console.print(f"  {profile.name}（{profile.source}, {mode}）: {profile.description}", markup=False)
 
 
 BUILTIN_COMMANDS: list[SlashCommand] = [

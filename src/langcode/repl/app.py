@@ -1274,7 +1274,15 @@ class REPLApp:
             parsed = parse_command(stripped)
             known = parsed is not None and any(c.name == parsed[0] for c in self.commands)
             if known:
-                if self.handle_command(stripped):
+                try:
+                    handled = self.handle_command(stripped)
+                except Exception as exc:  # noqa: BLE001 —— 命令同步段失败不击穿 REPL 主循环
+                    # 挂起协程段（_pending_async 的 await）下方已有兜底；这里补
+                    # 同步段：外部文本（会话规则 pattern/技能与子代理描述/路径）
+                    # 经 rich markup 渲染抛 MarkupError 等不再穿透主循环崩溃
+                    self.renderer.error(f"{type(exc).__name__}: {exc}")
+                    return None
+                if handled:
                     if self._pending_async is not None:
                         try:
                             await self._pending_async
