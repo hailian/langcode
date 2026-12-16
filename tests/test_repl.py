@@ -1775,3 +1775,48 @@ async def test_queue_drain_continues_after_item_failure(app):
     await app._drain_and_submit_queue()
     assert calls == ["bad", "good1", "good2"], calls
     assert app._input_queue == []  # 队列已取空，剩余指令不再滞留
+
+
+async def test_stop_hook_extra_round_error_records_last_error(tmp_path, monkeypatch):
+    """补充轮失败必须记入 _last_error：-p 模式 run_once 才能透出真实原因。
+
+    旧实现补充轮异常只渲染不记录——主轮已成功时 run_once 返回
+    「模型未产出最终回答（可能被中断或 hook 阻断）」+ 退出码 1，
+    与真实失败原因（网络错误等）不符。
+    """
+    from rich.console import Console
+
+    from langcode.config.models import langcodeConfig
+    from langcode.hooks.runner import HookOutcome
+    from langcode.repl.app import REPLApp
+
+    config = langcodeConfig(provider={"mock": True}, session={"store_path": str(tmp_path / "s2.db")})
+    app = REPLApp(config, working_dir=tmp_path, console=Console(record=True, width=100))
+    try:
+        await app._ensure_session()
+        real_run = app.runner.run
+        state = {"calls": 0}
+
+        async def flaky_run(text, callbacks=None, history=None, multimodal_content=None):
+            state["calls"] += 1
+            if state["calls"] == 2:  # 补充轮（第 2 次 run）抛网络类异常
+                raise RuntimeError("connection reset by peer")
+            return await real_run(text, callbacks, history=history, multimodal_content=multimodal_content)
+
+        monkeypatch.setattr(app.runner, "run", flaky_run)
+
+        async def fake_run_event(event, payload):
+            if event == "Stop":
+                return HookOutcome(continue_turn=True)
+            return HookOutcome()
+
+        monkeypatch.setattr(app.hooks, "run_event", fake_run_event)
+        monkeypatch.setattr(app.hooks, "is_enabled", lambda: True)
+
+        final = await app.process_input("做点事")
+        assert final is None
+        # 修复点：真实失败原因记录进 _last_error（旧实现为 None）
+        assert app._last_error is not None, "补充轮失败原因必须记录进 _last_error"
+        assert "connection reset by peer" in str(app._last_error)
+    finally:
+        await app.aclose()

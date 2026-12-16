@@ -1372,6 +1372,10 @@ class REPLApp:
                     )
                 except Exception as exc:  # noqa: BLE001 —— 与首轮一致，错误不击穿 REPL
                     self.renderer.error(f"{type(exc).__name__}: {exc}")
+                    # 与首轮同口径记录失败原因（首轮见 _last_error 入口重置）：
+                    # -p 模式主轮已成功、补充轮失败时，run_once 靠它透出真实
+                    # 原因——不记录会把网络错误等误导成「模型未产出最终回答」
+                    self._last_error = exc
                     return None
                 if final is None:
                     return None
