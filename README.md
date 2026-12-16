@@ -77,7 +77,7 @@ bash scripts/smoke.sh   # 离线端到端冒烟
 | --- | --- |
 | `plan` | 只读探索：放行只读工具与 todo_write（会话内清单，无文件/命令副作用），写文件/执行命令拒绝 |
 | `build`（默认） | 只读放行；bash/写文件等需确认 |
-| `edit` | 文件编辑（write/edit）免确认；bash/网络需确认 |
+| `edit` | 工作目录内的文件编辑（write/edit）免确认；工作目录外的写入、bash/网络需确认 |
 | `yolo` | 全放行（critical 风险、危险 bash 命令与 deny 规则除外；危险命令默认列表见 `permission.critical_bash_patterns`，可配置） |
 
 REPL 输入提示符右侧实时显示当前模式；REPL 等待输入时按 `Shift+Tab` 即按 `plan → build → edit → yolo → plan` 循环切换（无需回车、已输入文本保留；agent 回合运行期间按键不生效，回合结束后可用）（`/mode <mode>` 可直达指定模式），切换即时生效于下一次工具权限判定。agent 回合运行期间按 `Esc` 中断当前操作（流式响应/工具调用即时取消，bash 子进程按进程组回收；`Ctrl+C` 语义不变，提示区分两种来源）；非交互模式（`-p`）与无 tty 环境无此能力。

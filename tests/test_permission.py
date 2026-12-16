@@ -746,3 +746,26 @@ def test_critical_bash_patterns_match_whitespace_and_flagswap_variants():
     # 归一化不放宽既有边界：安全路径不误报
     assert service._critical_bash_hit("bash", {"command": "rm -rf /tmp/x"}) is None
     assert service._critical_bash_hit("bash", {"command": "rm -fr /tmp/x"}) is None
+
+
+def test_edit_mode_confirms_outside_workspace_write(tmp_path, registry):
+    """edit 模式放行工作区文件编辑，但工作区外的目标路径必须确认。
+
+    旧实现 edit 模式按 side_effect_scope==WORKSPACE 自动放行全部
+    write_file/edit_file，不校验目标路径——写 /etc/...、~/.bashrc 免确认
+    （fs 工具自身只返回文本警告不拦截），README「文件编辑免确认」未披露
+    工作区外也免确认。
+    """
+    service = PermissionService(mode="edit", working_dir=tmp_path)
+    r_in = service.check(_spec_of(registry, "write_file"), {"file_path": str(tmp_path / "a.txt")})
+    assert r_in.decision == PermissionDecision.ALLOW
+    r_out = service.check(_spec_of(registry, "write_file"), {"file_path": str(tmp_path.parent / "elsewhere.txt")})
+    assert r_out.decision == PermissionDecision.ASK
+    # 相对路径 ../ 逃逸同样确认
+    r_rel = service.check(_spec_of(registry, "write_file"), {"file_path": "../escape.txt"})
+    assert r_rel.decision == PermissionDecision.ASK
+    r_edit_out = service.check(_spec_of(registry, "edit_file"), {"file_path": "/etc/passwd"})
+    assert r_edit_out.decision == PermissionDecision.ASK
+    # 未注入 working_dir：既有行为不变（嵌入方向后兼容）
+    legacy = PermissionService(mode="edit")
+    assert legacy.check(_spec_of(registry, "write_file"), {"file_path": "/etc/passwd"}).decision == PermissionDecision.ALLOW

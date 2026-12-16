@@ -127,7 +127,7 @@ class WorkflowEngine:
         # 生效，workflow 内新批准的 always 也写回主服务而非随一次性服务丢弃；
         # headless（CLI 子命令等）无注入时退化为一次性服务
         self.permission_service = permission_service or PermissionService(
-            config=config.permission, mode=parent_mode
+            config=config.permission, mode=parent_mode, working_dir=working_dir
         )
         self.gate = PermissionGate(self.permission_service, self.approval_broker).check
 

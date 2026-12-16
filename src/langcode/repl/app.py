@@ -202,6 +202,8 @@ class REPLApp:
         self.permission_service = PermissionService(
             config=config.permission,
             mode=config.permission.mode,
+            # edit 模式判定工作区外写入需确认的路径基准
+            working_dir=working_dir,
         )
         if config.permission.mode == "yolo":
             self.approval_broker = AllowAllBroker()
@@ -740,7 +742,8 @@ class REPLApp:
             from langcode.permission.service import PermissionService
 
             self.permission_service = PermissionService(
-                config=fresh.permission, mode=fresh.permission.mode, session_rules=self.permission_service.session_rules
+                config=fresh.permission, mode=fresh.permission.mode, session_rules=self.permission_service.session_rules,
+                working_dir=self.working_dir,
             )
             # broker 随模式变化（yolo/headless 的 broker 选择）
             self.set_permission_mode(fresh.permission.mode)

@@ -17,6 +17,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from enum import Enum
+from pathlib import Path
 from typing import Any
 
 from langcode.config.models import PermissionConfig, PermissionMode
@@ -102,15 +103,36 @@ class PermissionService:
         config: PermissionConfig | None = None,
         mode: PermissionMode = "build",
         session_rules: SessionPermissionRules | None = None,
+        working_dir: Path | str | None = None,
     ) -> None:
         config = config or PermissionConfig()
         self.mode = mode
+        # 工作目录（可选）：edit 模式判定「工作区文件编辑」放行时校验目标
+        # 路径是否在工作目录内——未注入时行为不变（嵌入方向后兼容）
+        self.working_dir = Path(working_dir) if working_dir is not None else None
         self.rules = PermissionRules(config.allow, config.ask, config.deny)
         self.session_rules = session_rules or SessionPermissionRules(
             ttl_seconds=config.session_rules_ttl_seconds
         )
         self.critical_bash_patterns = list(config.critical_bash_patterns)
         self.param_rules = config.param_rules
+
+    def _is_outside_workspace(self, tool_name: str, args: dict[str, Any]) -> bool:
+        """写入目标是否在工作目录之外（working_dir 未注入时不校验，返回 False）。"""
+        if self.working_dir is None:
+            return False
+        subject = subject_of(tool_name, args)
+        if not subject:
+            return False
+        path = Path(subject).expanduser()
+        if not path.is_absolute():
+            path = self.working_dir / path
+        try:
+            path.resolve().relative_to(self.working_dir.resolve())
+        except (OSError, ValueError):
+            # resolve 失败（超长/非法路径）按在外处理：fail-closed 落到确认
+            return True
+        return False
 
     def _param_rule_hit(self, spec: ToolSpec, args: dict[str, Any], action: str) -> str | None:
         """参数级规则命中：返回命中的规则描述（按声明序，首个该 action 命中者）。
@@ -234,8 +256,16 @@ class PermissionService:
         if mode == "edit":
             if spec.read_only:
                 return DecisionResult(PermissionDecision.ALLOW, "edit 模式放行只读工具")
-            # 文件编辑类（workspace 副作用且非 bash）自动放行
+            # 文件编辑类（workspace 副作用且非 bash）自动放行；但目标在工作
+            # 目录之外时必须确认——「工作区文件编辑」的授权不覆盖 /etc/...、
+            # ~/.bashrc 等外部路径（fs 工具自身只有文本警告不拦截，闸门是
+            # 唯一拦截点；未注入 working_dir 时不校验，行为不变）
             if spec.side_effect_scope == SideEffectScope.WORKSPACE:
+                if self._is_outside_workspace(spec.name, args):
+                    return DecisionResult(
+                        PermissionDecision.ASK,
+                        f"edit 模式下 {spec.name} 的目标在工作目录之外，需要确认",
+                    )
                 return DecisionResult(PermissionDecision.ALLOW, "edit 模式放行工作区文件编辑")
             return DecisionResult(PermissionDecision.ASK, f"edit 模式下 {spec.name} 需要确认")
         return DecisionResult(PermissionDecision.ASK, f"未知模式 {mode}，默认需要确认")
