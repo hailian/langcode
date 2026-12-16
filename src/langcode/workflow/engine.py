@@ -29,10 +29,17 @@ class WorkflowResult:
     workflow: str
     outputs: dict[str, str] = field(default_factory=dict)  # step_id -> 输出
     skipped: list[str] = field(default_factory=list)
+    # 结构化失败记录（step_id -> 失败原因）：失败步骤的「错误: …」文本仍保留在
+    # outputs 供诊断，但下游判定（skip_if_empty/when 条件/final_report/output_file）
+    # 以本表为准——错误文本不再冒充有效输出（缺点 22 字符串协议收敛）
+    failures: dict[str, str] = field(default_factory=dict)
     final_report: str = ""
 
     def get(self, step_id: str) -> str:
         return self.outputs.get(step_id, "")
+
+    def is_failed(self, step_id: str) -> bool:
+        return step_id in self.failures
 
 
 def render_template(template: str, values: dict[str, str]) -> str:
@@ -290,10 +297,11 @@ class WorkflowEngine:
                 fb_output = f"（on_error 步骤 {fb_step.id} 无 fan-out 项，未执行）"
         except Exception as exc2:  # noqa: BLE001 —— 兜底失败转双层错误文本，流程继续
             fb_output = f"错误: on_error 步骤 {fb_step.id} 也失败: {type(exc2).__name__}: {exc2}"
+            result.failures[fb_step.id] = f"on_error 步骤 {fb_step.id} 也失败: {type(exc2).__name__}: {exc2}"
         if fb_step.type == "command":
             fb_output = strip_exit_code(fb_output)
         result.outputs[fb_step.id] = fb_output
-        if fb_step.type == "agent":
+        if fb_step.type == "agent" and not result.is_failed(fb_step.id):
             result.final_report = fb_output
         await self._emit("step_done", {"step": fb_step.id, "output": fb_output})
 
@@ -320,6 +328,7 @@ class WorkflowEngine:
             return False
         await self._emit("step_error", {"step": step.id, "message": f"路由到 on_error: {err_repr}"})
         result.outputs[step.id] = f"错误: {err_repr}（已路由到 {fb.id}）"
+        result.failures[step.id] = err_repr
         result.skipped.append(step.id)
         await self._run_error_fallback(step, fb, workflow, err_repr, result, values, parent_ctx)
         on_error_consumed.add(fb.id)
@@ -349,6 +358,7 @@ class WorkflowEngine:
             )
         except Exception as exc:  # noqa: BLE001 —— 无 on_error 时转错误文本继续（既有语义）
             err_repr = f"{type(exc).__name__}: {exc}"
+            result.failures[step.id] = err_repr
             if await self._maybe_route_on_error(step, err_repr, workflow, result, values, parent_ctx, on_error_consumed):
                 return
             step_output = f"错误: 步骤 {step.id} 执行失败（已重试 {self.config.workflow.step_retries} 次）: {err_repr}"
@@ -361,10 +371,14 @@ class WorkflowEngine:
             if first_error and step.on_error:
                 if await self._maybe_route_on_error(step, first_error, workflow, result, values, parent_ctx, on_error_consumed):
                     return
+            # fan-out/loop 部分失败且未路由：记录失败（部分成功结果保留在
+            # outputs 供诊断），下游判定按失败步骤处理
+            if first_error:
+                result.failures[step.id] = first_error
         if step.type == "command":
             step_output = strip_exit_code(step_output)
         result.outputs[step.id] = step_output
-        if step.type == "agent":
+        if step.type == "agent" and not result.is_failed(step.id):
             result.final_report = step_output
         await self._emit("step_done", {"step": step.id, "output": step_output})
 
@@ -455,11 +469,17 @@ class WorkflowEngine:
         # on_error 路由已执行的兜底步骤 id（避免主循环重复执行覆盖兜底结果）
         on_error_consumed: set[str] = set()
         for step in steps_in_order:
-            # 条件分支（when）：表达式求值为假时跳过本步骤，路由到 else_step
+            # 条件分支（when）：表达式求值为假时跳过本步骤，路由到 else_step。
+            # 失败步骤的「错误: …」文本不参与条件求值——contains 不再误匹配
+            # 错误文本，引用失败步骤按缺失处理（条件器 fail-closed 返回 False）
             if step.when:
                 from langcode.workflow.conditions import evaluate_when
 
-                when_result = evaluate_when(step.when, result.outputs)
+                when_outputs = {
+                    step_id: out for step_id, out in result.outputs.items()
+                    if step_id not in result.failures
+                }
+                when_result = evaluate_when(step.when, when_outputs)
                 if not when_result:
                     result.skipped.append(step.id)
                     await self._emit("step_skip", {"step": step.id, "reason": f"when 条件不满足: {step.when}"})
@@ -486,11 +506,19 @@ class WorkflowEngine:
                 result.skipped.append(step.id)
                 await self._emit("step_skip", {"step": step.id, "reason": "已被 on_error 路由执行"})
                 continue
-            # 条件跳过
-            if step.skip_if_empty and not result.get(step.skip_if_empty):
-                result.skipped.append(step.id)
-                await self._emit("step_skip", {"step": step.id, "reason": f"{step.skip_if_empty} 为空"})
-                continue
+            # 条件跳过：引用步骤失败与引用步骤为空同判——失败步骤的错误文本
+            # 不算有效输出，下游不再对「错误: …」文本继续加工
+            if step.skip_if_empty:
+                ref_failed = step.skip_if_empty in result.failures
+                if ref_failed or not result.get(step.skip_if_empty):
+                    reason = (
+                        f"{step.skip_if_empty} 执行失败（错误文本不作为有效输出）"
+                        if ref_failed
+                        else f"{step.skip_if_empty} 为空"
+                    )
+                    result.skipped.append(step.id)
+                    await self._emit("step_skip", {"step": step.id, "reason": reason})
+                    continue
             await self._emit("step_start", {"step": step.id, "type": step.type})
             # 统一执行：fan-out / loop / 单步三形态同管线；
             # on_error 路由对三种形态一致生效（单步走异常分支，
@@ -501,6 +529,7 @@ class WorkflowEngine:
                 )
             except Exception as exc:  # noqa: BLE001 —— 单步重试耗尽；无 on_error 时转错误文本（既有语义）
                 err_repr = f"{type(exc).__name__}: {exc}"
+                result.failures[step.id] = err_repr
                 if await self._maybe_route_on_error(step, err_repr, workflow, result, values, parent_ctx, on_error_consumed):
                     continue
                 step_output = f"错误: 步骤 {step.id} 执行失败（已重试 {self.config.workflow.step_retries} 次）: {err_repr}"
@@ -515,27 +544,39 @@ class WorkflowEngine:
                     # （项级失败通常是系统性故障，部分成功结果由兜底步骤处置）
                     if await self._maybe_route_on_error(step, first_error, workflow, result, values, parent_ctx, on_error_consumed):
                         continue
+                # fan-out/loop 部分失败且未路由：记录失败（部分成功结果保留在
+                # outputs 供诊断），下游判定按失败步骤处理
+                if first_error:
+                    result.failures[step.id] = first_error
             if step.type == "command":
                 step_output = strip_exit_code(step_output)
 
             result.outputs[step.id] = step_output
-            if step.type == "agent":
-                # final_report 只由 agent 步骤产出（command 的输出是副作用回执，
-                # 不是报告；与「默认最后 agent 步骤产出」的落盘语义一致）
+            if step.type == "agent" and not result.is_failed(step.id):
+                # final_report 只由成功的 agent 步骤产出（command 的输出是副作用
+                # 回执，不是报告；失败步骤的错误文本不再冒充报告——报告保持
+                # 「最后一个成功 agent 步骤」的语义）
                 result.final_report = step_output
             await self._emit("step_done", {"step": step.id, "output": step_output})
 
-        # 汇总报告写文件：优先 output_step 指定，否则最后一个 agent 步骤
+        # 汇总报告写文件：优先 output_step 指定，否则最后一个成功的 agent 步骤
         if workflow.output_file:
             if workflow.output_step:
                 if workflow.output_step in result.skipped:
                     # 步骤被 skip_if_empty / 空 fan-out 合法跳过：写说明而非把「跳过」
                     # 当「不存在」崩掉整个 run（存在性已在加载期校验）
                     report = f"（output_step 指向的步骤 {workflow.output_step} 被条件跳过，无输出）"
+                elif workflow.output_step in result.failures:
+                    # 失败步骤的「错误: …」文本不作为报告落盘（错误明细在
+                    # result.failures 与 step_error 事件，报告保持有效输出语义）
+                    report = f"（output_step 指向的步骤 {workflow.output_step} 执行失败，无有效输出）"
                 else:
                     report = result.get(workflow.output_step)
             else:
-                agent_steps = [s.id for s in workflow.steps if s.type == "agent" and s.id in result.outputs]
+                agent_steps = [
+                    s.id for s in workflow.steps
+                    if s.type == "agent" and s.id in result.outputs and s.id not in result.failures
+                ]
                 report = result.get(agent_steps[-1]) if agent_steps else result.final_report
             if report:
                 out_path = (parent_ctx.working_dir / workflow.output_file).resolve()

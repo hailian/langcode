@@ -1020,7 +1020,7 @@ async def test_no_on_error_produces_error_text(engine_env):
     wf = WorkflowDef.model_validate(
         _wf_dict([
             {"id": "init", "type": "agent", "agent": "explore", "prompt": "初始化"},
-            {"id": "risky", "type": "agent", "prompt": "高风险操作", "step_retries": 0},
+            {"id": "risky", "type": "agent", "prompt": "高风险操作"},
         ])
     )
     result = await engine.run(wf, {}, ctx)
@@ -1450,3 +1450,142 @@ def test_identifier_charset_unified():
         )
     )
     wf_ok.validate_graph()  # 不抛
+
+
+# ---- 结构化失败记录（错误文本不再冒充有效输出）----
+
+async def test_failures_recorded_and_downstream_treats_error_text_as_invalid(engine_env):
+    """缺点 22：失败步骤记入 result.failures，下游三项判定不再拿错误文本当有效输出。
+
+    旧代码：skip_if_empty 只判空（错误文本非空 → 下游照常执行）、when 的
+    contains 可匹配错误文本、失败 agent 步骤的错误文本覆盖 final_report 并
+    作为报告写入 output_file。
+    """
+    config, registry, profiles, tmp_path, ctx = engine_env
+    from langcode.subagent.runner import SubagentRunner
+
+    # scan 步骤确定性失败（默认 step_retries=1 会重试一次，故不能靠计数器只抛一次）
+    async def fail_scan(self, profile, task, run_ctx):
+        if "扫描" in task:
+            raise RuntimeError("扫描崩溃")
+        return "PASS 项A\nPASS 项B"
+
+    import unittest.mock as mock
+
+    with mock.patch.object(SubagentRunner, "run", fail_scan):
+        engine = WorkflowEngine(
+            config, registry, profiles, tmp_path,
+            model_factory=lambda p: MockModel.reply("ok"),
+        )
+        wf = WorkflowDef.model_validate(
+            _wf_dict([
+                {"id": "scan", "type": "agent", "agent": "explore", "prompt": "扫描"},
+                # 下游 skip_if_empty 引用失败步骤：错误文本不算有效输出 → 跳过
+                {"id": "review", "type": "agent", "agent": "explore", "prompt": "复核",
+                 "skip_if_empty": "scan", "when": "{scan} contains 'PASS'"},
+            ])
+        )
+        result = await engine.run(wf, {}, ctx)
+    # 失败步骤结构化登记：错误文本仍保留在 outputs 供诊断
+    assert result.is_failed("scan") and "扫描崩溃" in result.failures["scan"]
+    assert "错误" in result.get("scan")
+    # skip_if_empty：失败引用 → 跳过（旧代码错误文本非空，照常执行）
+    assert "review" in result.skipped
+    # when 条件：失败步骤输出被剔除（缺失引用 fail-closed → False，即使会走到）
+    assert result.get("review") == ""
+    # 错误文本不冒充报告：无成功 agent 步骤 → final_report 为空
+    assert result.final_report == ""
+
+
+async def test_failed_agent_step_does_not_override_final_report_or_output_file(engine_env):
+    """失败 agent 步骤的错误文本不再覆盖 final_report / 写入 output_file。
+
+    场景：首个 agent 步骤成功产出报告，后续 agent 步骤失败——旧代码
+    final_report 与 output_file 落盘的都是「错误: …」文本。
+    """
+    config, registry, profiles, tmp_path, ctx = engine_env
+    calls = {"n": 0}
+
+    def model_factory(profile):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return MockModel.reply("正式报告")
+        raise RuntimeError("汇总爆炸")
+
+    engine = WorkflowEngine(config, registry, profiles, tmp_path, model_factory=model_factory)
+    wf = WorkflowDef.model_validate(
+        _wf_dict(
+            [
+                {"id": "draft", "type": "agent", "agent": "explore", "prompt": "起草"},
+                {"id": "polish", "type": "agent", "agent": "explore", "prompt": "润色"},
+            ],
+            output_file="report.md",
+        )
+    )
+    result = await engine.run(wf, {}, ctx)
+    assert result.is_failed("polish")
+    # 报告保持最后一个成功 agent 步骤的产出（旧代码被错误文本覆盖）
+    assert result.final_report == "正式报告"
+    written = (tmp_path / "report.md").read_text(encoding="utf-8")
+    assert "正式报告" in written
+    assert "错误" not in written
+
+
+async def test_output_step_failed_writes_note_not_error_text(engine_env):
+    """output_step 指向失败步骤：写「执行失败」说明，而非把错误文本当报告落盘。"""
+    config, registry, profiles, tmp_path, ctx = engine_env
+
+    def model_factory(profile):
+        raise RuntimeError("生成失败")
+
+    engine = WorkflowEngine(config, registry, profiles, tmp_path, model_factory=model_factory)
+    wf = WorkflowDef.model_validate(
+        _wf_dict(
+            [{"id": "gen", "type": "agent", "agent": "explore", "prompt": "生成"}],
+            output_file="report.md",
+            output_step="gen",
+        )
+    )
+    result = await engine.run(wf, {}, ctx)
+    assert result.is_failed("gen")
+    written = (tmp_path / "report.md").read_text(encoding="utf-8")
+    assert "执行失败" in written
+    assert "生成失败" not in written
+
+
+async def test_partial_fanout_failure_counts_as_failed_for_downstream(engine_env):
+    """fan-out 部分失败且未路由：步骤记入 failures，skip_if_empty 引用方跳过。"""
+    config, registry, profiles, tmp_path, ctx = engine_env
+    from langcode.subagent.runner import SubagentRunner
+
+    real_run = SubagentRunner.run
+
+    # 让第二项失败：fan-out agent 第二项抛异常（项内容含 b 或多行时失败）
+    async def fail_second(self, profile, task, ctx):
+        if task.count("\n") or "b" in task:
+            raise RuntimeError("模拟子代理失败")
+        return await real_run(self, profile, task, ctx)
+
+    import unittest.mock as mock
+
+    with mock.patch.object(SubagentRunner, "run", fail_second):
+        engine = WorkflowEngine(
+            config, registry, profiles, tmp_path,
+            model_factory=lambda p: MockModel.reply("ok"),
+            approval_broker=AllowAllBroker(),
+        )
+        wf = WorkflowDef.model_validate(
+            _wf_dict([
+                {"id": "list", "type": "command", "command": "printf 'a\\nb\\n'"},
+                {"id": "fan", "type": "agent", "agent": "explore", "prompt": "处理 {item}",
+                 "parallel_for": "list"},
+                {"id": "after", "type": "agent", "agent": "explore", "prompt": "收尾",
+                 "skip_if_empty": "fan"},
+            ])
+        )
+        result = await engine.run(wf, {}, ctx)
+    assert result.is_failed("fan") and "模拟子代理失败" in result.failures["fan"]
+    # 部分成功结果保留在 outputs 供诊断
+    assert "### 项 0" in result.get("fan") and "错误: RuntimeError" in result.get("fan")
+    # 下游 skip_if_empty 按失败处理 → 跳过（旧代码拼接输出非空，照常执行）
+    assert "after" in result.skipped
