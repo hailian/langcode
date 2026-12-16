@@ -1403,3 +1403,50 @@ def test_validate_graph_allows_else_step_after_depends_on_reorder():
     # else_branch depends_on gate → 拓扑序保证 gate 先执行
     wf.steps[0].depends_on = ["gate"]
     wf.validate_graph()  # 不抛
+
+
+def test_identifier_charset_unified():
+    """回归：三套标识符字符集统一为 [a-zA-Z0-9_]+。
+
+    连字符 id 此前被 schema 放行，但 prompt 模板正则不识别——{my-step}
+    在 prompt 里原样保留、在 when 里却正常求值，同一引用两种行为。
+    现在加载期拒绝：step id 经 pydantic pattern，变量名/输入名经 validate_graph。
+    """
+    import pydantic
+
+    from langcode.workflow.engine import render_template
+    from langcode.workflow.schema import WorkflowStep
+
+    # 带连字符的 step id：pydantic 加载期报错（旧代码放行）
+    with pytest.raises(pydantic.ValidationError, match="id"):
+        WorkflowStep.model_validate({"id": "my-step", "type": "agent", "prompt": "p"})
+    # 下划线 id 合法，且模板渲染可引用
+    assert WorkflowStep.model_validate({"id": "my_step", "type": "agent", "prompt": "p"}).id == "my_step"
+    assert render_template("{my_step}", {"my_step": "值"}) == "值"
+
+    # 变量名带连字符：validate_graph 报错（旧代码放行且 {my-var} 不渲染）
+    wf = WorkflowDef.model_validate(
+        _wf_dict(
+            [{"id": "a", "type": "agent", "prompt": "{my_var}"}],
+            variables={"my-var": "{a}"},
+        )
+    )
+    with pytest.raises(ValueError, match="变量名.*非法字符"):
+        wf.validate_graph()
+
+    # 输入名带连字符：validate_graph 报错（CLI k=v 允许传，模板不渲染）
+    wf_in = WorkflowDef.model_validate(
+        _wf_dict([{"id": "a", "type": "agent", "prompt": "{target_path}"}], inputs={"target-path": {}})
+    )
+    with pytest.raises(ValueError, match="输入名.*非法字符"):
+        wf_in.validate_graph()
+
+    # 合法下划线命名不误伤
+    wf_ok = WorkflowDef.model_validate(
+        _wf_dict(
+            [{"id": "a", "type": "agent", "prompt": "{v_1}"}],
+            variables={"v_1": "{a}"},
+            inputs={"target_path": {}},
+        )
+    )
+    wf_ok.validate_graph()  # 不抛

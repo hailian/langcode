@@ -25,9 +25,6 @@ from __future__ import annotations
 
 import re
 
-# {step_id} 引用正则
-_REF_RE = re.compile(r"\{([a-zA-Z0-9_-]+)\}")
-
 # 多词运算符（优先匹配，避免被拆成 identifier + identifier）
 _MULTI_WORD_OPS = {"len_gt", "len_lt"}
 

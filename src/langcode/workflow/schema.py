@@ -33,6 +33,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Literal
 
 import pydantic
@@ -44,7 +45,10 @@ class WorkflowInput(pydantic.BaseModel):
 
 
 class WorkflowStep(pydantic.BaseModel):
-    id: str = pydantic.Field(pattern=r"^[a-zA-Z0-9_-]+$")
+    # id 字符集与模板渲染/条件引用统一为 [a-zA-Z0-9_]+：连字符此前被放行，
+    # 但 prompt 模板正则不识别——{my-step} 在 prompt 里原样保留、在 when 里
+    # 却正常求值，同一引用两种行为。加载期拒绝，不留到运行时静默失效
+    id: str = pydantic.Field(pattern=r"^[a-zA-Z0-9_]+$")
     type: Literal["agent", "command"] = "agent"
     prompt: str = ""
     # agent 步骤
@@ -105,6 +109,15 @@ class WorkflowDef(pydantic.BaseModel):
         """结构校验：id 唯一、依赖无环、parallel_for/skip_if_empty 只向前、引用合法。"""
         seen: set[str] = set()
         step_ids = {step.id for step in self.steps}
+        # 变量名/输入名与 step id 同字符集（[a-zA-Z0-9_]+，模板渲染既成口径）：
+        # 带连字符的名字会被 prompt 模板原样保留（不渲染），加载期拒绝
+        ident_re = re.compile(r"^[a-zA-Z0-9_]+$")
+        for name in self.variables:
+            if not ident_re.match(name):
+                raise ValueError(f"变量名 {name!r} 含非法字符（标识符只允许字母/数字/下划线）")
+        for name in self.inputs:
+            if not ident_re.match(name):
+                raise ValueError(f"输入名 {name!r} 含非法字符（标识符只允许字母/数字/下划线）")
         # depends_on 的"必须先跑"边（dep -> step），用于判断引用步骤是否
         # 保证在引用方之前执行：声明序在前 ≠ 执行序在前（拓扑排序可因
         # depends_on 翻转声明序），仅声明序校验会放行"执行时尚未产出"的引用
