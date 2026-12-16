@@ -1820,3 +1820,43 @@ async def test_stop_hook_extra_round_error_records_last_error(tmp_path, monkeypa
         assert "connection reset by peer" in str(app._last_error)
     finally:
         await app.aclose()
+
+
+async def test_image_oversize_skips_read_and_rechecks_actual_bytes(tmp_path, monkeypatch):
+    """图片超限两道防线：stat 预检不发起读取；读后按实际字节数复查（TOCTOU）。
+
+    旧实现 _read_image_bytes 先 read_bytes 全量进内存、调用方按 stat.st_size
+    判超限——GB 级图片先撑内存才被拒，且 stat 与 read 之间文件变大则超限
+    数据漏网。
+    """
+    from rich.console import Console
+
+    from langcode.config.models import langcodeConfig
+    from langcode.repl.app import REPLApp
+
+    app = REPLApp(
+        langcodeConfig(provider={"mock": True}),
+        working_dir=tmp_path,
+        console=Console(record=True, width=100),
+    )
+    import os
+
+    big = tmp_path / "big.png"
+    big.write_bytes(b"\x89PNG" + b"0" * 5000)
+    old_limit = REPLApp.MAX_IMAGE_BYTES
+    REPLApp.MAX_IMAGE_BYTES = 1000
+    try:
+        # 1) stat 预检即拒：不得发起全量读取
+        def _no_read(*a, **k):
+            raise AssertionError("超限图片不应发起 read_bytes 全量读取")
+
+        monkeypatch.setattr(Path, "read_bytes", _no_read)
+        assert await app._image_content(str(big)) is None
+        monkeypatch.undo()
+
+        # 2) stat 撒谎（st_size=10）但实际 5000 字节：按 len(data) 复查拒绝
+        fake_stat = os.stat_result((0o100644, 123, 456, 1, 0, 0, 10, 0, 0, 0))
+        monkeypatch.setattr(Path, "stat", lambda self: fake_stat)
+        assert await app._image_content(str(big)) is None
+    finally:
+        REPLApp.MAX_IMAGE_BYTES = old_limit

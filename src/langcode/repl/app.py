@@ -1125,9 +1125,18 @@ class REPLApp:
         ]
 
     def _read_image_bytes(self, candidate: Path) -> tuple[int, bytes]:
-        """同步读图片字节（供 to_thread 调用）：返回 (大小, 数据)。"""
-        stat = candidate.stat()
-        return stat.st_size, candidate.read_bytes()
+        """同步读图片字节（供 to_thread 调用）：返回 (大小, 数据)。
+
+        stat 预检在读取之前：超限文件不发起读取——旧实现先 read_bytes
+        全量进内存、调用方再按 stat.st_size 判超限，GB 级图片先撑内存
+        才被拒。读取后按实际字节数返回（调用方复查）：stat 与 read 之间
+        文件变大时超限数据不漏网（TOCTOU）。
+        """
+        size = candidate.stat().st_size
+        if size > self.MAX_IMAGE_BYTES:
+            return size, b""
+        data = candidate.read_bytes()
+        return len(data), data
 
     async def clear_history(self) -> None:
         """清空对话上下文（todo 清单保留）。
