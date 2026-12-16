@@ -140,15 +140,18 @@ class WorkflowEngine:
         await self._emit("step_error", {"message": message})
 
     def _compute_variables(self, workflow: WorkflowDef, outputs: dict[str, str]) -> dict[str, str]:
-        """计算派生变量：从已完成步骤输出渲染变量表达式。
+        """计算派生变量：从已完成步骤输出按声明序渲染变量表达式。
 
-        变量值为模板表达式（{step_id} 引用 + 文本），引用步骤未产出时
-        变量值为空串（不阻塞流程）。变量之间不互相引用（声明序语义）：
-        按声明序计算，先声明的变量可被后声明的引用。
+        变量值为模板表达式（{step_id} 或先声明变量名引用 + 文本），引用
+        步骤未产出时变量值为空串（不阻塞流程）。变量之间按声明序可互相
+        引用：后声明的变量可引用先声明的变量（从已算出的 computed 解析）。
+        旧实现只传 outputs——变量引用变量时占位符原样保留，与 CHANGELOG
+        「前声明的可被后声明引用」的声称不符（docstring 此前还自相矛盾：
+        同句先写「变量之间不互相引用」又写「可被引用」）。
         """
         computed: dict[str, str] = {}
         for var_name, expr in workflow.variables.items():
-            computed[var_name] = render_template(expr, outputs)
+            computed[var_name] = render_template(expr, {**outputs, **computed})
         return computed
 
     async def _execute_shaped(

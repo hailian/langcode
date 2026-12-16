@@ -1315,3 +1315,26 @@ async def test_else_step_failure_routes_to_on_error(engine_env):
     result = await engine.run(wf, {}, ctx)
     assert "已路由到 fb" in result.get("boom"), result.get("boom")
     assert result.get("fb") == "输出-recovery"
+
+
+async def test_variables_can_reference_earlier_variables(engine_env):
+    """变量按声明序计算：后声明变量可引用先声明变量（补实现）。
+
+    旧实现 _compute_variables 只传 outputs——变量引用变量时占位符
+    原样保留，与 CHANGELOG「前声明的可被后声明引用」的声称不符。
+    """
+    config, registry, profiles, tmp_path, ctx = engine_env
+    engine = WorkflowEngine(
+        config, registry, profiles, tmp_path,
+        model_factory=lambda p: MockModel.reply(f"输出-{p.name}"),
+        approval_broker=AllowAllBroker(),
+    )
+    wf = WorkflowDef.model_validate(
+        _wf_dict([
+            {"id": "scan", "type": "command", "command": "echo CRITICAL-a"},
+            {"id": "use", "type": "command", "command": "echo WRAPPED={wrapped}"},
+        ], variables={"raw": "{scan}", "wrapped": "[{raw}]"})
+    )
+    result = await engine.run(wf, {}, ctx)
+    out = result.get("use")
+    assert "WRAPPED=[CRITICAL-a]" in out, out  # wrapped 引用了先声明的 raw（旧代码 {raw} 字面残留）
