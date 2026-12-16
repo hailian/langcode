@@ -68,7 +68,13 @@ class CircuitBreakerChatModel(BaseChatModel):
             self._opened_at = 0.0
             return
         self._failures += 1
-        if self._failures >= self.config.failure_threshold and self._opened_at == 0.0:
+        # 达阈值即（重）开熔断并重新计时。旧实现只在 _opened_at == 0.0（首次
+        # 熔断）时计时：half-open 探测失败后 _opened_at 保持旧值，首个恢复窗口
+        # 一过 _check 的窗口判断恒为 False——熔断器永久放行，持续故障全部穿透
+        # 到完整重试链（docstring 声称的「探测失败，重新计时」未兑现）。
+        # 熔断期间 _check 拒绝的调用不走 _record，这里的失败只可能是探测，
+        # 重新计时不会误伤 closed 态的计数累积（failures < threshold 不触发）。
+        if self._failures >= self.config.failure_threshold:
             self._opened_at = time.monotonic()
 
     async def _agenerate(self, messages, stop=None, run_manager=None, **kwargs):
@@ -132,7 +138,19 @@ class CircuitBreakerChatModel(BaseChatModel):
             self._record(True)
 
     def bind_tools(self, tools, tool_choice=None, strict=None, **kwargs):
-        return self.inner.bind_tools(tools, tool_choice=tool_choice, strict=strict, **kwargs)
+        """绑定工具但保留熔断包装：内层只做工具 schema 转换，调用仍经本层。
+
+        旧实现直接 return self.inner.bind_tools(...)——agent 图在构建期经
+        bind_tools 生成 model_with_tools（graph.call_model 每轮 ainvoke 的就是
+        它），主循环全部请求打在内层 Runnable 上，_check/_record 永不执行，
+        熔断器对主循环零保护（只覆盖了不经 bind_tools 的压缩摘要调用）。
+        现在让内层完成工具转换，再以本层为 bound 重建绑定：调用路径经
+        CircuitBreakerChatModel._agenerate，熔断计数/快速失败对主循环生效。
+        """
+        from langchain_core.runnables import RunnableBinding
+
+        bound = self.inner.bind_tools(tools, tool_choice=tool_choice, strict=strict, **kwargs)
+        return RunnableBinding(bound=self, kwargs=dict(getattr(bound, "kwargs", {})))
 
 
 def build_model(config: langcodeConfig, cwd: Path | None = None) -> BaseChatModel:

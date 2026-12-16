@@ -1,6 +1,7 @@
 """模型工厂测试（全部离线）。"""
 
 import pytest
+from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage
 
 from langcode.config.models import langcodeConfig
@@ -184,6 +185,112 @@ def test_circuit_breaker_closes_after_recovery(monkeypatch):
     assert result == "ok-result"
     # 关闭后不再拒绝
     assert breaker._generate([], run_manager=None) == "ok-result"
+
+
+class _FlakyBindableInner(BaseChatModel):
+    """带 bind_tools 的失败桩：返回形态对齐 ChatOpenAI（kwargs 绑定的 RunnableBinding）。
+
+    需真为 Runnable（RunnableBinding 校验 bound 类型），故继承 BaseChatModel。
+    """
+
+    fail_times: int = 10
+    calls: int = 0
+
+    @property
+    def _llm_type(self) -> str:
+        return "flaky-bindable"
+
+    def _ok_result(self):
+        from langchain_core.messages import AIMessage
+        from langchain_core.outputs import ChatGeneration, ChatResult
+
+        return ChatResult(generations=[ChatGeneration(message=AIMessage(content="ok"))])
+
+    def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+        self.calls += 1
+        if self.calls <= self.fail_times:
+            raise ConnectionError("模拟端点不可达")
+        return self._ok_result()
+
+    async def _agenerate(self, messages, stop=None, run_manager=None, **kwargs):
+        self.calls += 1
+        if self.calls <= self.fail_times:
+            raise ConnectionError("模拟端点不可达")
+        return self._ok_result()
+
+    def bind_tools(self, tools, tool_choice=None, strict=None, **kwargs):
+        from langchain_core.runnables import RunnableBinding
+
+        return RunnableBinding(bound=self, kwargs={"tools": list(tools)})
+
+
+def test_circuit_breaker_covers_bind_tools_path():
+    """bind_tools 后的调用必须仍经熔断器：主循环（图构建期绑定）不再旁路。
+
+    旧实现 bind_tools 直接返回 self.inner.bind_tools(...)——agent 图的
+    model_with_tools 打在内层 Runnable 上，_check/_record 永不执行。
+    """
+    from langchain_core.messages import HumanMessage
+
+    from langcode.config.models import CircuitBreakerConfig
+    from langcode.llm.factory import CircuitBreakerChatModel, CircuitBreakerOpenError
+
+    inner = _FlakyBindableInner(fail_times=10)
+    breaker = CircuitBreakerChatModel(
+        inner=inner, config=CircuitBreakerConfig(failure_threshold=2, recovery_seconds=60)
+    )
+    bound = breaker.bind_tools([{"type": "function", "function": {"name": "noop"}}])
+    # 绑定结果必须仍指向熔断包装层（而非内层模型）——旧实现此处直接失败
+    assert getattr(bound, "bound", None) is breaker, "bind_tools 旁路了熔断器"
+    with pytest.raises(ConnectionError):
+        bound.invoke([HumanMessage("x")])
+    with pytest.raises(ConnectionError):
+        bound.invoke([HumanMessage("x")])
+    # 两连败后熔断：绑定路径同样快速失败，内层不再被调用
+    with pytest.raises(CircuitBreakerOpenError, match="熔断"):
+        bound.invoke([HumanMessage("x")])
+    assert inner.calls == 2
+    # 工具 schema 透传不丢：内层拿到的 tools 与绑定的一致
+    assert bound.kwargs.get("tools") == [{"type": "function", "function": {"name": "noop"}}]
+
+
+def test_circuit_breaker_rearms_after_failed_probe(monkeypatch):
+    """探测失败必须重新计时：首个恢复窗口过后熔断器不得永久失效。
+
+    旧实现只在首次熔断（_opened_at == 0.0）时计时，探测失败不刷新
+    _opened_at——首个恢复窗口过后 _check 永远放行，持续故障全部穿透。
+    """
+    from langcode.config.models import CircuitBreakerConfig
+    from langcode.llm.factory import CircuitBreakerChatModel, CircuitBreakerOpenError
+
+    fake_now = [1000.0]
+    monkeypatch.setattr("langcode.llm.factory.time.monotonic", lambda: fake_now[0])
+
+    inner = _FlakyInner(fail_times=10)
+    breaker = CircuitBreakerChatModel(
+        inner=inner, config=CircuitBreakerConfig(failure_threshold=2, recovery_seconds=10)
+    )
+    for _ in range(2):
+        try:
+            breaker._generate([], run_manager=None)
+        except ConnectionError:
+            pass
+    with pytest.raises(RuntimeError, match="熔断"):
+        breaker._generate([], run_manager=None)
+    assert inner.calls == 2
+    fake_now[0] += 11  # 窗口过：放探测，探测失败（inner.calls=3）→ 必须重新计时
+    with pytest.raises(ConnectionError):
+        breaker._generate([], run_manager=None)
+    assert inner.calls == 3
+    # 重新计时生效：立即再调用必须快速失败（旧实现此处永久放行真实请求）
+    with pytest.raises(CircuitBreakerOpenError, match="熔断"):
+        breaker._generate([], run_manager=None)
+    assert inner.calls == 3
+    # 下一个恢复窗口过后仍可再探测（open → half-open 循环保持）
+    fake_now[0] += 11
+    with pytest.raises(ConnectionError):
+        breaker._generate([], run_manager=None)
+    assert inner.calls == 4
 
 
 def test_circuit_breaker_disabled_by_config():
