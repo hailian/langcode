@@ -588,6 +588,115 @@ async def test_import_rejects_wrong_format(tmp_path):
         await import_session(None, bad)
 
 
+def _write_export(tmp_path, session_id="imp00001"):
+    out = tmp_path / "s.json"
+    out.write_text(
+        json.dumps(
+            {
+                "format": "langcode-session-export",
+                "version": 1,
+                "session": {"id": session_id, "title": "t", "working_dir": "/", "model": "m"},
+                "messages": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    return out
+
+
+async def test_import_corrupt_payload_reports_readable_error(tmp_path, monkeypatch, capsys):
+    """损坏导出文件（缺段/缺字段）：结构校验前置以 ValueError 拒绝，CLI 输出可读错误
+    退出码 2，而非 KeyError 裸 traceback。"""
+    from langcode.session.store import import_session
+
+    missing_session = tmp_path / "bad1.json"
+    missing_session.write_text(json.dumps({"format": "langcode-session-export", "version": 1}), encoding="utf-8")
+    with pytest.raises(ValueError, match="缺少 session 段"):
+        await import_session(tmp_path / "s.sqlite3", missing_session)
+
+    missing_field = tmp_path / "bad2.json"
+    missing_field.write_text(
+        json.dumps({"format": "langcode-session-export", "session": {"title": "缺id"}, "messages": []}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="缺少字段"):
+        await import_session(tmp_path / "s.sqlite3", missing_field)
+
+
+def test_cli_import_corrupt_file_reports_error(tmp_path, monkeypatch, capsys):
+    """CLI: 损坏文件导入输出可读错误退出码 2（旧代码 KeyError 穿透 main 裸 traceback）。"""
+    from langcode import cli
+
+    config = langcodeConfig(provider={"mock": True}, session={"store_path": str(tmp_path / "cli.sqlite3")})
+    monkeypatch.setattr("langcode.config.loader.load_config", lambda cwd=None: config)
+    bad = tmp_path / "bad.json"
+    bad.write_text(json.dumps({"format": "langcode-session-export", "version": 1}), encoding="utf-8")
+    args = cli.build_parser().parse_args(["sessions", "import", str(bad)])
+    assert cli._run(args) == 2
+    assert "缺少" in capsys.readouterr().err
+
+
+async def test_import_existing_target_with_new_id_rejects_without_destroying(tmp_path):
+    """--id 指向已存在会话：拒绝覆盖且已有会话元数据完好（旧代码先删旧检查点再建
+    元数据，INSERT 失败时已有会话检查点被删空）。"""
+    from langcode.session.store import import_session
+
+    db_path = tmp_path / "s.sqlite3"
+    out = _write_export(tmp_path, "old99999")
+    assert await import_session(db_path, out) == "old99999"
+    with pytest.raises(ValueError, match="已存在"):
+        await import_session(db_path, out, new_id="old99999")
+    store = SessionStore(db_path)
+    try:
+        assert await store.aget("old99999") is not None
+    finally:
+        store.close()
+
+
+async def test_import_rolls_back_metadata_when_checkpoint_write_fails(tmp_path, monkeypatch):
+    """检查点写入失败：回滚已建元数据，不留「有检查点无元数据」的半导入会话。"""
+    import langcode.session.store as store_mod
+    from langcode.session.store import import_session
+
+    db_path = tmp_path / "s.sqlite3"
+    out = _write_export(tmp_path, "rb000001")
+
+    async def boom(db_path, session_id, messages):
+        raise RuntimeError("模拟检查点写入失败")
+
+    monkeypatch.setattr(store_mod, "_write_thread_messages", boom)
+    with pytest.raises(RuntimeError):
+        await import_session(db_path, out)
+    store = SessionStore(db_path)
+    try:
+        assert await store.aget("rb000001") is None
+    finally:
+        store.close()
+
+
+async def test_import_constructs_store_off_event_loop(tmp_path, monkeypatch):
+    """import_session 不在事件循环线程内构造 SessionStore（sqlite connect 是阻塞 I/O，
+    与 export 路径 to_thread 口径一致）。"""
+    import asyncio
+
+    from langcode.session.store import import_session
+
+    orig = SessionStore.__init__
+
+    def checked_init(self, db_path=None):
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("SessionStore 在事件循环线程内构造（阻塞 I/O）")
+        orig(self, db_path)
+
+    monkeypatch.setattr(SessionStore, "__init__", checked_init)
+    out = _write_export(tmp_path, "off00001")
+    assert await import_session(tmp_path / "s.sqlite3", out) == "off00001"
+
+
 def test_cli_export_roundtrip(tmp_path, monkeypatch, capsys):
     """CLI: sessions export <id> <file> 输出到文件，sessions 列表可见导入会话。"""
     from langcode import cli

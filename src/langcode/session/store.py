@@ -310,29 +310,52 @@ async def import_session(
 
     new_id 缺省时沿用导出时的 id（同库导入时若已存在则报错，显式传
     新 id 可避免）。返回实际写入的会话 id。
+
+    导入顺序为先建元数据再写检查点：检查点写入前会删除目标 thread
+    的旧数据，若先删后建、后半程失败会留下无元数据的孤儿检查点（或
+    把目标会话的检查点删空）——元数据先落、写检查点失败即回滚。
     """
     from langchain_core.messages import messages_from_dict
 
     payload = json.loads(in_path.read_text(encoding="utf-8"))
     if payload.get("format") != "langcode-session-export":
         raise ValueError(f"不是 langcode 会话导出文件（format={payload.get('format')!r}）: {in_path}")
+    # 结构校验前置：缺段/缺字段的损坏文件在动库之前就以可读错误拒绝
+    # （此前 KeyError 穿透到 CLI 裸 traceback）
+    for key in ("session", "messages"):
+        if key not in payload:
+            raise ValueError(f"导出文件缺少 {key} 段（文件损坏或不完整）: {in_path}")
     session = payload["session"]
+    missing = [k for k in ("id", "title", "working_dir", "model") if k not in session]
+    if missing:
+        raise ValueError(f"导出文件 session 段缺少字段（{', '.join(missing)}）: {in_path}")
     session_id = new_id or session["id"]
     path = Path(db_path) if db_path else default_store_path()
-    store = SessionStore(path)
-    # 同步方法在事件循环内调用会触发运行守卫：get/create 均经 to_thread
-    existing = await asyncio.to_thread(store.get, session_id)
-    if existing is not None and new_id is None:
-        raise ValueError(f"会话已存在: {session_id}（传 new_id 指定新 id 避免覆盖）")
+    # sqlite connect 是阻塞 I/O：构造与关闭移出事件循环（export 路径同口径）
+    store = await asyncio.to_thread(SessionStore, path)
+    try:
+        existing = await store.aget(session_id)
+        if existing is not None and new_id is None:
+            raise ValueError(f"会话已存在: {session_id}（传 new_id 指定新 id 避免覆盖）")
+        if existing is not None:
+            # 目标 id 已有会话：拒绝覆盖（检查点写入会先删旧 thread 数据，
+            # 覆盖失败会把已有会话的检查点删空）
+            raise ValueError(f"目标会话已存在，拒绝覆盖: {session_id}")
 
-    messages = messages_from_dict(payload["messages"])
-    await _write_thread_messages(db_path, session_id, messages)
-
-    await asyncio.to_thread(
-        store.create_session,
-        session_id,
-        session["title"],
-        session["working_dir"],
-        session["model"],
-    )
+        messages = messages_from_dict(payload["messages"])
+        await asyncio.to_thread(
+            store.create_session,
+            session_id,
+            session["title"],
+            session["working_dir"],
+            session["model"],
+        )
+        try:
+            await _write_thread_messages(db_path, session_id, messages)
+        except BaseException:
+            # 回滚元数据：不留「有检查点无元数据」的半导入会话
+            await store.adelete(session_id)
+            raise
+    finally:
+        await asyncio.to_thread(store.close)
     return session_id
