@@ -17,12 +17,14 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from langcode.config.models import HOOK_EVENTS, HookDefinition, HooksConfig
 from langcode.proc_env import sanitized_env
+from langcode.proc_util import kill_process_tree
 
 SUPPORTED_EVENTS = HOOK_EVENTS  # 单一事实来源在 config.models（配置加载期即校验事件名）
 
@@ -194,14 +196,28 @@ class HookRunner:
                 # 终止（退出码 137 附近记为失败）。未配置或平台不支持时为
                 # None（无限制）
                 preexec_fn=self._preexec_resource_limits(),
+                # 独立进程组启动（与 bash 工具同口径）：超时/取消时按进程组
+                # 整体回收，hook 派生的后台孙进程不留孤儿
+                start_new_session=(sys.platform != "win32"),
             )
             try:
                 stdout, stderr = await asyncio.wait_for(proc.communicate(stdin_data.encode("utf-8")), timeout_ms / 1000)
             except asyncio.TimeoutError:
-                proc.kill()
+                kill_process_tree(proc)
                 await proc.wait()
                 outcome.failures.append(f"hook 超时（>{timeout_ms}ms）: {hook.command} ({event})")
                 return outcome
+            except asyncio.CancelledError:
+                # 回合取消（Esc/Ctrl+C）时 communicate 被取消：旧实现无任何
+                # kill——已 spawn 的 hook 进程残留成孤儿（孤儿还会让非 daemon
+                # 的子进程 watcher 线程不退出，整个进程无法正常收场）。
+                # 按进程组回收后重抛，取消语义不变
+                kill_process_tree(proc)
+                try:
+                    await proc.wait()
+                except Exception:  # noqa: BLE001 —— 取消上下文回收失败不掩盖原始取消
+                    pass
+                raise
         except (OSError, FileNotFoundError) as exc:
             outcome.failures.append(f"hook 启动失败: {hook.command} ({event}): {exc}")
             return outcome

@@ -3,6 +3,7 @@
 import sys
 from pathlib import Path
 
+import pytest
 from langchain_core.messages import AIMessage
 
 from langcode.agent.runner import AgentCallbacks, AgentRunner
@@ -364,3 +365,44 @@ async def test_hook_unexpected_eof_downgrade_not_block(tmp_path):
     outcome = await runner.run_event("PreToolUse", {"tool_name": "bash", "args": {}})
     assert not outcome.blocked, "unexpected EOF 是脚本崩溃，不应阻断"
     assert any("脚本崩溃" in f for f in outcome.failures), outcome.failures
+
+
+async def test_hook_cancelled_kills_process(tmp_path):
+    """回合取消（Esc/Ctrl+C）时已 spawn 的 hook 进程必须被回收。
+
+    旧实现 _run_one 对 CancelledError 无任何 kill——wait_for 被取消后
+    communicate 直接让位，已 spawn 的 hook 进程残留成孤儿继续跑。
+    """
+    import asyncio
+    import subprocess
+
+    from langcode.config.models import HookDefinition
+
+    hook = HookDefinition(command="sleep", args=["4241"])
+    runner = _runner(tmp_path, {"PreToolUse": [_group(None, [hook])]})
+    task = asyncio.create_task(runner.run_event("PreToolUse", {"tool_name": "bash"}))
+    await asyncio.sleep(0.3)  # 等 hook 子进程起来
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    result = subprocess.run(["pgrep", "-f", "sleep 4241"], capture_output=True, text=True, timeout=10)
+    assert not result.stdout.strip(), f"取消后仍有孤儿 hook 进程: {result.stdout}"
+
+
+async def test_hook_timeout_kills_grandchildren(tmp_path):
+    """超时回收按进程组：hook 派生的后台孙进程一并终止。
+
+    旧实现超时只 proc.kill() 直子进程——hook 派生的后台子进程成孤儿。
+    """
+    import asyncio
+    import subprocess
+
+    from langcode.config.models import HookDefinition
+
+    hook = HookDefinition(command="/bin/sh", args=["-c", "sleep 4242 & wait"], timeout_ms=400)
+    runner = _runner(tmp_path, {"PreToolUse": [_group(None, [hook])]})
+    outcome = await runner.run_event("PreToolUse", {"tool_name": "bash"})
+    assert any("超时" in f for f in outcome.failures), outcome.failures
+    await asyncio.sleep(0.2)
+    result = subprocess.run(["pgrep", "-f", "sleep 4242"], capture_output=True, text=True, timeout=10)
+    assert not result.stdout.strip(), f"超时后仍有孤儿孙进程: {result.stdout}"
