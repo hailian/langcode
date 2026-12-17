@@ -18,6 +18,18 @@ LangGraph 版生产级 Agent CLI，用 Python + LangGraph 实现：
 
 每个功能一次提交，见 [CHANGELOG.md](CHANGELOG.md)。
 
+## 平台支持
+
+在 Linux / macOS（POSIX）上完整支持，CI 仅覆盖 Linux。Windows 可运行（所有降级路径都有兜底，不会崩溃），但安全防线系统性缩水，使用前须知：
+
+| 能力 | POSIX | Windows |
+| --- | --- | --- |
+| 子进程回收 | `start_new_session` + `killpg` 按进程组整体回收（含孙进程） | `taskkill /T /F` 进程树回收 |
+| hooks 资源限制 | `RLIMIT_AS`/`RLIMIT_CPU` 内存与 CPU 上限生效 | 无 `resource` 模块，防线缺失（超时仍生效） |
+| 审批交互 | cbreak 非阻塞轮询，Esc 可中断挂起的审批 | 无 `termios`，退回阻塞式 rich Confirm（Esc 无法中断） |
+| Esc 中断回合 | 转义序列监听生效 | 不启用（headless 行为） |
+| 行编辑 | readline 历史与编辑键 | 无 readline 时中文行编辑退化 |
+
 ## 安装
 
 依赖统一使用国内清华源 pip：

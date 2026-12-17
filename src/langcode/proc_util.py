@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 import signal
+import subprocess
 import sys
 
 # 子进程输出流的单行上限：asyncio 默认 64KiB，超长单行（minified bundle、
@@ -15,8 +16,20 @@ STREAM_LINE_LIMIT = 8 * 1024 * 1024
 
 
 def kill_process_tree(proc: asyncio.subprocess.Process) -> None:
-    """按进程组整体 SIGKILL；非 POSIX 平台退化为直接 kill。"""
-    if sys.platform == "win32" or not hasattr(os, "killpg"):
+    """按进程组整体 SIGKILL；Windows 用 taskkill /T 杀进程树；其余退化直接 kill。
+
+    Windows 无进程组/killpg：taskkill /T 按进程树整体终止（含孙进程）、
+    /F 强制——旧实现 proc.kill() 只杀直子进程，bash/hook 派生的后台
+    孙进程残留成孤儿。
+    """
+    if sys.platform == "win32":
+        subprocess.run(
+            ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+            capture_output=True,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        return
+    if not hasattr(os, "killpg"):
         proc.kill()
         return
     try:
