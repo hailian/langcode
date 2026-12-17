@@ -406,3 +406,41 @@ async def test_hook_timeout_kills_grandchildren(tmp_path):
     await asyncio.sleep(0.2)
     result = subprocess.run(["pgrep", "-f", "sleep 4242"], capture_output=True, text=True, timeout=10)
     assert not result.stdout.strip(), f"超时后仍有孤儿孙进程: {result.stdout}"
+
+
+async def test_explicit_exit2_with_diagnostic_keywords_still_blocks(tmp_path):
+    """缺点 25：exit 2 + stderr 含 Traceback/NameError 字样 → 显式阻断，
+    不再被崩溃启发式 fail-open 降级放行。
+
+    deny 理由引用诊断信息（如静态检查钩子因代码含 NameError 而拒绝、
+    理由里贴了 traceback）此前按关键字子串被误判为脚本崩溃，策略阻断
+    被静默放行。解释器自身崩溃退出码为 1（见
+    test_hook_python_crash_exit_1_tolerated），exit 2 的关键字只可能
+    是脚本有意写出——按协议阻断。
+    """
+    # 场景一：deny 理由引用 NameError 诊断
+    script_name_error = (
+        "import sys\n"
+        "sys.stderr.write('项目策略：代码引用了未定义符号 NameError: foo，拒绝提交')\n"
+        "sys.exit(2)\n"
+    )
+    hook = _echo_hook(tmp_path, script_name_error, "policy_name_error")
+    runner = _runner(tmp_path, {"PreToolUse": [_group(None, [hook])]})
+    outcome = await runner.run_event("PreToolUse", {"tool_name": "bash", "args": {}})
+    assert outcome.blocked, "显式策略阻断（理由含 NameError）不应被降级放行"
+    assert "项目策略" in outcome.reason
+
+    # 场景二：deny 理由附 traceback 全文
+    script_traceback = (
+        "import sys\n"
+        "sys.stderr.write('项目策略：拒绝（命令尝试构造如下崩溃栈的代码）\\n"
+        "Traceback (most recent call last):\\n"
+        "  File \\'x.py\\', line 1, in <module>\\n"
+        "NameError: name \\'foo\\' is not defined\\n')\n"
+        "sys.exit(2)\n"
+    )
+    hook_tb = _echo_hook(tmp_path, script_traceback, "policy_traceback")
+    runner_tb = _runner(tmp_path, {"PreToolUse": [_group(None, [hook_tb])]})
+    outcome_tb = await runner_tb.run_event("PreToolUse", {"tool_name": "bash", "args": {}})
+    assert outcome_tb.blocked, "显式策略阻断（理由含 Traceback 全文）不应被降级放行"
+    assert "项目策略" in outcome_tb.reason

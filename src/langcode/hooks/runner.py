@@ -37,16 +37,16 @@ _EVENT_SUBJECT_KEYS = {
     "Stop": "reason",
 }
 
-# exit 2 的「脚本崩溃」特征：解释器 traceback、语法错误、shell 解析错误。
-# 与显式策略阻断共用退出码，靠 stderr 内容区分——崩溃的钩子不应把全部
-# 工具调用拦死（fail-closed 误伤），降级为 failure 记录真实错误。
-_CRASH_SIGNATURES = (
-    "SyntaxError",
-    "IndentationError",
-    "TabError",
-    "NameError",
-    "Traceback (most recent call last)",
-)
+# exit 2 的「脚本崩溃」判定只认 bash 语法错误的结构化形态：`脚本: 行 N: …`。
+# 与显式策略阻断共用退出码——崩溃的钩子不应把全部工具调用拦死（fail-closed
+# 误伤），降级为 failure 记录真实错误。
+# 注意不再按「Traceback/NameError」等解释器关键字子串降级：解释器自身崩溃的
+# 退出码是 1（SyntaxError/NameError/Traceback 均如此，见
+# test_hook_python_crash_exit_1_tolerated），走非 0 非 2 失败路径放行——
+# exit 2 的 stderr 里出现这些字样只可能是脚本有意写出（deny 理由引用诊断
+# 信息、或打印 traceback 后防御性 sys.exit(2)），按子串降级会把显式策略
+# 阻断 fail-open 放行。bash 是唯一以退出码 2 报语法错误的解释器，且
+# `脚本: 行 N:` 前缀由 bash 自身产出，策略文本极难偶然撞上。
 # bash 语法错误形态：`脚本: 行 N: syntax error: ...`（行号任意）。
 # bash 报错文案随 LANG 本地化（如 zh_CN 下为「行 N: 语法错误」），
 # 故同时匹配英文 `line N: syntax error` 与中文 `行 N: 语法错误`；
@@ -228,12 +228,12 @@ class HookRunner:
         stdout_text = stdout.decode("utf-8", errors="replace").strip()
         stderr_text = stderr.decode("utf-8", errors="replace")
         if proc.returncode == 2:
-            # 脚本崩溃特征（解释器/SyntaxError/bash 语法错误）与显式策略阻断
-            # 共用 exit 2：崩溃的钩子会把全部调用 fail-closed 拦死，且原因显示
-            # 为「hook 阻断」误导诊断（像策略决定实为脚本坏了）。崩溃降级为
-            # failure 记录真实错误、工具照常放行；显式 sys.exit(2)+策略消息
-            # 仍按协议阻断。
-            if any(sig in stderr_text for sig in _CRASH_SIGNATURES) or _BASH_SYNTAX_ERROR_RE.search(stderr_text):
+            # 崩溃降级只认 bash 语法错误的结构化形态（`脚本: 行 N: …`，见
+            # _BASH_SYNTAX_ERROR_RE 注释）：解释器自身崩溃退出码为 1，走下方
+            # 非 0 失败路径放行——exit 2 的 stderr 含 Traceback/NameError 等
+            # 字样只可能是脚本有意写出（deny 理由引用诊断），按显式阻断处理，
+            # 不再 fail-open 降级放行。
+            if _BASH_SYNTAX_ERROR_RE.search(stderr_text):
                 outcome.failures.append(
                     f"hook 脚本崩溃（降级放行）: {hook.command} ({event}): "
                     f"{stderr_text.strip()[:300]}"
