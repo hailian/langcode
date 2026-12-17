@@ -4,11 +4,14 @@
 私网/回环/链路本地/保留段则拒绝——webfetch 是只读工具，plan/build
 模式免确认放行，不设防会被 prompt 注入借道探测内网。
 
-DNS rebinding 防护的实现：校验通过的解析结果登记为"pin"，本次请求
-（含每跳重定向重新 pin）的 TCP 连接使用同一批已校验 IP，不再二次查询
-DNS。pin 存于进程级注册表，socket.getaddrinfo 一次性替换为查表 shim
-——不同主机的并发抓取各自 pin 并存、互不阻塞，只有注册/注销 pin
-这一瞬间需要互斥。
+DNS rebinding 防护的实现：校验通过的解析结果直接钉死到连接层——请求
+URL 的 host 改写为已校验 IP（Host 头与 TLS SNI 经 sni_hostname 扩展
+保持原主机，证书校验与虚拟主机路由不受影响），连接过程完全不查 DNS。
+旧实现靠进程级替换 socket.getaddrinfo 查表（pin 注册表 shim）：全局
+monkeypatch 只能拦截"调用点动态查找 socket.getaddrinfo"的库，进程内
+任何在首次 webfetch 前已 `from socket import getaddrinfo` 捕获原引用的
+第三方库都绕过 pin 回退真实解析，rebinding 防护对该路径失效——
+连接层钉死不依赖任何全局替换，per-request 无状态、无注册表竞态。
 """
 
 from __future__ import annotations
@@ -16,9 +19,7 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import re
-import socket
-import threading
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit, urlunsplit
 
 import httpx
 import pydantic
@@ -34,51 +35,6 @@ MAX_REDIRECTS = 5
 # run_tool 的 64K 截断——MB 级页面全量进内存再截，峰值内存与转换开销
 # 都浪费。流式读到上限即停，正文预处理（去标签）只作用于截断后的文本。
 _MAX_BODY_BYTES = 5 * 1024 * 1024
-
-# 进程级 DNS pin 注册表：host -> {token: (已校验解析结果, 在用引用数)}。
-# shim installed 一次后常驻；并发请求对不同 host 各自登记 pin、互不阻塞，
-# 锁只保护注册表读写这个瞬间，不覆盖请求全程。
-# 引用计数：同 host 并发时各自持有独立 token 的 pin，互不覆盖；
-# 请求结束只注销自己的 token，全部 token 归零才清理 host——防止
-# 先完成者的 pop 摘掉后发请求仍在用的 pin，导致其回退真实 DNS
-#（DNS rebinding TOCTOU）。
-_PIN_REGISTRY: dict[str, dict[int, tuple[list[tuple], int]]] = {}
-_PINS_LOCK = threading.Lock()
-_real_getaddrinfo = socket.getaddrinfo
-_shim_installed = False
-
-
-def _ensure_shim_installed() -> None:
-    """把 socket.getaddrinfo 一次性替换为查表 shim（幂等，线程内安全）。"""
-    global _shim_installed
-    if _shim_installed:
-        return
-    with _PINS_LOCK:
-        if _shim_installed:
-            return
-        socket.getaddrinfo = _registry_getaddrinfo
-        _shim_installed = True
-
-
-# 说明：shim 安装后常驻——请求可能并发在途，无法安全卸载；对未 pin 的
-# host 是无锁透明转发（见 _registry_getaddrinfo），常驻开销为一次 dict 查找。
-def _registry_getaddrinfo(host: str, port, *args, **kwargs):
-    """查表 shim：命中 pin 的 host 直接返回已校验结果，其余透传真实解析。
-
-    读路径无锁：注册表的增删在写入方持锁完成，读侧 `dict.get` 与
-    `list(dict.values())` 在 CPython（GIL）下是原子操作——未 pin 的 host
-    （LLM API、MCP、会话存储等进程内全部 DNS）不再为每次解析付出锁竞争。
-    并发 pop 的竞态由「取值后再判空」兜底：极端情况下可能短暂返回一个
-    刚注销但已通过校验的 pin，安全性不变。
-    """
-    entries = _PIN_REGISTRY.get(host)
-    if entries:
-        values = list(entries.values())
-        if values:
-            infos = values[0][0]
-            # 原始 infos 端口为 0，按实际请求端口重建 sockaddr（兼容 IPv6 四元组）
-            return [(f, t, p, cn, (sa[0], port, *sa[2:])) for f, t, p, cn, sa in infos]
-    return _real_getaddrinfo(host, port, *args, **kwargs)
 
 
 class WebFetchArgs(pydantic.BaseModel):
@@ -140,31 +96,32 @@ async def resolve_public_host(url: str) -> list[tuple]:
     return infos
 
 
-async def _send_with_pinned_dns(client: httpx.AsyncClient, request: httpx.Request, url: str) -> httpx.Response:
-    """校验并连接使用同一次解析结果：登记 pin 后发送，请求结束精确注销自己的 pin。
+def _build_pinned_request(client: httpx.AsyncClient, url: str, infos: list[tuple]) -> httpx.Request:
+    """构造连向已校验 IP 的请求：URL host 改写为校验通过的首个 IP
+    （getaddrinfo 序即 OS 偏好序），Host 头与 TLS SNI（sni_hostname 扩展，
+    httpcore 连接层取此值做 server_hostname，证书校验随之按原主机名进行）
+    保持原主机——虚拟主机路由与 HTTPS 校验不受影响，连接过程不查 DNS。
 
-    以 stream=True 发送：响应体不随 send 预读进内存（默认 stream=False 会在
-    返回前把整个响应体读完，后续的 5MB 截断只作用于已缓冲内容，「停止下载」
-    形同虚设），读取侧由 _read_body_capped 流式封顶，调用方负责 aclose。
-    注册表方案下不同主机的并发请求互不阻塞；同主机并发时各自 pin 独立
-    存放（token 隔离，互不覆盖），先完成者只注销自己的 token——不会
-    出现"pin 被提前 pop、后发请求回退真实 DNS"的 TOCTOU 窗口。
+    旧实现把解析结果登记进注册表、替换全局 socket.getaddrinfo 查表：
+    全局替换无法约束已捕获原引用的库（rebinding 防护可被绕过），且需要
+    注册表互斥与引用计数防提前注销。改写 URL 后 DNS 校验结果即连接目标，
+    无状态、无可绕过面。
     """
-    host = _host_of(url)
-    infos = await resolve_public_host(url)
-    _ensure_shim_installed()
-    token = id(infos)  # infos 由本请求持有且登记在册，id 唯一
-    with _PINS_LOCK:
-        _PIN_REGISTRY.setdefault(host, {})[token] = (infos, 1)
-    try:
-        return await client.send(request, stream=True, follow_redirects=False)
-    finally:
-        with _PINS_LOCK:
-            entries = _PIN_REGISTRY.get(host)
-            if entries is not None:
-                entries.pop(token, None)
-                if not entries:
-                    _PIN_REGISTRY.pop(host, None)
+    parts = urlsplit(url)
+    host = parts.hostname or ""
+    ip = infos[0][4][0]
+    ip_netloc = f"[{ip}]" if ":" in ip else ip  # IPv6 字面量需方括号
+    if parts.port is not None:
+        ip_netloc = f"{ip_netloc}:{parts.port}"
+    rewritten = urlunsplit((parts.scheme, ip_netloc, parts.path or "/", parts.query, ""))
+    return client.build_request(
+        "GET",
+        rewritten,
+        # Host 头用原 authority（含显式端口、去 userinfo）——与 httpx 对
+        # 原 URL 的自动 Host 一致
+        headers={"Host": parts.netloc.rsplit("@", 1)[-1]},
+        extensions={"sni_hostname": host},
+    )
 
 
 async def _read_body_capped(resp: httpx.Response) -> str:
@@ -172,14 +129,19 @@ async def _read_body_capped(resp: httpx.Response) -> str:
 
     达到上限时附截断说明——正文本身后续还会被 run_tool 按 max_chars 截断，
     此处先拦内存峰值与下载量。调用方负责 resp.aclose()（含未读完即停止的路径）。
+    跨过上限的 chunk 只取到上限为止的部分（旧实现先 append 后判——超限块
+    整块入内存，下载量与内存峰值多出一个 chunk）。
     """
     chunks: list[bytes] = []
     total = 0
     async for chunk in resp.aiter_bytes():
+        overflow = total + len(chunk) - _MAX_BODY_BYTES
+        if overflow >= 0:
+            chunks.append(chunk[: len(chunk) - overflow])
+            total = _MAX_BODY_BYTES
+            break
         chunks.append(chunk)
         total += len(chunk)
-        if total >= _MAX_BODY_BYTES:
-            break
     text = b"".join(chunks).decode("utf-8", errors="replace")
     if total >= _MAX_BODY_BYTES:
         text += f"\n…[响应体超过 {_MAX_BODY_BYTES} 字节，已截断]"
@@ -194,16 +156,20 @@ async def _run_webfetch(args: dict, ctx: ToolContext) -> str:
         timeout=30,
         headers={"User-Agent": USER_AGENT},
     ) as client:
-        # 手动跟随重定向：每一跳都重新校验并钉死 DNS，防公网 302 跳内网
+        # 手动跟随重定向：每一跳都重新校验并钉死连接 IP，防公网 302 跳内网。
+        # 下一跳 URL 以语义 URL（原主机）为基解析（urljoin）——连接用的
+        # IP 改写 URL 不参与重定向基址，相对 Location 仍指向原主机
         current_url = url
         resp = None
         for _ in range(MAX_REDIRECTS + 1):
-            request = client.build_request("GET", current_url)
-            resp = await _send_with_pinned_dns(client, request, current_url)
+            infos = await resolve_public_host(current_url)
+            request = _build_pinned_request(client, current_url, infos)
+            resp = await client.send(request, stream=True, follow_redirects=False)
             if resp.is_redirect and resp.has_redirect_location:
-                current_url = str(resp.next_request.url)
+                next_url = urljoin(current_url, resp.headers["location"])
                 # 流式响应未读体：显式关闭释放连接，不留悬挂流
                 await resp.aclose()
+                current_url = next_url
                 continue
             break
         else:

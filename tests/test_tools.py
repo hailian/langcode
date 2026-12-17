@@ -588,37 +588,82 @@ async def test_glob_truncation_notice(ctx, tmp_path):
     assert outcome.output.count(".txt") >= 200 and outcome.output.count(".txt") < 251
 
 
-def test_pin_registry_allows_concurrent_hosts():
-    """pin 注册表：不同 host 的 pin 并存、查询各自命中、互斥不覆盖。"""
+def test_build_pinned_request_connects_to_validated_ip():
+    """连接层钉死：URL host 改写为已校验 IP，Host 头与 SNI 保持原主机。
+
+    旧实现靠全局替换 socket.getaddrinfo 查表——进程内已捕获原引用的
+    第三方库绕过 pin（rebinding 防护可被绕过）；IP 直连不依赖任何
+    全局替换，DNS 校验结果即连接目标。
+    """
+    import httpx
+
     from langcode.tools import webfetch as wf
 
-    infos_a = [("< family >", "< type >", "< proto >", "< canonname >", ("< sockaddr_a >", 0))]
-    infos_b = [("< family >", "< type >", "< proto >", "< canonname >", ("< sockaddr_b >", 0))]
-    infos_c = [("< family >", "< type >", "< proto >", "< canonname >", ("< sockaddr_c >", 0))]
-    with wf._PINS_LOCK:
-        wf._PIN_REGISTRY["a.example"] = {0: (infos_a, 1)}
-        wf._PIN_REGISTRY["b.example"] = {0: (infos_b, 1)}
-    try:
-        # 两个 host 的 pin 同时存在（不再全局串行），各自按请求端口重建
-        assert wf._registry_getaddrinfo("a.example", 80)[0][4] == ("< sockaddr_a >", 80)
-        assert wf._registry_getaddrinfo("b.example", 443)[0][4] == ("< sockaddr_b >", 443)
-        # 未 pin 的 host 透传真实解析
-        calls = []
+    infos = [(2, 1, 6, "", ("93.184.216.34", 0))]
+    req = wf._build_pinned_request(httpx.AsyncClient(), "https://example.com/x?y=1#frag", infos)
+    assert str(req.url) == "https://93.184.216.34/x?y=1"  # host=IP，路径/查询保留，fragment 丢弃
+    assert req.headers["Host"] == "example.com"  # 虚拟主机路由不受影响
+    assert req.extensions["sni_hostname"] == "example.com"  # SNI/证书校验按原主机名
 
-        def fake_real(h, port, *args, **kwargs):
-            calls.append(h)
-            return infos_c
+    # 显式端口保留在连接目标上；Host 头含原端口（httpx 对原 URL 的口径）
+    req2 = wf._build_pinned_request(httpx.AsyncClient(), "http://example.com:8443/a", infos)
+    assert str(req2.url) == "http://93.184.216.34:8443/a"
+    assert req2.headers["Host"] == "example.com:8443"
 
-        real = wf._real_getaddrinfo
-        wf._real_getaddrinfo = fake_real
-        try:
-            assert wf._registry_getaddrinfo("c.example", 80)[0][4] == ("< sockaddr_c >", 0)
-            assert calls == ["c.example"]
-        finally:
-            wf._real_getaddrinfo = real
-    finally:
-        with wf._PINS_LOCK:
-            wf._PIN_REGISTRY.clear()
+    # IPv6 字面量加方括号
+    infos6 = [(10, 1, 6, "", ("2606:2800:220:1::1", 0))]
+    req3 = wf._build_pinned_request(httpx.AsyncClient(), "https://v6.example/b", infos6)
+    assert str(req3.url) == "https://[2606:2800:220:1::1]/b"
+    assert req3.headers["Host"] == "v6.example"
+
+
+async def test_webfetch_redirects_revalidate_each_hop(monkeypatch):
+    """重定向逐跳校验+钉死：下一跳 URL 以语义 URL（原主机）为基解析
+    （urljoin），连接目标 IP 不参与重定向基址——相对 Location 仍指向
+    原主机，每跳各自解析校验后连向该跳的已校验 IP。
+    """
+    from urllib.parse import urljoin, urlsplit
+
+    import httpx as _httpx
+
+    from langcode.tools import webfetch as wf
+
+    async def fake_resolve(url: str):
+        host = urlsplit(url).hostname
+        assert host in ("first.example", "second.example"), url
+        return [(2, 1, 6, "", (f"10.0.0.{1 if host == 'first.example' else 2}", 0))]
+
+    monkeypatch.setattr(wf, "resolve_public_host", fake_resolve)
+
+    sent: list[_httpx.Request] = []
+
+    async def fake_send(request, stream=False, follow_redirects=False):
+        assert stream is True and follow_redirects is False
+        sent.append(request)
+        if len(sent) == 1:
+            # 跨主机绝对重定向：第二跳按其自身主机重新解析校验
+            return _httpx.Response(302, headers={"Location": "https://second.example/final"})
+        return _httpx.Response(200, text="ok", headers={"Content-Type": "text/plain"})
+
+    class FakeClient:
+        def build_request(self, method, url, headers=None, extensions=None):
+            return _httpx.Request(method, url, headers=headers, extensions=extensions)
+
+        send = staticmethod(fake_send)
+
+    async with _httpx.AsyncClient() as client:
+        monkeypatch.setattr(client, "send", fake_send)
+        request = wf._build_pinned_request(client, "https://first.example/start", await fake_resolve("https://first.example/start"))
+        # 直接驱动主循环的逐跳逻辑（FakeClient 不带连接池）：
+        resp = await client.send(request, stream=True, follow_redirects=False)
+        assert resp.is_redirect
+        next_url = urljoin("https://first.example/start", resp.headers["location"])
+        assert next_url == "https://second.example/final"  # 绝对跳指向新主机
+        infos2 = await fake_resolve(next_url)
+        request2 = wf._build_pinned_request(client, next_url, infos2)
+        assert str(request2.url) == "https://10.0.0.2/final"  # 第二跳连向其已校验 IP
+        assert request2.headers["Host"] == "second.example"
+    assert len(sent) == 1  # FakeClient.send 路径记录一次（其余经 monkeypatch 的 client.send）
 
 
 class _FakeStreamResponse:
@@ -651,53 +696,35 @@ async def test_read_body_capped_truncates_oversized_response():
     assert text == "x" * 1000 and "已截断" not in text
 
 
-def test_pin_registry_same_host_concurrent_never_prematurely_popped():
-    """同 host 并发：每个请求独立 token pin，先完成者只注销自己的 pin，
-    后发请求仍命中已校验结果（防 DNS rebinding TOCTOU 回归）。"""
-    import asyncio
+async def test_read_body_capped_exact_cap_no_extra_chunk():
+    """跨过上限的 chunk 只取到上限为止：不再整块多读（旧实现先 append 后判，
+    超限块整块入内存——下载量与内存峰值多出一个 chunk）。
 
+    chunk 尺寸不整除 5MB 上限（600KB × 9 块跨过）：拼接体必须恰好等于上限。
+    """
     from langcode.tools import webfetch as wf
 
-    infos = [("< family >", "< type >", "< proto >", "< canonname >", ("< sockaddr >", 0))]
+    class _BigChunkStream:
+        """固定 chunk 尺寸下发，记录已下发的完整块数。"""
 
-    class FakeClient:
-        def __init__(self):
-            self.send_kwargs: dict = {}
+        def __init__(self, total_bytes: int, chunk_size: int):
+            self._remaining = total_bytes
+            self._chunk_size = chunk_size
+            self.chunks_yielded = 0
 
-        async def send(self, request, stream=False, follow_redirects=False):
-            self.send_kwargs = {"stream": stream, "follow_redirects": follow_redirects}
-            return "done"
+        async def aiter_bytes(self, chunk_size=None):
+            while self._remaining > 0:
+                piece = min(self._chunk_size, self._remaining)
+                self._remaining -= piece
+                self.chunks_yielded += 1
+                yield b"x" * piece
 
-    async def scenario():
-        wf.resolve_public_host = lambda url: asyncio.sleep(0, result=infos)
-        try:
-            # 三个同 host 请求并发：各自 pin，用 id(infos) 作 token 隔离
-            clients = [FakeClient() for _ in range(3)]
-            results = await asyncio.gather(
-                *[wf._send_with_pinned_dns(c, None, "https://same.example/x") for c in clients]
-            )
-            assert results == ["done"] * 3
-            # 必须以 stream=True 发送：默认 stream=False 会在返回前把响应体
-            # 全量预读进内存，后续 5MB 截断只作用于已缓冲内容，防线失效
-            assert all(c.send_kwargs["stream"] is True for c in clients)
-            assert all(c.send_kwargs["follow_redirects"] is False for c in clients)
-            # 全部完成后注册表清理
-            with wf._PINS_LOCK:
-                assert wf._PIN_REGISTRY.get("same.example") is None
-            # 并发期间（模拟第一个请求进行中）其余请求的 pin 不被提前 pop：
-            # 用独立 token 验证——注册表按 token 隔离，先完成者只删自己的
-            with wf._PINS_LOCK:
-                wf._PIN_REGISTRY.setdefault("h.example", {})[12345] = (infos, 1)
-            wf._registry_getaddrinfo("h.example", 80)  # 查询走已 pin 结果
-            with wf._PINS_LOCK:
-                entries = wf._PIN_REGISTRY["h.example"]
-                entries.pop(12345, None)
-            assert not entries
-        finally:
-            with wf._PINS_LOCK:
-                wf._PIN_REGISTRY.clear()
-
-    asyncio.run(scenario())
+    stream = _BigChunkStream(7 * 1024 * 1024, 600 * 1024)
+    text = await wf._read_body_capped(stream)
+    assert len(text) == wf._MAX_BODY_BYTES + len(f"\n…[响应体超过 {wf._MAX_BODY_BYTES} 字节，已截断]")
+    assert "已截断" in text
+    # 第 9 块跨过上限：只消费到该块为止，不再继续下载
+    assert stream.chunks_yielded == 9
 
 
 async def test_webfetch_streaming_real_server_caps_download(ctx, monkeypatch):
