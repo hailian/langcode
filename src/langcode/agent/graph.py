@@ -20,7 +20,7 @@ from langcode.agent.prompts import build_system_prompt, load_project_instruction
 from langcode.agent.scheduler import execute_tool_calls
 from langcode.agent.state import AgentState
 from langcode.config.models import CompactionConfig
-from langcode.tools.base import ToolContext, ToolOutcome
+from langcode.tools.base import ToolContext, unknown_tool_outcome
 from langcode.tools.registry import ToolRegistry
 
 # 默认安全上限：正常任务远达不到；防止模型工具循环失控
@@ -174,7 +174,7 @@ def build_agent_graph(
             spec = specs.get(call["name"])
             pre: Any = None
             if spec is None:
-                pre = ToolOutcome(ok=False, output=f"未知工具: {call['name']}（检查工具名拼写）")
+                pre = unknown_tool_outcome(call["name"])
             elif pre_tool_hook is not None:
                 pre = await pre_tool_hook(call["name"], call.get("args") or {})
             if pre is None and spec is not None and gate is not None:

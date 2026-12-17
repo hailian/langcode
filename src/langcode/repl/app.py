@@ -489,7 +489,12 @@ class REPLApp(EscInputMixin, ImageInputMixin, SessionOpsMixin, IntegrationMixin)
         self.renderer.info(f"上下文已使用 {used} / {window} tokens")
 
     def handle_command(self, text: str) -> bool:
-        """执行 slash 命令；返回 False 表示命令未识别。"""
+        """执行 slash 命令；返回 False 表示命令未识别。
+
+        主流程对未匹配命令表的 `/` 输入直接交给模型（process_input 先查
+        命令表再调本方法），「未知命令」提示分支是死路径——未识别一律
+        返回 False，不再渲染提示（直连调用方拿到一致的「未处理」信号）。
+        """
         parsed = parse_command(text)
         if parsed is None:
             return False
@@ -498,8 +503,7 @@ class REPLApp(EscInputMixin, ImageInputMixin, SessionOpsMixin, IntegrationMixin)
             if cmd.name == name:
                 cmd.handler(self, args)
                 return True
-        self.renderer.info(f"未知命令 /{name}，/help 查看可用命令")
-        return True
+        return False
 
     async def run_once(self, prompt: str) -> tuple[str | None, str | None]:
         """-p 无交互模式：单轮执行，返回 (最终文本, 错误信息)。

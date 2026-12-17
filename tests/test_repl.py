@@ -29,7 +29,10 @@ def test_parse_command():
 
 def test_command_help_and_unknown(app):
     assert app.handle_command("/help")
-    assert app.handle_command("/nope")  # 已处理：打印未知提示
+    # 未识别命令返回 False（不再渲染「未知命令」提示）：主流程对未匹配
+    # 命令表的 / 输入交给模型，提示分支是死路径；直连调用方拿到一致的
+    # 「未处理」信号
+    assert not app.handle_command("/nope")
     assert not app.handle_command("普通输入")
 
 

@@ -25,6 +25,10 @@
 
 - REPL 拆分 God class：`repl/app.py` 单类约 20 项职责、`__init__` 136 行，watcher/审批协议与命令管理/会话/集成全部耦合在一个 1400+ 行文件里，测试只能靠整体注入驱动。按职责拆为四个 mixin 模块——Esc 中断监听与回合期输入队列（`repl/esc_input.py`，转义序列状态机 `escape_sequence_complete` 一并独立）、图片输入多模态构造（`repl/images.py`）、会话生命周期/配置重载/手动压缩（`repl/session_ops.py`）、hooks/MCP/子代理/技能/workflow 桥接（`repl/integrations.py`）；`REPLApp` 保留装配（各 mixin 的 `_init_*` 钩子）与主循环（审批协议、权限模式切换、prompt 会话、`process_input`/`_run_turn`/`run_once`/`run_interactive`）。对外表面零变化：属性、方法名、`__init__` 签名、`build_model` monkeypatch 目标、`MAX_SUBAGENT_DEPTH`/`MAX_STOP_HOOK_CONTINUES` 导出全部不变。补表面契约回归测试：组装结构（四 mixin）+ 40 余个依赖方法逐一锁定（`repl/app.py`、`repl/esc_input.py`、`repl/images.py`、`repl/session_ops.py`、`repl/integrations.py`、`tests/test_repl.py`）。
 
+### Changed
+
+- 重复代码收敛三处：① frontmatter 剥离两份独立实现（`parse_skill_md` 与 `load_skill_body` 各写一遍 startswith/split/safe_load 逻辑，语义改动需双处同步且无同步约束）——抽为 `_split_frontmatter` 共用；② 未知工具错误文案两处独立维护（`graph.py` 预置拒绝路径与 `scheduler.py` 执行路径各自拼 `未知工具: …（检查工具名拼写）`）——收敛为 `tools/base.unknown_tool_outcome` 单一来源；③ `handle_command` 的「未知命令」提示分支是死路径（主流程先查命令表、未命中的 `/` 输入直接交给模型，见 0.4.x「未知命令不再吞掉」改动）——删除死分支，未识别命令返回 False（直连调用方拿到一致的「未处理」信号），锁定旧行为的测试同步更新（旧代码实测 `/nope` 返回 True 并渲染提示）。行为面唯一变化即 ③ 的返回值；①② 为纯内部收敛（`skills.py`、`tools/base.py`、`agent/graph.py`、`agent/scheduler.py`、`repl/app.py`、`tests/test_repl.py`）。
+
 ### Fixed
 
 - Windows 防线缩水：子进程回收只杀直子进程 + 降级面无披露——① `kill_process_tree` 在 Windows 无进程组/killpg，旧实现退化为 `proc.kill()` 只杀直子进程，bash/hook 派生的后台孙进程残留成孤儿（POSIX 侧 0.2.0 已按进程组修复，Windows 同口径补齐）；现在 Windows 走 `taskkill /PID <pid> /T /F` 进程树整体回收（CREATE_NO_WINDOW 防控制台闪烁）。② README 无平台支持声明——「文档未声称完整支持」但 Windows 降级面（hooks RLIMIT 防线消失、审批退阻塞 Confirm、Esc 监听不启用、readline 缺失中文行编辑退化）用户不可见；新增「平台支持」节如实披露 POSIX 完整支持/CI 仅覆盖 Linux/各项降级行为。其余降级路径代码守卫已齐（termios/resource try-import、start_new_session 平台判断，逐一核对无补丁必要）。补回归：Windows 分支锁定 taskkill 树杀调用且不退化直杀（旧代码实测无此分支）、POSIX killpg 语义不变（`proc_util.py`、`README.md`、`tests/test_proc_util.py`）。

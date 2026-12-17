@@ -64,6 +64,12 @@ class ToolOutcome:
         return self.output
 
 
+def unknown_tool_outcome(name: str) -> ToolOutcome:
+    """未知工具的统一拒绝结果：graph 预置路径与 scheduler 执行路径共用一份
+    文案（此前两处独立维护，改动需双处同步且无同步约束）。"""
+    return ToolOutcome(ok=False, output=f"未知工具: {name}（检查工具名拼写）")
+
+
 @dataclass
 class ToolSpec:
     """一个工具的完整声明。

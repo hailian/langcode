@@ -17,18 +17,25 @@ class Skill:
     body: str = ""
 
 
-def parse_skill_md(path: Path, source: str) -> Skill:
-    """解析 `<dir>/SKILL.md`：YAML frontmatter（name/description）+ 正文指令。"""
-    text = path.read_text(encoding="utf-8")
-    meta: dict = {}
-    body = text
+def _split_frontmatter(text: str) -> tuple[dict, str]:
+    """剥离 YAML frontmatter：返回 (meta, 正文)。
+
+    parse_skill_md 与 load_skill_body 共用（此前两份独立实现，frontmatter
+    语义改动需双处同步）。无 frontmatter 时 meta 为空、正文原样返回。
+    """
     if text.startswith("---"):
         parts = text.split("---", 2)
         if len(parts) >= 3:
             meta = yaml.safe_load(parts[1]) or {}
-            body = parts[2].strip()
-    if not isinstance(meta, dict):
-        meta = {}
+            if not isinstance(meta, dict):
+                meta = {}
+            return meta, parts[2].strip()
+    return {}, text
+
+
+def parse_skill_md(path: Path, source: str) -> Skill:
+    """解析 `<dir>/SKILL.md`：YAML frontmatter（name/description）+ 正文指令。"""
+    meta, body = _split_frontmatter(path.read_text(encoding="utf-8"))
     name = str(meta.get("name") or path.parent.name)
     return Skill(
         name=name,
@@ -69,10 +76,5 @@ def discover_skills(working_dir: Path, errors: list[str] | None = None) -> dict[
 def load_skill_body(skill: Skill) -> str:
     """返回技能完整指令正文（缓存于 Skill.body，首次读取）。"""
     if not skill.body:
-        text = skill.path.read_text(encoding="utf-8")
-        if text.startswith("---"):
-            parts = text.split("---", 2)
-            if len(parts) >= 3:
-                text = parts[2].strip()
-        skill.body = text
+        _, skill.body = _split_frontmatter(skill.path.read_text(encoding="utf-8"))
     return skill.body

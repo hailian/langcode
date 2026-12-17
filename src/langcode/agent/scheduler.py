@@ -10,7 +10,7 @@ import asyncio
 from typing import Any
 
 from langcode.logging import get_logger
-from langcode.tools.base import ToolContext, ToolOutcome, ToolSpec, run_tool
+from langcode.tools.base import ToolContext, ToolOutcome, ToolSpec, run_tool, unknown_tool_outcome
 
 
 def schedule_batches(tool_calls: list[dict[str, Any]], specs: dict[str, ToolSpec]) -> list[list[dict[str, Any]]]:
@@ -62,7 +62,7 @@ async def _run_one(
 ) -> ToolOutcome:
     spec = specs.get(call["name"])
     if spec is None:
-        return ToolOutcome(ok=False, output=f"未知工具: {call['name']}（检查工具名拼写）")
+        return unknown_tool_outcome(call["name"])
     args = call.get("args") or {}
     outcome = await run_tool(spec, args, ctx)
     # 工具调用审计（DEBUG 级别，默认不输出）
