@@ -77,6 +77,22 @@ def count_message_tokens(messages: list[BaseMessage], scale: float = 1.0) -> int
     return sum(_message_tokens(m, scale) for m in messages) + 64
 
 
+def _message_dedup_key(message: BaseMessage) -> str:
+    """计数器去重键：有 id 用 id；无 id 用稳定内容签名（类型+内容+tool_calls）。
+
+    无 id 来源：旧格式还原的会话消息经 model_validate 后 id 保持 None
+    （构造期自动生成 id 只发生在 fresh 构造），以及嵌入方手工构造的消息。
+    此类消息在「每轮全量 add_messages」的调用形态下若无键可去重，会被
+    逐轮反复累计——估算虚高、提前误触发压缩。
+    """
+    message_id = getattr(message, "id", None)
+    if message_id is not None:
+        return str(message_id)
+    calls = getattr(message, "tool_calls", None) or []
+    calls_repr = str([(c.get("name"), c.get("args")) for c in calls])
+    return f"{type(message).__name__}:{message.content}:{calls_repr}"
+
+
 class IncrementalTokenCounter:
     """增量 token 计数器：按消息 id 缓存单条估算，只对新消息计算。
 
@@ -86,6 +102,13 @@ class IncrementalTokenCounter:
     的估算值，新增消息只算一次。消息内容在缓存后不应再变化（工具结果
     一次性写入、人工消息不改写）；若发生改写在图外（如 /compact 的
     RemoveMessage + 摘要注入），计数器随状态重建自动作废。
+
+    无 id 消息（旧格式还原的会话消息 model_validate 后 id 保持 None、
+    嵌入方手工构造）按稳定内容签名（类型+内容+tool_calls）去重——
+    每轮全量 add_messages（graph.py:113）下不再反复累计（估算逐轮虚高、
+    提前误触发压缩）。图内 reducer 会为无 id 消息分配 id，此路径只影响
+    直接使用计数器的场景；代价是字节级相同的重复无 id 消息只计一次
+    （有 id 消息不受影响，各自独立计数）。
     """
 
     def __init__(self, scale: float = 1.0) -> None:
@@ -94,13 +117,12 @@ class IncrementalTokenCounter:
         self._counted_ids: set[str] = set()
 
     def add_messages(self, messages: list[BaseMessage]) -> int:
-        """纳入消息列表（幂等：按 id 去重），返回当前总量估算。"""
+        """纳入消息列表（幂等：有 id 按 id 去重、无 id 按内容签名去重），返回当前总量估算。"""
         for message in messages:
-            message_id = getattr(message, "id", None)
-            if message_id is not None and message_id in self._counted_ids:
+            key = _message_dedup_key(message)
+            if key in self._counted_ids:
                 continue
-            if message_id is not None:
-                self._counted_ids.add(message_id)
+            self._counted_ids.add(key)
             self._total += _message_tokens(message, self._scale)
         return self._total + 64  # 与 count_message_tokens 同口径的分片缓冲
 

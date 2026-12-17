@@ -731,3 +731,53 @@ def test_adaptive_microcompact_single_pass_token_estimation(monkeypatch):
     # 旧实现此场景估算调用 ≈ n × 收缩档数（数十次 × 25 条，数百次）；
     # 增量实现恒为 n（25 次）。放宽一倍余量防未来实现微调误伤
     assert calls["n"] <= n * 2, f"token 估算调用 {calls['n']} 次（消息数 {n}）——疑似每档全量重算"
+
+
+# ---- 缺点 28：无 id 消息不再随每轮全量 add_messages 反复累计 ----
+
+def _idless_messages():
+    """无 id 消息（生产输入：旧格式还原的会话消息经 model_validate 后
+    id 保持 None——fresh 构造的自动 id 不覆盖 model_validate 显式 None）。"""
+    return [
+        HumanMessage.model_validate({"content": "任务", "id": None, "type": "human"}),
+        ToolMessage.model_validate(
+            {"content": PAD_TEXT * 80, "tool_call_id": "c1", "name": "bash", "id": None, "type": "tool"}
+        ),
+    ]
+
+
+def test_incremental_counter_dedups_idless_messages():
+    """缺点 28：无 id 消息每轮全量重入不重复累计（旧实现估算逐轮虚高）。
+
+    graph.py:113 每轮 call_model 以全量列表调用 add_messages——旧实现对
+    无 id 消息无条件计入总量，同一列表重入 N 轮就虚高 N 倍该消息的估算，
+    提前误触发 auto compact。
+    """
+    from langcode.agent.compaction import IncrementalTokenCounter
+
+    counter = IncrementalTokenCounter(scale=1.0)
+    msgs = _idless_messages()
+    first = counter.add_messages(msgs)
+    assert first == count_message_tokens(msgs, 1.0)  # 首轮与全量同口径
+    # 之后每轮全量重入：估算不变（旧代码实测逐轮 +该消息估算 → 虚高）
+    assert counter.add_messages(msgs) == first
+    assert counter.add_messages(msgs) == first
+    # 新增无 id 消息仍正常累计
+    grown = [*msgs, AIMessage.model_validate({"content": "补充说明", "id": None, "type": "ai"})]
+    assert counter.add_messages(grown) == first + count_message_tokens([grown[-1]], 1.0) - 64
+
+
+def test_incremental_counter_id_and_idless_keys_independent():
+    """去重键互不串扰：同内容的有 id 消息与无 id 消息各自独立计数；
+    不同内容的有 id 消息不误合。"""
+    from langcode.agent.compaction import IncrementalTokenCounter
+
+    counter = IncrementalTokenCounter(scale=1.0)
+    with_id = HumanMessage(content="同内容", id="explicit-1")
+    without_id = HumanMessage.model_validate({"content": "同内容", "id": None, "type": "human"})
+    total = counter.add_messages([with_id, without_id])
+    # 两条都计入（键不同）
+    assert total == count_message_tokens([with_id, without_id], 1.0)
+    # 字节级相同的无 id 消息只计一次（签名去重的既定代价，文档已声明）
+    dup = HumanMessage.model_validate({"content": "同内容", "id": None, "type": "human"})
+    assert counter.add_messages([with_id, without_id, dup]) == total
