@@ -663,3 +663,71 @@ async def test_switch_thread_rebuilds_counter(tmp_path):
     after_switch = holder["current"]._total
     assert after_switch < 100, f"切换线程后计数残留 {after_switch}（旧实现跨会话累加）"
     await runner.run("继续")  # 新线程小对话不应因残留估算触发压缩
+
+
+# ---- 缺点 26：adaptive_microcompact 增量收缩（不再每档全量重算）----
+
+def test_adaptive_microcompact_matches_reference_loop():
+    """增量收缩与旧「每档重扫」参考实现逐档等价：同一消息集与配置下，
+    收缩序列与最终视图一致（含收缩到下限 1 仍超预算的兜底形态）。"""
+    from langcode.agent.compaction import adaptive_microcompact
+
+    def reference(messages, config, overhead_tokens=0):
+        budget = (
+            config.context_window_tokens - config.buffer_tokens
+            - config.reserve_output_tokens - overhead_tokens
+        )
+        keep = config.keep_recent_messages
+        while True:
+            view = microcompact_view(messages, keep_recent=keep)
+            if count_message_tokens(view, config.estimate_scale) <= budget or keep <= 1:
+                return view
+            keep -= 1
+
+    # 场景一：多档收缩后落回预算内
+    config = CompactionConfig(context_window_tokens=5000, buffer_tokens=0, reserve_output_tokens=0)
+    messages = [HumanMessage(content="任务"), *_long_tool_msgs(8)]
+    assert adaptive_microcompact(messages, config) == reference(messages, config)
+
+    # 场景二：预算极小，收缩到下限 1 仍超预算（兜底返回最小视图）
+    tiny = CompactionConfig(context_window_tokens=100, buffer_tokens=0, reserve_output_tokens=0)
+    assert adaptive_microcompact(messages, tiny) == reference(messages, tiny)
+    assert len(adaptive_microcompact(messages, tiny)) == len(reference(messages, tiny))
+
+    # 场景三：keep_recent >= 消息数（视图恒等原列表，无裁剪区）
+    small = [HumanMessage(content="hi"), AIMessage(content="ok")]
+    cfg_small = CompactionConfig(
+        context_window_tokens=100_000, buffer_tokens=0, reserve_output_tokens=0,
+        keep_recent_messages=10,
+    )
+    assert adaptive_microcompact(small, cfg_small) == reference(small, cfg_small) == small
+
+
+def test_adaptive_microcompact_single_pass_token_estimation(monkeypatch):
+    """token 估算只做一次全量扫描：收缩 N 档不再 N × O(n) 重算。
+
+    旧实现每档收缩重跑 microcompact_view + count_message_tokens——最坏
+    keep_recent 次 × 全量 token 扫描，与同文件 IncrementalTokenCounter
+    的增量计数动机矛盾。monkeypatch 计数 _message_tokens 调用次数，
+    强制多档收缩后断言调用次数为 O(n)。
+    """
+    import langcode.agent.compaction as compaction_mod
+    from langcode.agent.compaction import adaptive_microcompact
+
+    calls = {"n": 0}
+    real = compaction_mod._message_tokens
+
+    def counting(message, scale=1.0):
+        calls["n"] += 1
+        return real(message, scale)
+
+    monkeypatch.setattr(compaction_mod, "_message_tokens", counting)
+
+    config = CompactionConfig(context_window_tokens=5000, buffer_tokens=0, reserve_output_tokens=0)
+    messages = [HumanMessage(content="任务"), *_long_tool_msgs(12)]  # 25 条消息，需收缩多档
+    view = adaptive_microcompact(messages, config)
+    assert count_message_tokens(view, config.estimate_scale) <= config.context_window_tokens
+    n = len(messages)
+    # 旧实现此场景估算调用 ≈ n × 收缩档数（数十次 × 25 条，数百次）；
+    # 增量实现恒为 n（25 次）。放宽一倍余量防未来实现微调误伤
+    assert calls["n"] <= n * 2, f"token 估算调用 {calls['n']} 次（消息数 {n}）——疑似每档全量重算"

@@ -124,6 +124,20 @@ def should_auto_compact(messages: list[BaseMessage], config: CompactionConfig, o
     return count_message_tokens(messages, scale) > budget
 
 
+def _microcompact_placeholder(content: str) -> str:
+    """被裁剪工具结果的占位文案（microcompact_view 与 adaptive_microcompact 共用）。"""
+    return f"[工具结果已被压缩：原 {len(content)} 字符，摘要略。需要时重新调用工具]"
+
+
+def _microcompact_trimmable(message: BaseMessage) -> bool:
+    """microcompact 参与裁剪判定：旧段中的超长字符串型工具结果。"""
+    return (
+        isinstance(message, ToolMessage)
+        and isinstance(message.content, str)
+        and len(message.content) > MICROCOMPACT_MIN_CHARS
+    )
+
+
 def microcompact_view(messages: list[BaseMessage], keep_recent: int) -> list[BaseMessage]:
     """视图级 microcompact：把最近 keep_recent 条之外的长大工具结果替换为占位说明。
 
@@ -134,8 +148,8 @@ def microcompact_view(messages: list[BaseMessage], keep_recent: int) -> list[Bas
     cut = len(messages) - keep_recent
     trimmed: list[BaseMessage] = []
     for message in messages[:cut]:
-        if isinstance(message, ToolMessage) and isinstance(message.content, str) and len(message.content) > MICROCOMPACT_MIN_CHARS:
-            placeholder = f"[工具结果已被压缩：原 {len(message.content)} 字符，摘要略。需要时重新调用工具]"
+        if _microcompact_trimmable(message):
+            placeholder = _microcompact_placeholder(message.content)
             message = message.model_copy(update={"content": placeholder})
         trimmed.append(message)
     return trimmed + messages[cut:]
@@ -278,11 +292,34 @@ def adaptive_microcompact(
     auto compact 的摘要覆盖内（auto compact 开启时），纯 microcompact
     场景下它们只在本视图裁剪、不改持久状态。即使收缩到 1 仍超预算，
     也比让请求被上游拒绝好——返回当前最小视图 由上游报错兜底。
+
+    预算判定增量进行：单次全量预计算每条消息的 token 估算，之后每收缩
+    一档只更新进入裁剪区的那一条消息（长大工具结果按占位文案计）——
+    与旧实现「每档收缩重跑 microcompact_view + 全量 token 扫描」相比，
+    最坏 keep_recent 次 × O(n) 次估算收敛为一次 O(n)，与
+    IncrementalTokenCounter 的增量计数动机一致。终止条件与收缩序列
+    与旧实现逐档等价，最终视图仍由 microcompact_view 统一构造。
     """
     budget = config.context_window_tokens - config.buffer_tokens - config.reserve_output_tokens - overhead_tokens
+    scale = config.estimate_scale
     keep = config.keep_recent_messages
-    while True:
-        view = microcompact_view(messages, keep_recent=keep)
-        if count_message_tokens(view, config.estimate_scale) <= budget or keep <= 1:
-            return view
+    n = len(messages)
+    # 单次全量预计算：消息 token 与对应占位文案 token
+    sizes = [_message_tokens(m, scale) for m in messages]
+    placeholder_sizes = [
+        estimate_tokens(_microcompact_placeholder(m.content), scale) if _microcompact_trimmable(m) else None
+        for m in messages
+    ]
+    # 增量起点：keep >= n 时视图恒等原列表（cut=0）
+    cut = max(0, n - keep)
+    total = 64  # 与 count_message_tokens 同口径的分片缓冲
+    for i in range(n):
+        total += placeholder_sizes[i] if (i < cut and placeholder_sizes[i] is not None) else sizes[i]
+    while total > budget and keep > 1:
+        # keep 减一 → 裁剪区扩一：messages[cut] 进入裁剪区（长大工具结果
+        # 计入占位文案，其余 token 不变）
+        if cut < n and placeholder_sizes[cut] is not None:
+            total += placeholder_sizes[cut] - sizes[cut]
         keep -= 1
+        cut += 1
+    return microcompact_view(messages, keep_recent=keep)
