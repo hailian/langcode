@@ -98,6 +98,50 @@ def _resolve_root(ctx: ToolContext, args: dict) -> Path:
     return root
 
 
+def _glob_walk(base: Path, parts: list[str], skip_dirs: set[str], out: list[Path]) -> None:
+    """按段遍历 glob（pathlib.glob 同语义）：** 匹配零层或任意层目录，
+    噪音目录在下降时剪枝——不再枚举 node_modules/.git 巨型树的每个条目。"""
+    if not parts:
+        out.append(base)
+        return
+    seg, rest = parts[0], parts[1:]
+    try:
+        entries = sorted(base.iterdir())
+    except OSError:
+        return
+    if seg == "**":
+        # '**' 匹配零层目录：base 直接按其余段求值；每层下降剪除噪音目录
+        # （'**' 留在段首递归，展开任意深度）。终段 '**' 经 rest=[] 产出
+        # base 及其全部后代目录（pathlib 实测口径，目录本体不含普通文件）
+        _glob_walk(base, rest, skip_dirs, out)
+        for entry in entries:
+            if entry.name in skip_dirs or not entry.is_dir():
+                continue
+            _glob_walk(entry, parts, skip_dirs, out)
+        return
+    for entry in entries:
+        if entry.name in skip_dirs or not fnmatch.fnmatch(entry.name, seg):
+            continue
+        if rest:
+            if entry.is_dir():
+                _glob_walk(entry, rest, skip_dirs, out)
+        else:
+            out.append(entry)
+
+
+def _glob_pruned(root: Path, pattern: str, skip_dirs: set[str]) -> list[Path]:
+    """glob 全量匹配（噪音目录剪枝）：语义与 root.glob(pattern) 一致，
+    巨型噪音目录不再被完整走完。"""
+    # 空/点段剔除（'./src/*.py'、'src/' 等写法与 pathlib 归一化同口径）；
+    # 剔除后为空说明模式不可用（pathlib 对 '' 报 ValueError，'.' 不可用）
+    parts = [p for p in pattern.split("/") if p and p != "."]
+    if not parts:
+        raise ValueError(f"不可用的 glob 模式: {pattern!r}")
+    out: list[Path] = []
+    _glob_walk(root, parts, skip_dirs, out)
+    return out
+
+
 async def _run_glob(args: dict, ctx: ToolContext) -> str:
     root = _resolve_root(ctx, args)
     pattern = args["pattern"]
@@ -106,12 +150,17 @@ async def _run_glob(args: dict, ctx: ToolContext) -> str:
 
     def _glob_sync() -> tuple[list[str], bool]:
         """返回 (匹配列表, 是否确有超限)。多读一条区分「恰好满额」与「真截断」：
-        旧实现用 len >= 上限判定，恰好命中 200 条时误报「已截断」。"""
+        旧实现用 len >= 上限判定，恰好命中 200 条时误报「已截断」。
+
+        遍历走 _glob_pruned：噪音目录在下降时剪枝——旧实现
+        sorted(root.glob(pattern)) 全量物化后再过滤，node_modules/.git
+        巨型树仍被完整走完并排序。剪枝后匹配集与旧实现一致（pathlib
+        同语义 + 同一 skip 过滤），排序口径不变。
+        """
         matches: list[str] = []
         truncated = False
-        for path in sorted(root.glob(pattern)):
-            # 与 grep 同口径：跳过常见噪音目录（node_modules/.git 等），
-            # 避免海量依赖文件顶掉真实结果占满上限
+        for path in sorted(_glob_pruned(root, pattern, skip_dirs)):
+            # 剪枝已保证噪音目录不出现，此处保留同口径过滤作兜底
             rel_parts = path.relative_to(root).parts if path != root else ()
             if any(part in skip_dirs for part in rel_parts):
                 continue

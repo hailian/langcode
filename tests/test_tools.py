@@ -841,3 +841,81 @@ async def test_grep_exact_max_results_no_false_truncation_notice(tmp_path):
     assert "alpha" in out2 and "beta" in out2
     assert "已达上限" not in out2
     assert "已达上限" in _grep_python_sync(capped, tmp_path, ctx)
+
+
+# ---- 缺点 27：glob 剪枝遍历（噪音目录下降时剪除，不再全量物化后过滤）----
+
+def _make_glob_tree(root):
+    """混合树：正常目录 + node_modules/.git 噪音树，含多层嵌套。"""
+    for d in ["src/a", "src/a/b", "docs", "node_modules/pkg/lib", ".git/objects"]:
+        (root / d).mkdir(parents=True, exist_ok=True)
+    files = {
+        "top.py": "", "src/mid.py": "", "src/a/deep.py": "", "src/a/b/deeper.py": "",
+        "docs/readme.md": "", "node_modules/pkg/lib/dep.py": "", ".git/objects/x.py": "",
+    }
+    for f in files:
+        (root / f).write_text("x\n", encoding="utf-8")
+
+
+def test_glob_pruned_matches_pathlib_semantics(tmp_path):
+    """剪枝遍历与 sorted(root.glob(pattern)) + skip 过滤的匹配集逐模式一致。
+
+    覆盖：** 递归（含零层展开）、终段 **（产出目录）、多段中间匹配、
+    尾斜杠与 ./ 前缀归一化、无匹配模式。
+    """
+
+    from langcode.tools.search import _glob_pruned
+
+    _make_glob_tree(tmp_path)
+    skip = {".git", "__pycache__", "node_modules", ".venv", "venv", ".ruff_cache",
+            ".pytest_cache", "dist", "build", ".zcode"}
+    patterns = [
+        "**/*.py", "src/**", "**", "src/**/*.py", "*.py", "*.md",
+        "src/*/b/*.py", "**/deep.py", "node_modules/**/*.py", "docs", "src/",
+        "./src/*.py", "**/a/**/deeper.py", "nonexistent/*.py", "src/a/**",
+    ]
+    for pattern in patterns:
+        expected = [
+            p for p in sorted(tmp_path.glob(pattern))
+            if not any(part in skip for part in p.relative_to(tmp_path).parts)
+        ]
+        got = sorted(_glob_pruned(tmp_path, pattern, skip))
+        assert got == expected, f"pattern={pattern!r}: {got} != {expected}"
+
+
+async def test_glob_prunes_noise_dirs_during_traversal(ctx, tmp_path, monkeypatch):
+    """node_modules 巨型树不被遍历：噪音目录在下降时剪除（旧实现
+    root.glob 全量物化后再过滤——scandir 照样走完每个噪音目录）。
+
+    monkeypatch os.scandir 记录访问路径：glob('**/*.py') 不得触碰
+    node_modules 内任何路径；匹配结果与旧实现一致。
+    """
+    import os as _os
+
+    from langcode.tools.search import (
+        _glob_pruned,  # noqa: F401 —— 引用存在性
+        _run_glob,
+    )
+
+    _make_glob_tree(tmp_path)
+    # 噪音树加深加大：旧实现会为 '**' 递归完整走完
+    for i in range(20):
+        (tmp_path / "node_modules" / f"pkg{i}" / "sub").mkdir(parents=True)
+        (tmp_path / "node_modules" / f"pkg{i}" / "sub" / f"m{i}.py").write_text("x\n", encoding="utf-8")
+
+    scandir_paths: list[str] = []
+    real_scandir = _os.scandir
+
+    def recording_scandir(path):
+        scandir_paths.append(str(path))
+        return real_scandir(path)
+
+    monkeypatch.setattr(_os, "scandir", recording_scandir)
+    outcome = await _run_glob({"pattern": "**/*.py"}, ctx)
+    monkeypatch.undo()
+    # 结果正确：真实文件在、噪音不在
+    assert "top.py" in outcome and "src/a/b/deeper.py" in outcome
+    assert "node_modules" not in outcome and ".git" not in outcome
+    # 剪枝生效：遍历从未进入 node_modules/.git（旧代码 scandir 会走到）
+    touched = [p for p in scandir_paths if "node_modules" in p or ".git" in p]
+    assert not touched, f"噪音目录仍被遍历: {touched[:3]}"
