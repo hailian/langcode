@@ -290,3 +290,35 @@ def test_unknown_key_rejected_with_source(tmp_path, monkeypatch):
     cfg_path.write_text('{"provider": {"model": "glm-4.7"}}', encoding="utf-8")
     config = load_config(cwd=tmp_path, home_config=tmp_path / "none.json", env={})
     assert config.provider.model == "glm-4.7"
+
+
+# ---- 缺点 30：.env 未闭合引号显式报错（不再静默丢弃该键）----
+
+def test_dotenv_unclosed_quote_raises_not_silently_dropped(tmp_path, monkeypatch):
+    """引号未闭合到文件结束：显式报错并带键名与文件路径（旧代码静默丢弃）。
+
+    漏配的键（API key/模型名）让用户以为配置已生效，排查无迹可循——
+    违反项目「不静默吞」标准。
+    """
+    from langcode.config.loader import _parse_dotenv, load_config
+
+    with pytest.raises(ValueError, match="KEY_A"):
+        _parse_dotenv('KEY_A="未闭合的值\nNEXT=1\n')
+    # 文件级：报错带路径（env=None 走 .env 加载路径；屏蔽 venv 根优先级，
+    # 测试进程的 .venv 同级可能存在真实 .env 抢先命中）
+    import langcode.config.loader as loader_mod
+
+    monkeypatch.setattr(loader_mod, "_venv_project_root", lambda: None)
+    (tmp_path / ".env").write_text('langcode_MODEL="glm\n', encoding="utf-8")
+    monkeypatch.delenv("langcode_MODEL", raising=False)
+    with pytest.raises(ValueError, match=r"\.env.*langcode_MODEL"):
+        load_config(cwd=tmp_path)
+
+
+def test_dotenv_closed_multiline_still_works():
+    """正常多行引号值不受影响（闭合在后续行）。"""
+    from langcode.config.loader import _parse_dotenv
+
+    values = _parse_dotenv('MSG="第一行\n第二行"\nNEXT=1\n')
+    assert values["MSG"] == "第一行\n第二行"
+    assert values["NEXT"] == "1"

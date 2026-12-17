@@ -143,6 +143,12 @@ def _parse_dotenv(content: str) -> dict[str, str]:
                     pending_key, pending_value, quote_char = None, [], ""
             else:
                 pending_value.append(raw_line)
+    if pending_key is not None:
+        # 文件结束引号仍未闭合：显式报错而非静默丢弃该键——漏配的键
+        # （如 API key、模型名）让用户以为配置已生效，排查时无迹可循
+        raise ValueError(
+            f"键 {pending_key!r} 的值以 {quote_char} 开头，但到文件结束引号仍未闭合"
+        )
     return values
 
 
@@ -157,7 +163,10 @@ def _load_dotenv(cwd: Path | None) -> dict[str, str]:
     venv_root = _venv_project_root()
     for path in ((venv_root / ".env") if venv_root else None, base / ".env"):
         if path is not None and path.is_file():
-            return _parse_dotenv(path.read_text(encoding="utf-8"))
+            try:
+                return _parse_dotenv(path.read_text(encoding="utf-8"))
+            except ValueError as exc:
+                raise ValueError(f"{path}: {exc}") from exc
     return {}
 
 

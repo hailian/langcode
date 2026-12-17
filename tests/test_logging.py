@@ -112,3 +112,54 @@ def test_cli_run_once_error_printed_to_stderr(monkeypatch, capsys):
     code = cli._run(args)
     assert code == 1
     assert "ConnectionError" in capsys.readouterr().err
+
+
+# ---- 缺点 30：非法 LOG_LEVEL/FORMAT 显式提示、日志文件轮转 ----
+
+def test_setup_logging_invalid_level_warns_not_silent(monkeypatch, capsys):
+    """非法 langcode_LOG_LEVEL 显式告警后回落 WARNING（旧代码静默回落——
+    用户以为开了 DEBUG 实际没有，排查被误导）；非法 FORMAT 同口径。"""
+    import logging as _logging
+
+    from langcode.logging import setup_logging
+
+    root = _logging.getLogger("langcode")
+    saved = root.handlers[:]
+    try:
+        root.handlers.clear()
+        monkeypatch.setenv("langcode_LOG_LEVEL", "SUPERDEBUG")
+        monkeypatch.setenv("langcode_LOG_FORMAT", "xml")
+        monkeypatch.delenv("langcode_LOG_FILE", raising=False)
+        setup_logging()
+        assert root.level == _logging.WARNING  # 回落值
+        err = capsys.readouterr().err
+        assert "langcode_LOG_LEVEL" in err and "非法" in err
+        assert "langcode_LOG_FORMAT" in err and "非法" in err
+    finally:
+        for h in root.handlers[:]:
+            root.removeHandler(h)
+        root.handlers.extend(saved)
+
+
+def test_setup_logging_file_handler_rotates(monkeypatch, tmp_path):
+    """日志文件用 RotatingFileHandler：常驻会话 DEBUG 日志不再无限增长写满磁盘。"""
+    import logging as _logging
+    from logging.handlers import RotatingFileHandler
+
+    from langcode.logging import setup_logging
+
+    root = _logging.getLogger("langcode")
+    saved = root.handlers[:]
+    try:
+        root.handlers.clear()
+        monkeypatch.setenv("langcode_LOG_LEVEL", "INFO")
+        monkeypatch.setenv("langcode_LOG_FILE", str(tmp_path / "r.log"))
+        setup_logging()
+        handler = root.handlers[0]
+        assert isinstance(handler, RotatingFileHandler)
+        assert handler.maxBytes == 10 * 1024 * 1024
+        assert handler.backupCount == 3
+    finally:
+        for h in root.handlers[:]:
+            root.removeHandler(h)
+        root.handlers.extend(saved)

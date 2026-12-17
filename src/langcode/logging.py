@@ -13,7 +13,9 @@ from __future__ import annotations
 
 import json
 import logging
+import logging.handlers
 import os
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -57,18 +59,29 @@ def setup_logging(session_id: str | None = None) -> None:
         return  # 已初始化，不覆盖
 
     level_name = os.environ.get("langcode_LOG_LEVEL", "WARNING").upper()
-    level = getattr(logging, level_name, _DEFAULT_LEVEL)
+    level = getattr(logging, level_name, None)
+    if not isinstance(level, int):
+        # 非法级别显式提示后回落——不静默吞：用户以为开了 DEBUG 实际没有，
+        # 排查线上问题时被误导；回落值必须可见
+        print(f"警告: langcode_LOG_LEVEL={level_name!r} 非法，回落 WARNING", file=sys.stderr)
+        level = _DEFAULT_LEVEL
     root.setLevel(level)
 
     log_file = os.environ.get("langcode_LOG_FILE")
     if log_file:
         path = Path(log_file)
         path.parent.mkdir(parents=True, exist_ok=True)
-        handler: logging.Handler = logging.FileHandler(str(path), encoding="utf-8")
+        # 轮转写：常驻会话的 DEBUG 日志可无限增长把磁盘写满——10MB × 3 份
+        handler: logging.Handler = logging.handlers.RotatingFileHandler(
+            str(path), encoding="utf-8", maxBytes=10 * 1024 * 1024, backupCount=3
+        )
     else:
         handler = logging.StreamHandler()
 
     fmt_name = os.environ.get("langcode_LOG_FORMAT", "text").lower()
+    if fmt_name not in ("text", "json"):
+        print(f"警告: langcode_LOG_FORMAT={fmt_name!r} 非法，回落 text", file=sys.stderr)
+        fmt_name = "text"
     formatter: logging.Formatter = _JsonFormatter() if fmt_name == "json" else _TextFormatter()
     handler.setFormatter(formatter)
     root.addHandler(handler)
