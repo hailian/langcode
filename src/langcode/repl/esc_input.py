@@ -128,15 +128,15 @@ class EscInputMixin:
                 # 审批弹层内用户按了 Esc（broker 线程置旗标）：等同中断
                 # 当前操作——watcher 侧把回合任务取消（与裸 ESC 同一语义）；
                 # 审批线程已自行退出（事件置位），watcher 是唯一读者
-                if self._approval_esc_pressed:
-                    self._approval_esc_pressed = False
+                if self._approval_esc_pressed.is_set():
+                    self._approval_esc_pressed.clear()
                     self._esc_interrupt.set()
                     task.cancel("审批内 Esc 中断")
                     return
                 # 审批挂起：让出 stdin fd（ask 线程独占读取），按键不该被
                 # watcher 抢进队列——审批收不到应答，且用户应答进了输入队列
                 # 会在回合结束后当成新指令重复执行
-                if self._approval_pending:
+                if self._approval_pending.is_set():
                     await asyncio.sleep(0.05)
                     continue
                 # select 轮询：有字节才读，避免阻塞事件循环

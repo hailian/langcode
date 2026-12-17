@@ -117,15 +117,17 @@ class REPLApp(EscInputMixin, ImageInputMixin, SessionOpsMixin, IntegrationMixin)
         #store 三步，跨线程可交错导致丢一次 bump（在飞审批线程漏看代际
         #变化）。加锁后 bump 与读取（epoch_provider lambda）同口径安全
         self._approval_epoch_lock = threading.Lock()
-        # 审批内 Esc 的跨线程旗标（broker 线程写、事件循环线程消费）：
-        # (True, None) 表示审批弹层内用户按了 Esc，_run_turn 轮询到后
-        # 取消回合任务（与 _esc_interrupt 复用同一取消语义）
-        self._approval_esc_pressed = False
-        # 审批挂起标记（事件循环线程写：pending_observer 置位、Esc watcher
-        # 读取，两者都在事件循环线程上，50ms 轮询最终一致）：审批期间 Esc
-        # watcher 让出 stdin fd，避免与 ask 线程双读者抢键（watcher 曾把
-        # 用户的 y 应答抢入队列导致审批收不到）
-        self._approval_pending = False
+        # 审批内 Esc 的跨线程旗标（broker 线程 set、事件循环线程消费）：
+        # 置位表示审批弹层内用户按了 Esc，_run_turn 轮询到后取消回合任务
+        # （与 _esc_interrupt 复用同一取消语义）。threading.Event 而非裸
+        # bool：跨线程旗标与 _approval_epoch 加锁同口径（裸 bool 靠 GIL
+        # 原子性 + 轮询「最终一致」）
+        self._approval_esc_pressed = threading.Event()
+        # 审批挂起标记（pending_observer 置位、Esc watcher 读取）：审批期间
+        # Esc watcher 让出 stdin fd，避免与 ask 线程双读者抢键（watcher 曾把
+        # 用户的 y 应答抢入队列导致审批收不到）。读写双方当前都在事件循环
+        # 线程上，Event 与上一旗标同口径
+        self._approval_pending = threading.Event()
         # 最近一轮失败原因（-p 模式区分失败类型用）；每轮 process_input 入口重置
         self._last_error: str | None = None
         # 权限：服务 + broker（可由测试/嵌入方注入覆盖）
@@ -178,11 +180,14 @@ class REPLApp(EscInputMixin, ImageInputMixin, SessionOpsMixin, IntegrationMixin)
         self._approval_interrupt.set()
         with self._approval_epoch_lock:
             self._approval_epoch += 1
-        self._approval_esc_pressed = True
+        self._approval_esc_pressed.set()
 
     def _set_approval_pending(self, pending: bool) -> None:
         """审批挂起标记（在 broker 协程体内、事件循环线程上调用）。"""
-        self._approval_pending = pending
+        if pending:
+            self._approval_pending.set()
+        else:
+            self._approval_pending.clear()
 
     def set_permission_mode(self, mode: str) -> None:
         """切换权限模式，并同步审批 broker 与已构建 runner 的闸门。"""
@@ -455,7 +460,7 @@ class REPLApp(EscInputMixin, ImageInputMixin, SessionOpsMixin, IntegrationMixin)
             # _esc_watch 消费；若回合在 watcher 首次轮询前结束（如回合
             # 无审批立即完成），旗标残留会让下一轮 watcher 立刻误判
             # 「审批内 Esc」而中断——任务自我中断的根因
-            self._approval_esc_pressed = False
+            self._approval_esc_pressed.clear()
             watcher, self._esc_watcher_task = self._esc_watcher_task, None
             if watcher is not None:
                 watcher.cancel()

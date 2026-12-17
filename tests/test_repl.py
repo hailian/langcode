@@ -1435,7 +1435,7 @@ async def test_approval_thread_unblocked_on_epoch_bump(app, monkeypatch):
     monkeypatch.setattr(_tty_mod, "tcsetattr", lambda *a: None)
 
     try:
-        app._approval_pending = True  # 审批挂起：watcher 让出 fd（标记语义）
+        app._approval_pending.set()  # 审批挂起：watcher 让出 fd（标记语义）
 
         ask_task = _asyncio.create_task(_asyncio.to_thread(broker._ask, "bash", {}, "危险"))
         await _asyncio.sleep(0.2)  # 让 _ask 进入 select 轮询（fd 不可读），已捕获 turn_epoch
@@ -1483,7 +1483,7 @@ async def test_run_turn_resets_approval_esc_flag(app):
     即误判「审批内 Esc」而中断任务（生产事故：长任务自我中断）：
     审批内 Esc 后回合收场，再跑一轮正常任务不得被残留旗标打断。"""
     app._on_approval_esc()  # 生产路径：broker 线程写旗标（事件+代际+旗标）
-    assert app._approval_esc_pressed is True
+    assert app._approval_esc_pressed.is_set()
     assert app._approval_interrupt.is_set()
 
     async def _plain_turn():
@@ -1492,7 +1492,7 @@ async def test_run_turn_resets_approval_esc_flag(app):
     result = await app._run_turn(_plain_turn())
     assert result == "done"
     # 旗标与事件均已复位：下一轮 watcher 不会误判中断
-    assert app._approval_esc_pressed is False
+    assert not app._approval_esc_pressed.is_set()
     assert not app._approval_interrupt.is_set()
 
 
@@ -1505,7 +1505,7 @@ async def test_approval_esc_presses_interrupt(app, monkeypatch):
     app._on_approval_esc()  # 生产路径：broker 线程内调用（observer 回调）
     assert app._approval_interrupt.is_set()
     assert app._approval_epoch == epoch_before + 1
-    assert app._approval_esc_pressed is True
+    assert app._approval_esc_pressed.is_set()
     # 确认 _ask 的轮询循环能在事件置位后退出（fail-closed）
     import asyncio as _asyncio
     import os as _os
@@ -1621,7 +1621,7 @@ async def test_watcher_yields_fd_while_approval_pending(tmp_path, monkeypatch):
         await _asyncio.sleep(0.2)  # watcher 进入轮询
 
         # 审批挂起：watcher 让出 fd
-        app._approval_pending = True
+        app._approval_pending.set()
         ask_task = _asyncio.create_task(_asyncio.to_thread(broker._ask, "bash", {}, "危险"))
         await _asyncio.sleep(0.3)  # _ask 进入 select 轮询
         assert not ask_task.done()
@@ -1912,3 +1912,21 @@ def test_repl_split_surface_contract():
         assert callable(getattr(REPLApp, name, None)), f"REPLApp 缺少方法 {name}"
     # build_model 仍是 app 模块属性（runner property 与压缩模型构建的 monkeypatch 目标）
     assert callable(app_module.build_model)
+
+
+def test_approval_flags_are_thread_safe_primitives(app):
+    """缺点 34：跨线程审批旗标用 threading.Event（此前裸 bool 靠 GIL 原子性
+    + 50ms 轮询「最终一致」，与项目为 _approval_epoch 专门加锁的严谨口径
+    不一致）。_approval_esc_pressed 由 broker 线程写、事件循环线程消费；
+    _approval_pending 与 _approval_interrupt 同口径。
+    """
+    import threading
+
+    assert isinstance(app._approval_esc_pressed, threading.Event)
+    assert isinstance(app._approval_pending, threading.Event)
+    assert isinstance(app._approval_interrupt, threading.Event)
+    # 置位/复位语义经 Event 走通（生产路径 _set_approval_pending 映射）
+    app._set_approval_pending(True)
+    assert app._approval_pending.is_set()
+    app._set_approval_pending(False)
+    assert not app._approval_pending.is_set()
