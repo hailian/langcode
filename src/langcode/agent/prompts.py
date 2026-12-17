@@ -113,7 +113,14 @@ def _git_branch(cwd: Path) -> str | None:
             line = git_dir.read_text(encoding="utf-8").strip()
             if not line.startswith("gitdir:"):
                 return None
-            git_dir = Path(line.split("gitdir:", 1)[1].strip())
+            target = Path(line.split("gitdir:", 1)[1].strip())
+            # 相对 gitdir 按 .git 文件所在目录解析（worktree 的 .git 文件里
+            # 写的是相对 worktree 根的路径，如 `gitdir: ../main/.git/worktrees/wt`）
+            # ——旧实现 Path(line) 相对进程 cwd 解析，cwd ≠ worktree 根时
+            # HEAD 读取失败，分支静默缺失
+            if not target.is_absolute():
+                target = git_dir.parent / target
+            git_dir = target
         head = (git_dir / "HEAD").read_text(encoding="utf-8").strip()
     except OSError:
         return None

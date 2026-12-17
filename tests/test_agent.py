@@ -224,3 +224,32 @@ def test_git_branch_reads_head_file(tmp_path):
 
     # 非 git 目录
     assert _git_branch(tmp_path / "no-such-dir") is None
+
+
+def test_git_branch_worktree_relative_gitdir_resolved_against_git_file(tmp_path, monkeypatch):
+    """worktree 相对 gitdir 按 .git 文件所在目录解析（旧实现相对进程 cwd）。
+
+    `git worktree add` 在 worktree 的 .git 文件里写相对路径（如
+    `gitdir: ../main/.git/worktrees/wt`）——旧实现 Path(line) 相对进程
+    cwd 解析，cwd ≠ worktree 根时 HEAD 读取失败，分支从系统提示词
+    静默消失。
+    """
+    import os
+
+    from langcode.agent.prompts import _git_branch
+
+    repo = tmp_path / "repo"
+    worktree = tmp_path / "tree"
+    (repo / ".git" / "worktrees" / "wt").mkdir(parents=True)
+    (repo / ".git" / "worktrees" / "wt" / "HEAD").write_text("ref: refs/heads/feature\n", encoding="utf-8")
+    worktree.mkdir()
+    (worktree / ".git").write_text("gitdir: ../repo/.git/worktrees/wt\n", encoding="utf-8")
+
+    # 进程 cwd 与 worktree 根不同（生产常态：REPL 可在任意目录启动）
+    monkeypatch.chdir(tmp_path)
+    assert os.getcwd() != worktree
+    assert _git_branch(worktree) == "feature"
+
+    # 绝对 gitdir 既有行为不变
+    (worktree / ".git").write_text(f"gitdir: {repo / '.git' / 'worktrees' / 'wt'}\n", encoding="utf-8")
+    assert _git_branch(worktree) == "feature"
