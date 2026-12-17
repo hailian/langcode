@@ -66,20 +66,25 @@ bash scripts/smoke.sh   # 离线端到端冒烟
   "provider": {
     "base_url": "https://open.bigmodel.cn/api/paas/v4/",
     "model": "glm-4.7",
-    "api_key_env": "langcode_API_KEY"
+    "api_key_env": "langcode_API_KEY",
+    "circuit_breaker": { "enabled": true, "failure_threshold": 3, "recovery_seconds": 30 }
   },
   "permission": {
     "mode": "build",
     "allow": ["bash:pytest *"],
-    "deny": ["bash:rm -rf *"]
+    "deny": ["bash:rm -rf *"],
+    "param_rules": { "rules": [{ "tool": "write_file", "param": "file_path", "value": "/etc/*", "action": "deny" }] },
+    "session_rules_ttl_seconds": 3600
   },
   "compaction": { "context_window_tokens": 1000000, "model": "glm-4.7-air", "estimate_scale": 1.0 },
-  "hooks": { "enabled": false },
+  "hooks": { "enabled": false, "max_memory_mb": 512, "max_cpu_seconds": 30 },
+  "search": { "skip_dirs": ["tests/fixtures"] },
+  "workflow": { "step_retries": 1 },
   "mcp": { "enabled": true, "servers": {} }
 }
 ```
 
-环境变量覆盖：`langcode_BASE_URL` / `langcode_MODEL` / `langcode_API_KEY` / `langcode_PERMISSION_MODE` / `langcode_MOCK` / `langcode_COMPACTION_*`（压缩阈值五项）。
+环境变量覆盖：`langcode_BASE_URL` / `langcode_MODEL` / `langcode_API_KEY` / `langcode_PERMISSION_MODE` / `langcode_MOCK` / `langcode_COMPACTION_*`（压缩阈值五项 + `langcode_COMPACTION_MODEL_WINDOW_TOKENS` / `langcode_COMPACTION_ESTIMATE_SCALE`）。例外：`langcode_LOG_LEVEL` / `langcode_LOG_FILE` / `langcode_LOG_FORMAT` 由日志模块直读 `os.environ`，不经 .env 生效（.env 只喂配置分层与 api_key 解析）。
 
 切换到 DeepSeek：`langcode_BASE_URL=https://api.deepseek.com langcode_MODEL=deepseek-chat langcode`。
 
@@ -187,6 +192,10 @@ CLI：
 ```bash
 langcode [-p PROMPT] [-C DIR] [-v] [--permission-mode MODE] [--resume ID]
 langcode sessions            # 列出历史会话
+langcode sessions export <id 前缀> <文件>   # 导出会话为可移植 JSON
+langcode sessions import <文件> [--id 新id] # 恢复到任意库（跨机器迁移）
+langcode sessions delete <id 前缀>          # 删除会话
+langcode estimate-tokens --text <样本>      # 离线估算 token 数（校准 estimate_scale 用，- 读 stdin）
 langcode workflow <name|path> [k=v ...]
 ```
 

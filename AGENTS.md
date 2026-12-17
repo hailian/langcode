@@ -2,7 +2,7 @@
 
 ## 项目
 
-LangGraph 版生产级 Agent CLI（Python，~6300 行 src + 13 个测试文件）。多 agent 子代理、YAML workflow、权限系统、会话持久化、hooks、MCP。
+LangGraph 版生产级 Agent CLI（Python，~8800 行 src + 19 个测试文件）。多 agent 子代理、YAML workflow、权限系统、会话持久化、hooks、MCP。
 
 ## 常用命令
 
