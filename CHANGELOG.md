@@ -5,6 +5,8 @@
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-17
+
 ### Added
 
 - workflow 编排能力四件套（README「Workflow」一节同步示例）：条件分支（`when`/`else_step`，if/else 语义）、顺序循环（`loop`/`{accumulated}`，有状态迭代）、错误路由（`on_error`，兜底路径）、派生变量（`variables` 段，跨步骤中间值）。README 编排示例自洽（引用步骤均已声明，可直接加载）（`README.md`）。
@@ -25,9 +27,8 @@
 
 - REPL 拆分 God class：`repl/app.py` 单类约 20 项职责、`__init__` 136 行，watcher/审批协议与命令管理/会话/集成全部耦合在一个 1400+ 行文件里，测试只能靠整体注入驱动。按职责拆为四个 mixin 模块——Esc 中断监听与回合期输入队列（`repl/esc_input.py`，转义序列状态机 `escape_sequence_complete` 一并独立）、图片输入多模态构造（`repl/images.py`）、会话生命周期/配置重载/手动压缩（`repl/session_ops.py`）、hooks/MCP/子代理/技能/workflow 桥接（`repl/integrations.py`）；`REPLApp` 保留装配（各 mixin 的 `_init_*` 钩子）与主循环（审批协议、权限模式切换、prompt 会话、`process_input`/`_run_turn`/`run_once`/`run_interactive`）。对外表面零变化：属性、方法名、`__init__` 签名、`build_model` monkeypatch 目标、`MAX_SUBAGENT_DEPTH`/`MAX_STOP_HOOK_CONTINUES` 导出全部不变。补表面契约回归测试：组装结构（四 mixin）+ 40 余个依赖方法逐一锁定（`repl/app.py`、`repl/esc_input.py`、`repl/images.py`、`repl/session_ops.py`、`repl/integrations.py`、`tests/test_repl.py`）。
 
-### Changed
-
 - 重复代码收敛三处：① frontmatter 剥离两份独立实现（`parse_skill_md` 与 `load_skill_body` 各写一遍 startswith/split/safe_load 逻辑，语义改动需双处同步且无同步约束）——抽为 `_split_frontmatter` 共用；② 未知工具错误文案两处独立维护（`graph.py` 预置拒绝路径与 `scheduler.py` 执行路径各自拼 `未知工具: …（检查工具名拼写）`）——收敛为 `tools/base.unknown_tool_outcome` 单一来源；③ `handle_command` 的「未知命令」提示分支是死路径（主流程先查命令表、未命中的 `/` 输入直接交给模型，见 0.4.x「未知命令不再吞掉」改动）——删除死分支，未识别命令返回 False（直连调用方拿到一致的「未处理」信号），锁定旧行为的测试同步更新（旧代码实测 `/nope` 返回 True 并渲染提示）。行为面唯一变化即 ③ 的返回值；①② 为纯内部收敛（`skills.py`、`tools/base.py`、`agent/graph.py`、`agent/scheduler.py`、`repl/app.py`、`tests/test_repl.py`）。
+- `compaction_config` 参数类型从 `Any` 收敛为 `CompactionConfig | None`：`build_agent_graph`/`AgentRunner`/`SubagentRunner` 四处签名显式标注，传错类型在签名层面即报错（此前 `Any` 丢类型检查保护，mypy/pyright 无法发现误传）；`_build_compaction_model` 与 `SubagentRunner._default_model_factory` 的 `model_copy(deep=True)` 整树深拷贝改为只浅拷贝变更的子模型（`provider.model_copy(update=...)` + 顶层 `model_copy(update=...)`）——`build_model` 只读 provider 字段，深拷贝整个 langcodeConfig 是为改一个字段付全量开销（`agent/graph.py`、`agent/runner.py`、`subagent/runner.py`）。
 
 ### Fixed
 
@@ -69,10 +70,6 @@
 - 测试桩 BoomModel 只覆盖 `_stream` 路径：CI 上 langchain 的 ainvoke 走了 `_generate`（非流式）路径，抛出的 ConnectionError 没生效、占位回复漏出致断言失败。补 `_generate` 覆盖，两条路径都炸（`tests/test_logging.py`）。
 - workflow `on_error` 路由的兜底步骤被主循环重复执行覆盖（E2E 验证发现）：步骤失败路由到 `on_error` 兜底步骤后，主循环走到该兜底步骤时再次执行并覆盖兜底结果——兜底 prompt 注入的 `{_error}`/`{_failed_step}` 丢失（第一次路由执行的注入结果被第二次无变量调用的结果覆盖）。修复：`on_error_consumed` 集合记录被路由消费的步骤，主循环跳过（与 `when`/`else` 的 `else_consumed` 同口径）。回归测试锁定兜底步骤只执行一次（调用计数）（`workflow/engine.py`、`tests/test_workflow.py`）。
 - `-p` 单轮模式错误信息区分：`run_once` 返回值从 `str | None` 改为 `(最终文本, 错误信息)`——`process_input` 捕获的回合异常存于 `_last_error`（每轮入口重置防串台），`-p` 失败时错误信息输出到 stderr 并以退出码 1 退出，不再统一呈现「失败」而无法区分「LLM 网络错误」与「hook 阻断」等不同原因（`repl/app.py`、`cli.py`，既有 FakeApp 调用方测试同步适配）。
-
-### Changed
-
-- `compaction_config` 参数类型从 `Any` 收敛为 `CompactionConfig | None`：`build_agent_graph`/`AgentRunner`/`SubagentRunner` 四处签名显式标注，传错类型在签名层面即报错（此前 `Any` 丢类型检查保护，mypy/pyright 无法发现误传）；`_build_compaction_model` 与 `SubagentRunner._default_model_factory` 的 `model_copy(deep=True)` 整树深拷贝改为只浅拷贝变更的子模型（`provider.model_copy(update=...)` + 顶层 `model_copy(update=...)`）——`build_model` 只读 provider 字段，深拷贝整个 langcodeConfig 是为改一个字段付全量开销（`agent/graph.py`、`agent/runner.py`、`subagent/runner.py`）。
 
 ## [0.4.0] - 2026-12-14
 
